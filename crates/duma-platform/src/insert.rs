@@ -12,8 +12,8 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::{
-    ClipboardSnapshot, FieldHandle, clipboard_sequence, clipboard_text, send_copy, send_paste,
-    imp, save_clipboard,
+    ClipboardSnapshot, FieldHandle, clipboard_sequence, clipboard_text, imp, save_clipboard,
+    send_copy, send_paste,
 };
 
 /// Time for the clipboard write to become visible to other processes.
@@ -37,21 +37,30 @@ pub enum PasteOutcome {
     Unverified,
 }
 
+/// Timing, clipboard restoration and field observations from a paste attempt.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct InsertReport {
+    /// Insertion method used.
     pub method: &'static str,
     /// Whether the field's text was observed to change.
     pub paste_outcome: PasteOutcome,
+    /// Time spent waiting for modifier keys to be released.
     pub modifier_wait_ms: u64,
+    /// Number of clipboard formats saved before the paste.
     pub clipboard_formats_backed_up: usize,
+    /// Legacy field. A failed backup now returns an error from the insertion.
     pub clipboard_backup_error: Option<String>,
+    /// Whether the previous clipboard contents were restored.
     pub restored_clipboard: bool,
+    /// Reason the previous contents could not be restored, if restoration failed.
     pub restore_error: Option<String>,
     /// Something else wrote the clipboard during the paste window, so the backup was not restored.
     pub clipboard_changed_by_other: bool,
+    /// Time from the start until the shortcut was sent.
     pub paste_sent_ms: u64,
     /// When the field was first seen containing the change, if it could be read.
     pub paste_observed_ms: Option<u64>,
+    /// Time from the start through the clipboard restoration attempt.
     pub total_ms: u64,
 }
 
@@ -66,7 +75,7 @@ fn restore_clipboard(backup: &ClipboardSnapshot, ours: u64, report: &mut InsertR
 fn wait_modifiers(report_ms: &mut u64) -> Result<()> {
     let started = Instant::now();
     let released = crate::wait_modifiers_released(MODIFIER_TIMEOUT);
-    *report_ms = started.elapsed().as_millis() as u64;
+    *report_ms = crate::duration_ms(started.elapsed());
     if !released {
         bail!("a modifier key is still held; not pasting so it cannot trigger another shortcut");
     }
@@ -76,6 +85,10 @@ fn wait_modifiers(report_ms: &mut u64) -> Result<()> {
 /// Pastes `text` into the focused field and restores the user's clipboard.
 /// Any observed change to readable field text counts as confirmation. This signal
 /// cannot verify the content or distinguish a paste from an unrelated edit.
+///
+/// # Errors
+/// Returns an error if modifiers stay held, the clipboard cannot be saved or written,
+/// or the paste shortcut cannot be sent.
 pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertReport> {
     let started = Instant::now();
     let mut report = InsertReport {
@@ -99,7 +112,7 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
             None => Err(error),
         };
     }
-    report.paste_sent_ms = started.elapsed().as_millis() as u64;
+    report.paste_sent_ms = crate::duration_ms(started.elapsed());
 
     match (field, before) {
         (Some(field), Some(before)) => {
@@ -111,9 +124,10 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
                     .ok()
                     .and_then(|s| s.text)
                     .is_some_and(|now| now != before)
+                    && Instant::now() < deadline
                 {
                     report.paste_outcome = PasteOutcome::Confirmed;
-                    report.paste_observed_ms = Some(started.elapsed().as_millis() as u64);
+                    report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
                     // Some apps read the clipboard more than once; give them a moment.
                     sleep(Duration::from_millis(60));
                     break;
@@ -124,13 +138,17 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
     }
 
     restore_clipboard(&backup, ours, &mut report);
-    report.total_ms = started.elapsed().as_millis() as u64;
+    report.total_ms = crate::duration_ms(started.elapsed());
     Ok(report)
 }
 
 /// Reads the selection by sending Ctrl/Cmd+C, for fields that do not expose text to accessibility APIs.
-/// Returns `None` when nothing was copied. The user's clipboard is always restored.
+/// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
+///
+/// # Errors
+/// Returns an error if modifiers stay held, the clipboard cannot be saved or restored,
+/// or the copy shortcut cannot be sent.
 pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
     let mut wait_ms = 0;
     wait_modifiers(&mut wait_ms)?;

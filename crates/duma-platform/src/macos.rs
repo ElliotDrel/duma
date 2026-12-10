@@ -1,4 +1,4 @@
-//! macOS: Accessibility (AX) for field text and selection, CGEvent for shortcuts, NSPasteboard for the clipboard.
+//! macOS: Accessibility (AX) for field text and selection, `CGEvent` for shortcuts, `NSPasteboard` for the clipboard.
 //! Requires the Accessibility permission (System Settings → Privacy & Security → Accessibility).
 
 use std::collections::{HashMap, HashSet};
@@ -6,16 +6,26 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
 
-use accessibility_sys::*;
+use accessibility_sys::{
+    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElementCopyAttributeValue,
+    AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetTypeID,
+    AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueCreate,
+    AXValueGetTypeID, AXValueGetValue, kAXErrorCannotComplete, kAXErrorSuccess,
+    kAXFocusedUIElementAttribute, kAXFocusedWindowAttribute, kAXRoleAttribute,
+    kAXSecureTextFieldSubrole, kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute,
+    kAXSubroleAttribute, kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute,
+    kAXValueTypeCFRange,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::base::{CFEqual, CFGetTypeID, CFRelease, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
-use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
+use core_foundation::string::{CFString, CFStringGetTypeID};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
+    NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
@@ -61,6 +71,7 @@ const EVENT_SOURCE_USER_DATA: u32 = 42;
 // Permission
 // ---------------------------------------------------------------------------------------------
 
+/// Whether Duma has permission to use Accessibility APIs.
 pub fn accessibility_trusted() -> bool {
     // SAFETY: This process-trust query takes no pointers and has no preconditions.
     unsafe { AXIsProcessTrusted() }
@@ -69,11 +80,11 @@ pub fn accessibility_trusted() -> bool {
 /// Shows the system prompt that sends the user to the Accessibility settings.
 pub fn request_accessibility() {
     // SAFETY: App Services supplies a nonnull static CFString for this option.
-    let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
-    let options = CFDictionary::from_CFType_pairs(&[(
-        key.as_CFType(),
-        CFBoolean::true_value().as_CFType(),
-    )]);
+    let raw_key = unsafe { kAXTrustedCheckOptionPrompt };
+    // SAFETY: The pointer is the static CFString owned by App Services, so retain it.
+    let key = unsafe { CFString::wrap_under_get_rule(raw_key) };
+    let options =
+        CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFBoolean::true_value().as_CFType())]);
     // SAFETY: options remains alive for the call and has the expected string/boolean entry.
     unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
 }
@@ -88,7 +99,7 @@ pub fn secure_input_active() -> bool {
 // AX helpers
 // ---------------------------------------------------------------------------------------------
 
-/// An owned AXUIElementRef.
+/// An owned `AXUIElementRef`.
 struct Element(AXUIElementRef);
 
 impl Drop for Element {
@@ -128,7 +139,7 @@ impl Element {
         let mut value: CFTypeRef = std::ptr::null();
         // SAFETY: self and name are live CF objects, and value is a writable out pointer.
         let error = unsafe {
-            AXUIElementCopyAttributeValue(self.0, name.as_concrete_TypeRef(), &mut value)
+            AXUIElementCopyAttributeValue(self.0, name.as_concrete_TypeRef(), &raw mut value)
         };
         if error == kAXErrorCannotComplete {
             return Err(Unresponsive);
@@ -142,7 +153,9 @@ impl Element {
         attribute: &str,
         type_id: usize,
     ) -> Result<Option<CFTypeRef>, Unresponsive> {
-        let Some(value) = self.copy(attribute)? else { return Ok(None) };
+        let Some(value) = self.copy(attribute)? else {
+            return Ok(None);
+        };
         // SAFETY: copy returned a live owned CF reference.
         if unsafe { CFGetTypeID(value) } == type_id {
             return Ok(Some(value));
@@ -155,7 +168,9 @@ impl Element {
     fn element(&self, attribute: &str) -> Result<Option<Self>, Unresponsive> {
         // SAFETY: This returns the registered type ID without taking pointers.
         let type_id = unsafe { AXUIElementGetTypeID() };
-        Ok(self.copy_typed(attribute, type_id)?.map(|v| Self(v.cast_mut().cast())))
+        Ok(self
+            .copy_typed(attribute, type_id)?
+            .map(|v| Self(v.cast_mut().cast())))
     }
 
     fn string(&self, attribute: &str) -> Result<Option<String>, Unresponsive> {
@@ -180,25 +195,27 @@ impl Element {
         // SAFETY: value is a live AXValue. AX checks its subtype, and range has the CFRange layout.
         let ok = unsafe {
             AXValueGetValue(
-                value.cast(),
+                value.cast_mut().cast(),
                 kAXValueTypeCFRange,
                 std::ptr::from_mut(&mut range).cast::<c_void>(),
             )
         };
         // SAFETY: The copied AXValue is owned and no longer used.
         unsafe { CFRelease(value) };
-        Ok(ok.then(|| Some((usize::try_from(range.location).ok()?, usize::try_from(range.length).ok()?))).flatten())
+        if !ok {
+            return Ok(None);
+        }
+        Ok(usize::try_from(range.location)
+            .ok()
+            .zip(usize::try_from(range.length).ok()))
     }
 
     fn set(&self, attribute: &str, value: &impl TCFType) -> bool {
         let name = CFString::new(attribute);
-        self.set_raw(&name, value.as_CFTypeRef())
-    }
-
-    fn set_raw(&self, name: &CFString, value: CFTypeRef) -> bool {
-        // SAFETY: The callers supply live CF values and self owns the target element.
-        (unsafe { AXUIElementSetAttributeValue(self.0, name.as_concrete_TypeRef(), value) })
-            == kAXErrorSuccess
+        // SAFETY: self owns the target and both borrowed CF values live through the call.
+        (unsafe {
+            AXUIElementSetAttributeValue(self.0, name.as_concrete_TypeRef(), value.as_CFTypeRef())
+        }) == kAXErrorSuccess
     }
 }
 
@@ -244,14 +261,18 @@ fn ax_jobs() -> Result<&'static Sender<AxJob>> {
     static JOBS: OnceLock<std::io::Result<Sender<AxJob>>> = OnceLock::new();
     JOBS.get_or_init(|| {
         let (jobs, incoming) = mpsc::channel::<AxJob>();
-        std::thread::Builder::new().name("duma-accessibility".into()).spawn(move || {
-            let mut worker = AxWorker::default();
-            while let Ok(job) = incoming.recv() {
-                job(&mut worker);
-            }
-        })?;
+        std::thread::Builder::new()
+            .name("duma-accessibility".into())
+            .spawn(move || {
+                let mut worker = AxWorker::default();
+                while let Ok(job) = incoming.recv() {
+                    job(&mut worker);
+                }
+            })?;
         Ok(jobs)
-    }).as_ref().map_err(|error| anyhow!("starting the accessibility worker: {error}"))
+    })
+    .as_ref()
+    .map_err(|error| anyhow!("starting the accessibility worker: {error}"))
 }
 
 fn on_ax_worker<T: Send + 'static>(
@@ -259,9 +280,13 @@ fn on_ax_worker<T: Send + 'static>(
     f: impl FnOnce(&mut AxWorker) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let (reply, result) = mpsc::channel();
-    jobs.send(Box::new(move |worker| { let _ = reply.send(f(worker)); }))
-        .map_err(|_| anyhow!("the accessibility worker stopped"))?;
-    result.recv().context("waiting for the accessibility worker")?
+    jobs.send(Box::new(move |worker| {
+        let _ = reply.send(f(worker));
+    }))
+    .map_err(|_| anyhow!("the accessibility worker stopped"))?;
+    result
+        .recv()
+        .context("waiting for the accessibility worker")?
 }
 
 impl FieldHandle {
@@ -271,16 +296,25 @@ impl FieldHandle {
     ) -> Result<T> {
         let id = self.0.id;
         on_ax_worker(self.0.jobs, move |worker| {
-            f(worker.elements.get(&id).context("the accessibility element was released")?)
+            f(worker
+                .elements
+                .get(&id)
+                .context("the accessibility element was released")?)
         })
     }
 
     /// Reads the field text and selection.
+    ///
+    /// # Errors
+    /// Returns an error if the platform cannot read the captured field.
     pub fn read(&self) -> Result<FieldState> {
         self.with_element(Element::read)
     }
 
     /// Selects the exact text at the UTF-16 offset, or the match nearest that offset.
+    ///
+    /// # Errors
+    /// Returns an error if the match is gone or the platform rejects the selection.
     pub fn select(&self, start: usize, expected: &str) -> Result<()> {
         let expected = expected.to_owned();
         self.with_element(move |element| element.select(start, &expected))
@@ -288,18 +322,22 @@ impl FieldHandle {
 
     /// Whether this element still has keyboard focus.
     pub fn is_focused(&self) -> bool {
-        self.with_element(|element| Ok(element.is_focused())).unwrap_or(false)
+        self.with_element(|element| Ok(element.is_focused()))
+            .unwrap_or(false)
     }
 }
 
 fn frontmost_pid() -> Option<i32> {
     autoreleasepool(|_| {
-        NSWorkspace::sharedWorkspace().frontmostApplication().map(|app| app.processIdentifier())
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
     })
 }
 
-pub fn focus() -> Focus {
-    ax_jobs().and_then(|jobs| on_ax_worker(jobs, move |worker| Ok(worker.focus(jobs))))
+pub(crate) fn focus() -> Focus {
+    ax_jobs()
+        .and_then(|jobs| on_ax_worker(jobs, move |worker| Ok(worker.focus(jobs))))
         .unwrap_or_else(|error| {
             log::warn!("focused field unavailable: {error:#}");
             Focus::default()
@@ -308,55 +346,55 @@ pub fn focus() -> Focus {
 
 impl AxWorker {
     fn focus(&mut self, jobs: &'static Sender<AxJob>) -> Focus {
-    let mut focus = Focus::default();
-    let Some(pid) = frontmost_pid() else {
-        return focus;
-    };
-    let Some(app) = Element::application(pid) else {
-        return focus;
-    };
-    // Chromium and Electron build their accessibility tree asynchronously when requested.
-    let just_enabled = self.enabled_pids.insert(pid);
-    if just_enabled {
-        app.set("AXManualAccessibility", &CFBoolean::true_value());
-    }
-    focus.app = app_context(pid, &app);
-
-    // A tree that was just requested may need a moment to appear.
-    let attempts = if just_enabled { 4 } else { 1 };
-    let mut element = None;
-    for attempt in 0..attempts {
-        match app.element(kAXFocusedUIElementAttribute) {
-            Ok(Some(found)) => {
-                element = Some(found);
-                break;
-            }
-            Ok(None) if attempt + 1 < attempts => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            Ok(None) => {}
-            Err(Unresponsive) => return focus,
+        let mut focus = Focus::default();
+        let Some(pid) = frontmost_pid() else {
+            return focus;
+        };
+        let Some(app) = Element::application(pid) else {
+            return focus;
+        };
+        // Chromium and Electron build their accessibility tree asynchronously when requested.
+        let just_enabled = self.enabled_pids.insert(pid);
+        if just_enabled {
+            app.set("AXManualAccessibility", &CFBoolean::true_value());
         }
-    }
-    // Some apps only answer the system-wide query.
-    let element = element.or_else(|| {
-        Element::system_wide()?
-            .element(kAXFocusedUIElementAttribute)
-            .ok()
-            .flatten()
-    });
-    let Some(element) = element else { return focus };
-    focus.info = element.info();
-    if !focus.info.is_secure {
-        focus.state = element.read().unwrap_or_default();
-    }
-    if let Some(next_id) = self.next_id.checked_add(1) {
-        let id = self.next_id;
-        self.next_id = next_id;
-        self.elements.insert(id, element);
-        focus.field = Some(FieldHandle(Arc::new(ElementId { id, jobs })));
-    }
-    focus
+        focus.app = app_context(pid, &app);
+
+        // A tree that was just requested may need a moment to appear.
+        let attempts = if just_enabled { 4 } else { 1 };
+        let mut element = None;
+        for attempt in 0..attempts {
+            match app.element(kAXFocusedUIElementAttribute) {
+                Ok(Some(found)) => {
+                    element = Some(found);
+                    break;
+                }
+                Ok(None) if attempt + 1 < attempts => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok(None) => {}
+                Err(Unresponsive) => return focus,
+            }
+        }
+        // Some apps only answer the system-wide query.
+        let element = element.or_else(|| {
+            Element::system_wide()?
+                .element(kAXFocusedUIElementAttribute)
+                .ok()
+                .flatten()
+        });
+        let Some(element) = element else { return focus };
+        focus.info = element.info();
+        if !focus.info.is_secure {
+            focus.state = element.read().unwrap_or_default();
+        }
+        if let Some(next_id) = self.next_id.checked_add(1) {
+            let id = self.next_id;
+            self.next_id = next_id;
+            self.elements.insert(id, element);
+            focus.field = Some(FieldHandle(Arc::new(ElementId { id, jobs })));
+        }
+        focus
     }
 }
 
@@ -407,9 +445,7 @@ impl Element {
             bail!("secure input is active");
         }
         let read = || -> Result<FieldState, Unresponsive> {
-            if self.string(kAXSubroleAttribute)?.as_deref()
-                == Some(kAXSecureTextFieldSubrole)
-            {
+            if self.string(kAXSubroleAttribute)?.as_deref() == Some(kAXSecureTextFieldSubrole) {
                 return Ok(FieldState::default());
             }
             Ok(FieldState {
@@ -429,26 +465,38 @@ impl Element {
             .ok_or_else(|| anyhow!("field text is not readable"))?;
         let units: Vec<u16> = text.encode_utf16().collect();
         let want: Vec<u16> = expected.encode_utf16().collect();
-        let at = |s: usize| s.checked_add(want.len()).and_then(|end| units.get(s..end)) == Some(&want[..]);
+        let at = |s: usize| {
+            s.checked_add(want.len()).and_then(|end| units.get(s..end)) == Some(&want[..])
+        };
         let start = if at(start) {
             start
         } else {
-            (0..units.len().saturating_sub(want.len()) + 1)
+            (0..=units.len().saturating_sub(want.len()))
                 .filter(|&s| at(s))
                 .min_by_key(|s| s.abs_diff(start))
                 .ok_or_else(|| anyhow!("the text to replace is no longer in the field"))?
         };
         let range = CFRangeRaw {
-            location: start as isize,
-            length: want.len() as isize,
+            location: isize::try_from(start).context("text offset exceeds the AX range")?,
+            length: isize::try_from(want.len()).context("text length exceeds the AX range")?,
         };
         // SAFETY: range is initialized, has the CFRange layout, and is copied by AXValueCreate.
-        let value = unsafe { AXValueCreate(kAXValueTypeCFRange, std::ptr::from_ref(&range).cast::<c_void>()) };
+        let value = unsafe {
+            AXValueCreate(
+                kAXValueTypeCFRange,
+                std::ptr::from_ref(&range).cast::<c_void>(),
+            )
+        };
         if value.is_null() {
             bail!("AXValueCreate failed");
         }
-        let ok = self.set_raw(&CFString::new(kAXSelectedTextRangeAttribute), value.cast());
-        // SAFETY: AXValueCreate returned a nonnull owned reference, and set_raw finished using it.
+        let name = CFString::new(kAXSelectedTextRangeAttribute);
+        // SAFETY: self and name are live, and value is the owned AXValue created just above.
+        let status = unsafe {
+            AXUIElementSetAttributeValue(self.0, name.as_concrete_TypeRef(), value.cast())
+        };
+        let ok = status == kAXErrorSuccess;
+        // SAFETY: AXValueCreate returned a nonnull owned reference, and the attribute setter finished using it.
         unsafe { CFRelease(value.cast()) };
         if ok {
             Ok(())
@@ -458,9 +506,9 @@ impl Element {
     }
 
     fn is_focused(&self) -> bool {
-        let Some(focused) = Element::system_wide().and_then(|system| {
-            system.element(kAXFocusedUIElementAttribute).ok().flatten()
-        }) else {
+        let Some(focused) = Element::system_wide()
+            .and_then(|system| system.element(kAXFocusedUIElementAttribute).ok().flatten())
+        else {
             return false;
         };
         // SAFETY: Both element references are live CF objects.
@@ -472,14 +520,14 @@ impl Element {
 // Keyboard
 // ---------------------------------------------------------------------------------------------
 
-pub fn modifiers_down() -> bool {
+pub(crate) fn modifiers_down() -> bool {
     // SAFETY: HID_SYSTEM_STATE is a valid CGEventSourceStateID.
     let flags = unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) };
     flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
 }
 
 /// Sends Cmd+<letter>. Fails without Accessibility trust, where macOS would drop it silently.
-pub fn send_shortcut(letter: char) -> Result<()> {
+pub(crate) fn send_shortcut(letter: char) -> Result<()> {
     if !accessibility_trusted() {
         bail!("Duma needs Accessibility permission to paste");
     }
@@ -495,6 +543,7 @@ pub fn send_shortcut(letter: char) -> Result<()> {
         // SAFETY: The source is live and zero is a valid suppression interval.
         unsafe { CGEventSourceSetLocalEventsSuppressionInterval(source.0, 0.0) };
     }
+    let marker = i64::try_from(crate::INJECTED_MARKER)?;
     for down in [true, false] {
         // SAFETY: CG accepts a null source or a live CGEventSource and key is an ANSI key code.
         let event = unsafe { CGEventCreateKeyboardEvent(source.0, key, down) };
@@ -505,7 +554,7 @@ pub fn send_shortcut(letter: char) -> Result<()> {
         // SAFETY: event is a live CGEvent and FLAG_COMMAND is the command modifier flag.
         unsafe { CGEventSetFlags(event.0, FLAG_COMMAND) };
         // SAFETY: The live event accepts an i64 in the user data field.
-        unsafe { CGEventSetIntegerValueField(event.0, EVENT_SOURCE_USER_DATA, crate::INJECTED_MARKER as i64) };
+        unsafe { CGEventSetIntegerValueField(event.0, EVENT_SOURCE_USER_DATA, marker) };
         // SAFETY: The live event may be posted to the hardware event tap.
         unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
         if down {
@@ -515,7 +564,7 @@ pub fn send_shortcut(letter: char) -> Result<()> {
     Ok(())
 }
 
-/// An owned CGEvent or CGEventSource, both Core Foundation types.
+/// An owned `CGEvent` or `CGEventSource`, both Core Foundation types.
 struct CgObject(*mut c_void);
 
 impl Drop for CgObject {
@@ -535,13 +584,26 @@ fn pasteboard() -> Retained<NSPasteboard> {
     NSPasteboard::generalPasteboard()
 }
 
-/// Every item and type on the general pasteboard, except file promises (resolving them is slow and has side effects).
+/// Saved items and their types from the general pasteboard.
 pub struct ClipboardSnapshot {
     items: Vec<Vec<(String, Vec<u8>)>>,
     sequence: u64,
 }
 
+impl std::fmt::Debug for ClipboardSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardSnapshot")
+            .field("format_count", &self.format_count())
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ClipboardSnapshot {
+    /// Saves the data for each pasteboard item.
+    ///
+    /// # Errors
+    /// Returns an error if the clipboard is inaccessible or cannot be copied safely.
     pub fn capture() -> Result<Self> {
         autoreleasepool(|_| {
             let started = std::time::Instant::now();
@@ -550,9 +612,9 @@ impl ClipboardSnapshot {
             let board = pasteboard();
             let sequence = clipboard_sequence();
             if let Some(pasteboard_items) = board.pasteboardItems() {
-                for item in pasteboard_items.iter() {
+                for item in &*pasteboard_items {
                     let mut entries = Vec::new();
-                    for kind in item.types().iter() {
+                    for kind in &*item.types() {
                         let name = kind.to_string();
                         if name.contains("promise") {
                             bail!("clipboard contains a file promise that cannot be backed up");
@@ -560,9 +622,12 @@ impl ClipboardSnapshot {
                         if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
                             bail!("clipboard too large to back up ({total} bytes)");
                         }
-                        let data = item.dataForType(&kind)
-                            .ok_or_else(|| anyhow!("clipboard format {name} could not be backed up"))?;
-                        if started.elapsed().as_millis() > 250 || data.len() > 64 * 1024 * 1024 - total {
+                        let data = item.dataForType(&kind).ok_or_else(|| {
+                            anyhow!("clipboard format {name} could not be backed up")
+                        })?;
+                        if started.elapsed().as_millis() > 250
+                            || data.len() > 64 * 1024 * 1024 - total
+                        {
                             bail!("clipboard too large or slow to back up ({total} bytes saved)");
                         }
                         let bytes = data.to_vec();
@@ -579,10 +644,15 @@ impl ClipboardSnapshot {
         })
     }
 
+    /// Number of saved clipboard formats.
     pub fn format_count(&self) -> usize {
         self.items.iter().map(Vec::len).sum()
     }
 
+    /// Writes the saved contents to the clipboard.
+    ///
+    /// # Errors
+    /// Returns an error if the platform cannot publish the saved contents.
     pub fn restore(&self) -> Result<()> {
         self.restore_inner(None)?;
         Ok(())
@@ -631,11 +701,11 @@ fn write_objects(
     Ok(())
 }
 
-pub fn clipboard_sequence() -> u64 {
-    autoreleasepool(|_| pasteboard().changeCount() as u64)
+pub(crate) fn clipboard_sequence() -> u64 {
+    autoreleasepool(|_| u64::try_from(pasteboard().changeCount()).unwrap_or(0))
 }
 
-pub fn clipboard_text() -> Option<String> {
+pub(crate) fn clipboard_text() -> Option<String> {
     autoreleasepool(|_| {
         // SAFETY: AppKit supplies a nonnull static NSString for the string pasteboard type.
         let kind = unsafe { NSPasteboardTypeString };

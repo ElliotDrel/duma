@@ -1,4 +1,4 @@
-//! Windows: UI Automation for field text and selection, Win32 clipboard, SendInput.
+//! Windows: UI Automation for field text and selection, Win32 clipboard, `SendInput`.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -6,7 +6,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::DataExchange::{
@@ -14,14 +14,21 @@ use windows::Win32::System::DataExchange::{
     GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_CONTROLTYPE_ID,
+    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -30,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
     HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows::core::{AgileReference, BSTR, Interface, PWSTR, w};
+use windows::core::{AgileReference, BOOL, BSTR, Interface, PWSTR, w};
 
 use crate::{AppContext, FieldInfo, FieldState, Focus};
 
@@ -64,10 +71,12 @@ fn automation() -> Result<IUIAutomation> {
     Ok(automation)
 }
 
+/// Windows UI Automation needs no separate Accessibility grant.
 pub fn accessibility_trusted() -> bool {
     true
 }
 
+/// Windows UI Automation requires no permission prompt.
 pub fn request_accessibility() {}
 
 /// Windows has no secure-input mode equivalent; password fields are detected per element.
@@ -92,7 +101,7 @@ impl std::fmt::Debug for FieldHandle {
     }
 }
 
-pub fn focus() -> Focus {
+pub(crate) fn focus() -> Focus {
     let mut focus = Focus {
         app: app_context(),
         ..Default::default()
@@ -117,25 +126,35 @@ pub fn focus() -> Focus {
         AgileReference::new(&local.0),
         AgileReference::new(&automation),
     ) {
-        focus.field = Some(FieldHandle { element, automation });
+        focus.field = Some(FieldHandle {
+            element,
+            automation,
+        });
     }
     focus
 }
 
 impl FieldHandle {
     /// Reads the field text and selection.
+    ///
+    /// # Errors
+    /// Returns an error if the platform cannot read the captured field.
     pub fn read(&self) -> Result<FieldState> {
-        Ok(LocalField(self.element.resolve()?).read()?)
+        LocalField(self.element.resolve()?).read()
     }
 
     /// Selects the exact text at the UTF-16 offset, or the match nearest that offset.
+    ///
+    /// # Errors
+    /// Returns an error if the match is gone or the platform rejects the selection.
     pub fn select(&self, start: usize, expected: &str) -> Result<()> {
         LocalField(self.element.resolve()?).select(start, expected)
     }
 
     /// Whether this element still has keyboard focus.
     pub fn is_focused(&self) -> bool {
-        let (Ok(automation), Ok(element)) = (self.automation.resolve(), self.element.resolve()) else {
+        let (Ok(automation), Ok(element)) = (self.automation.resolve(), self.element.resolve())
+        else {
             return false;
         };
         // SAFETY: The agile reference resolved automation in this apartment.
@@ -143,8 +162,7 @@ impl FieldHandle {
             return false;
         };
         // SAFETY: Both element interfaces and automation are valid in this apartment.
-        unsafe { automation.CompareElements(&focused, &element) }
-            .is_ok_and(|same| same.as_bool())
+        unsafe { automation.CompareElements(&focused, &element) }.is_ok_and(BOOL::as_bool)
     }
 }
 
@@ -154,18 +172,27 @@ struct LocalField(IUIAutomationElement);
 impl LocalField {
     fn info(&self) -> FieldInfo {
         // SAFETY: This element belongs to the current COM apartment.
-        let role = unsafe { self.0.CurrentControlType() }.ok().map(|t| control_type_name(t.0));
-        FieldInfo { role, is_secure: self.is_password() }
+        let role = unsafe { self.0.CurrentControlType() }
+            .ok()
+            .map(|t| control_type_name(t.0));
+        FieldInfo {
+            role,
+            is_secure: self.is_password(),
+        }
     }
 
     fn is_password(&self) -> bool {
         // SAFETY: This element belongs to the current COM apartment.
-        unsafe { self.0.CurrentIsPassword() }.is_ok_and(|b| b.as_bool())
+        unsafe { self.0.CurrentIsPassword() }.is_ok_and(BOOL::as_bool)
     }
 
     fn text_pattern(&self) -> Option<IUIAutomationTextPattern> {
         // SAFETY: The text pattern ID matches the requested COM interface on this element.
-        unsafe { self.0.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.ok()
+        unsafe {
+            self.0
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+        }
+        .ok()
     }
 
     fn read(&self) -> Result<FieldState> {
@@ -197,7 +224,10 @@ impl LocalField {
             return Ok(state);
         }
         // SAFETY: The value pattern ID matches the requested COM interface on this element.
-        if let Ok(value) = unsafe { self.0.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+        if let Ok(value) = unsafe {
+            self.0
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        } {
             return Ok(FieldState {
                 // SAFETY: The pattern is live in the apartment where it was obtained.
                 text: Some(unsafe { value.CurrentValue()? }.to_string()),
@@ -214,11 +244,22 @@ impl LocalField {
         // SAFETY: document is a live range in this apartment.
         let range = unsafe { document.Clone()? };
         // SAFETY: Both arguments refer to the same live range and endpoints are valid.
-        unsafe { range.MoveEndpointByRange(TextPatternRangeEndpoint_End, &range, TextPatternRangeEndpoint_Start)? };
+        unsafe {
+            range.MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                &range,
+                TextPatternRangeEndpoint_Start,
+            )?;
+        };
+        let offset = i32::try_from(start).context("text offset exceeds the UI Automation range")?;
+        let length = i32::try_from(crate::utf16_len(expected))
+            .context("text length exceeds the UI Automation range")?;
         // SAFETY: range is live and TextUnit_Character is a valid UIA unit.
-        unsafe { range.Move(TextUnit_Character, start as i32)? };
+        unsafe { range.Move(TextUnit_Character, offset)? };
         // SAFETY: range is live; the end endpoint and character unit are valid.
-        unsafe { range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, crate::utf16_len(expected) as i32)? };
+        unsafe {
+            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, length)?
+        };
         // SAFETY: range is live; -1 requests all text in the range.
         if unsafe { range.GetText(-1)? } == expected {
             // SAFETY: range is valid and the text was checked just above.
@@ -239,7 +280,13 @@ impl LocalField {
             // SAFETY: document is a live range in this apartment.
             let rest = unsafe { document.Clone()? };
             // SAFETY: Both ranges are live, from the same element, and the endpoints are valid.
-            unsafe { rest.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &found, TextPatternRangeEndpoint_End)? };
+            unsafe {
+                rest.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_Start,
+                    &found,
+                    TextPatternRangeEndpoint_End,
+                )?;
+            };
             if best.as_ref().is_none_or(|(d, _)| distance < *d) {
                 best = Some((distance, found));
             }
@@ -260,9 +307,17 @@ fn prefix_len(document: &IUIAutomationTextRange, range: &IUIAutomationTextRange)
     // SAFETY: document is a live range in the current COM apartment.
     let prefix = unsafe { document.Clone()? };
     // SAFETY: Both ranges were obtained from the same element in this apartment.
-    unsafe { prefix.MoveEndpointByRange(TextPatternRangeEndpoint_End, range, TextPatternRangeEndpoint_Start)? };
+    unsafe {
+        prefix.MoveEndpointByRange(
+            TextPatternRangeEndpoint_End,
+            range,
+            TextPatternRangeEndpoint_Start,
+        )?;
+    };
     // SAFETY: prefix is a live range and -1 requests all its text.
-    Ok(crate::utf16_len(&unsafe { prefix.GetText(-1)? }.to_string()))
+    Ok(crate::utf16_len(
+        &unsafe { prefix.GetText(-1)? }.to_string(),
+    ))
 }
 
 fn app_context() -> AppContext {
@@ -273,7 +328,7 @@ fn app_context() -> AppContext {
     }
     let mut pid = 0u32;
     // SAFETY: pid is writable and the API handles a window that closed since the query.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
     let mut title = [0u16; 512];
     // SAFETY: title is a writable buffer whose capacity is passed by the binding.
     let len = unsafe { GetWindowTextW(hwnd, &mut title) };
@@ -287,14 +342,17 @@ fn app_context() -> AppContext {
                 .map(|s| s.to_string_lossy().into_owned())
         }),
         app_id: exe,
-        pid: Some(pid as i32),
-        window_title: Some(String::from_utf16_lossy(&title[..len.max(0) as usize])),
+        pid: i32::try_from(pid).ok(),
+        window_title: Some(String::from_utf16_lossy(
+            &title[..usize::try_from(len).unwrap_or(0)],
+        )),
         is_elevated: target_elevated && !self_elevated,
     }
 }
 
 /// Whether a process runs elevated. `None` (access denied) usually means it does.
 fn process_elevated(pid: u32) -> Option<bool> {
+    let elevation_size = u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).ok()?;
     let own = pid == std::process::id();
     let process = if own {
         // SAFETY: This query returns a pseudo-handle that does not need closing.
@@ -305,7 +363,7 @@ fn process_elevated(pid: u32) -> Option<bool> {
     };
     let mut token = HANDLE::default();
     // SAFETY: process is valid and token is writable storage for the output handle.
-    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) };
     if !own {
         // SAFETY: We own the real handle returned by OpenProcess and no longer need it.
         let _ = unsafe { CloseHandle(process) };
@@ -319,8 +377,8 @@ fn process_elevated(pid: u32) -> Option<bool> {
             token,
             TokenElevation,
             Some(std::ptr::from_mut(&mut elevation).cast::<c_void>()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
+            elevation_size,
+            &raw mut size,
         )
     };
     // SAFETY: We own the query token and no longer need it.
@@ -330,21 +388,31 @@ fn process_elevated(pid: u32) -> Option<bool> {
 }
 
 fn process_path(pid: u32) -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut size = u32::try_from(buffer.len()).ok()?;
     // SAFETY: Non-inheritable query-only handle; an invalid PID produces an error.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buffer = [0u16; 1024];
-    let mut size = buffer.len() as u32;
     // SAFETY: The live handle has query access and size is the writable buffer capacity.
     let result = unsafe {
-        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size)
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &raw mut size,
+        )
     };
     // SAFETY: The handle was allocated by OpenProcess and is no longer needed.
     let _ = unsafe { CloseHandle(process) };
     result.ok()?;
-    Some(String::from_utf16_lossy(&buffer[..size as usize]))
+    Some(String::from_utf16_lossy(
+        &buffer[..usize::try_from(size).ok()?],
+    ))
 }
 
-#[allow(non_upper_case_globals)]
+#[expect(
+    non_upper_case_globals,
+    reason = "Win32 names the UI Automation constants in mixed case"
+)]
 fn control_type_name(id: i32) -> String {
     let name = match UIA_CONTROLTYPE_ID(id) {
         UIA_EditControlTypeId => "Edit",
@@ -364,27 +432,23 @@ fn control_type_name(id: i32) -> String {
 // Keyboard
 // ---------------------------------------------------------------------------------------------
 
-pub fn modifiers_down() -> bool {
+pub(crate) fn modifiers_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()
         .any(|vk| {
             // SAFETY: vk contains one of the valid modifier keys above.
-            (unsafe { GetAsyncKeyState(vk.0 as i32) }) < 0
+            (unsafe { GetAsyncKeyState(i32::from(vk.0)) }) < 0
         })
 }
 
-fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: crate::INJECTED_MARKER,
             },
@@ -392,19 +456,20 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-/// Sends Ctrl+<letter> as one atomic SendInput batch. Elevated targets drop it silently (UIPI);
+/// Sends Ctrl+<letter> as one atomic `SendInput` batch. Elevated targets drop it silently (UIPI);
 /// check `AppContext::is_elevated` first.
-pub fn send_shortcut(letter: char) -> Result<()> {
-    let vk = VIRTUAL_KEY(letter.to_ascii_uppercase() as u16);
+pub(crate) fn send_shortcut(letter: char) -> Result<()> {
+    let vk = VIRTUAL_KEY(u16::try_from(u32::from(letter.to_ascii_uppercase()))?);
     let inputs = [
-        key(VK_CONTROL, false),
-        key(vk, false),
-        key(vk, true),
-        key(VK_CONTROL, true),
+        key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        key(vk, KEYBD_EVENT_FLAGS(0)),
+        key(vk, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
+    let stride = i32::try_from(std::mem::size_of::<INPUT>())?;
     // SAFETY: inputs contains initialized INPUT_KEYBOARD entries and the stride matches INPUT.
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
+    let sent = unsafe { SendInput(&inputs, stride) };
+    if usize::try_from(sent)? != inputs.len() {
         bail!("SendInput delivered {sent} of {} events", inputs.len());
     }
     Ok(())
@@ -414,10 +479,10 @@ pub fn send_shortcut(letter: char) -> Result<()> {
 // Clipboard
 // ---------------------------------------------------------------------------------------------
 
-/// Formats whose data is a GDI or private handle, not an HGLOBAL. Byte-based equivalents (CF_DIB) are kept.
+/// Formats whose ownership contract cannot safely be reproduced from copied bytes.
 fn is_handle_format(format: u32) -> bool {
     matches!(format, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E)
-        || (0x200..=0x3FF).contains(&format)
+        || (0x200..=0x2FF).contains(&format)
 }
 
 // Use a window owned by this thread for writes. OpenClipboard(NULL) makes EmptyClipboard
@@ -433,9 +498,14 @@ impl ClipboardWindow {
                 w!("STATIC"),
                 w!(""),
                 WINDOW_STYLE(0),
-                0, 0, 0, 0,
+                0,
+                0,
+                0,
+                0,
                 Some(HWND_MESSAGE),
-                None, None, None,
+                None,
+                None,
+                None,
             )?
         };
         Ok(Self(hwnd))
@@ -477,13 +547,26 @@ pub struct ClipboardSnapshot {
     sequence: u64,
 }
 
+impl std::fmt::Debug for ClipboardSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardSnapshot")
+            .field("format_count", &self.format_count())
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ClipboardSnapshot {
     /// Has a time and size budget; over budget it fails so the caller can leave the clipboard alone.
+    ///
+    /// # Errors
+    /// Returns an error if the clipboard is inaccessible or cannot be copied safely.
     pub fn capture() -> Result<Self> {
         let _guard = ClipboardGuard::open(None)?;
         let started = Instant::now();
         let mut total = 0usize;
         let mut formats = Vec::new();
+        let mut needs_dib = false;
         let mut format = 0;
         loop {
             if started.elapsed() > CAPTURE_TIME_BUDGET || total > CAPTURE_BYTE_BUDGET {
@@ -495,18 +578,33 @@ impl ClipboardSnapshot {
             // SAFETY: The clipboard is open and format is zero or the previous entry.
             format = unsafe { EnumClipboardFormats(format) };
             if format == 0 {
+                // SAFETY: This reads the caller's last error immediately after enumeration.
+                unsafe { GetLastError() }
+                    .ok()
+                    .context("enumerating clipboard formats")?;
                 break;
             }
             if is_handle_format(format) {
-                continue;
+                if matches!(format, 2 | 9) {
+                    // Windows can synthesize CF_BITMAP and CF_PALETTE from CF_DIB/CF_DIBV5.
+                    needs_dib = true;
+                    continue;
+                }
+                bail!("clipboard format {format} cannot be backed up safely");
             }
             // SAFETY: The clipboard is open and format was returned by EnumClipboardFormats.
             let handle = unsafe { GetClipboardData(format) }.context("reading clipboard data")?;
             // SAFETY: Handle formats were excluded and the clipboard stays open during the read.
             let bytes = unsafe { global_bytes(handle, CAPTURE_BYTE_BUDGET - total) }
                 .ok_or_else(|| anyhow!("clipboard format {format} could not be backed up"))?;
+            if started.elapsed() > CAPTURE_TIME_BUDGET {
+                bail!("clipboard took too long to back up");
+            }
             total += bytes.len();
             formats.push((format, bytes));
+        }
+        if needs_dib && !formats.iter().any(|(format, _)| matches!(format, 8 | 17)) {
+            bail!("clipboard bitmap or palette has no device-independent backup");
         }
         Ok(Self {
             formats,
@@ -514,10 +612,15 @@ impl ClipboardSnapshot {
         })
     }
 
+    /// Number of saved clipboard formats.
     pub fn format_count(&self) -> usize {
         self.formats.len()
     }
 
+    /// Writes the saved contents to the clipboard.
+    ///
+    /// # Errors
+    /// Returns an error if the platform cannot publish the saved contents.
     pub fn restore(&self) -> Result<()> {
         self.restore_inner(None)?;
         Ok(())
@@ -590,7 +693,8 @@ struct ClipboardMemory(HGLOBAL);
 impl ClipboardMemory {
     fn new(bytes: &[u8]) -> Result<Self> {
         // SAFETY: The allocation size is nonzero and the handle is owned by ClipboardMemory.
-        let memory = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))? });
+        let memory =
+            Self(unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1))? });
         // SAFETY: The handle came from GlobalAlloc with GMEM_MOVEABLE and still belongs to memory.
         let pointer = unsafe { GlobalLock(memory.0) };
         if pointer.is_null() {
@@ -619,15 +723,15 @@ impl Drop for ClipboardMemory {
     }
 }
 
-pub fn clipboard_sequence() -> u64 {
+pub(crate) fn clipboard_sequence() -> u64 {
     // SAFETY: This query takes no arguments and does not access caller memory.
-    unsafe { GetClipboardSequenceNumber() as u64 }
+    u64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-pub fn clipboard_text() -> Option<String> {
+pub(crate) fn clipboard_text() -> Option<String> {
     let _guard = ClipboardGuard::open(None).ok()?;
     // SAFETY: The guard keeps the clipboard open and CF_UNICODETEXT uses an HGLOBAL.
-    let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.ok()?;
+    let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
     // SAFETY: handle is the CF_UNICODETEXT HGLOBAL and the open guard is still held.
     let bytes = unsafe { global_bytes(handle, usize::MAX) }?;
     let units: Vec<u16> = bytes
@@ -678,11 +782,11 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ClipboardSnapshot, clipboard_text};
 
     /// Touches the real clipboard (and restores it); run with `cargo test -- --ignored`.
     #[test]
-    #[ignore]
+    #[ignore = "uses the real system clipboard"]
     fn clipboard_round_trip_restores_previous_text() {
         let original = ClipboardSnapshot::capture().unwrap();
         crate::set_clipboard_text("before").unwrap();

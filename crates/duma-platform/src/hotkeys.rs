@@ -10,11 +10,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use handy_keys::{BlockingHotkeys, Error, Hotkey, KeyEvent, KeyboardListener};
 
+/// A registered shortcut press, release or synthetic release after rebinding.
 #[derive(Clone, Debug)]
 pub struct HotkeyEvent {
+    /// Logical action name assigned in the bindings.
     pub name: String,
+    /// Whether the shortcut was pressed.
     pub pressed: bool,
-    /// When the hook saw the key, so tap/hold decisions and timings don't include queueing delay.
+    /// When the hotkey worker received the event, before it forwards it to the application.
     pub at: Instant,
 }
 
@@ -77,6 +80,9 @@ pub struct Hotkeys {
 
 impl Hotkeys {
     /// Starts the hook and forwards press/release events for registered bindings to `events`.
+    ///
+    /// # Errors
+    /// Returns an error if the system hook or its worker cannot start.
     pub fn start(events: Sender<HotkeyEvent>) -> Result<Self> {
         let blocking = Arc::new(Mutex::new(HashSet::new()));
         let listener = KeyboardListener::new_with_blocking(Arc::clone(&blocking))
@@ -93,13 +99,19 @@ impl Hotkeys {
             .spawn(move || {
                 // handy-keys 0.3.5 exposes no way to interrupt recv() while it owns
                 // the listener. The timeout bounds idle shutdown without delaying events.
-                while matches!(stopping.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                while matches!(
+                    stopping.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ) {
                     let raw = match listener.recv_timeout(Duration::from_millis(100)) {
                         Ok(raw) => raw,
                         Err(Error::Timeout) => continue,
                         Err(_) => break,
                     };
-                    if thread_state.lock().expect("hotkey state poisoned").forward(&raw).is_err() {
+                    let Ok(mut state) = thread_state.lock() else {
+                        break;
+                    };
+                    if state.forward(&raw).is_err() {
                         break;
                     }
                 }
@@ -120,14 +132,24 @@ impl Hotkeys {
     pub fn set_bindings(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         let mut wanted = HashMap::new();
         let mut failed = Vec::new();
-        for (name, binding) in bindings.iter().filter(|(_, binding)| !binding.trim().is_empty()) {
+        for (name, binding) in bindings
+            .iter()
+            .filter(|(_, binding)| !binding.trim().is_empty())
+        {
             match binding.parse::<Hotkey>() {
-                Ok(hotkey) => { wanted.insert(name, hotkey); }
+                Ok(hotkey) => {
+                    wanted.insert(name, hotkey);
+                }
                 Err(_) => failed.push((name.clone(), format!("{binding}: not a valid shortcut"))),
             }
         }
-        let mut state = self.hook.state.lock().expect("hotkey state poisoned");
-        let mut blocking = self.hook.blocking.lock().expect("blocking hotkeys poisoned");
+        let (Ok(mut state), Ok(mut blocking)) = (self.hook.state.lock(), self.hook.blocking.lock())
+        else {
+            return bindings
+                .iter()
+                .map(|(name, _)| (name.clone(), "the hotkey state is unavailable".into()))
+                .collect();
+        };
         let old_names = std::mem::take(&mut state.names);
         for (hotkey, name) in old_names {
             if wanted.get(&name) == Some(&hotkey) {
