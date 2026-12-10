@@ -2,7 +2,7 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-**Status (2026-12-10): prototype, not released.** The code on `main` is the first prototype: it uses your own OpenAI key, sends your audio and text to OpenAI for processing, and keeps its history and settings on one computer. There is no record of a dictation completing on a real microphone yet. The v1 in [docs/architecture.md](docs/architecture.md) (**dictate**, **spell check** a selection, **paste last** from any of your computers) is the target and is not built yet. [docs/findings-2026-12-10.md](docs/findings-2026-12-10.md) has the full review and the plan. [Future issues](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture) list what comes after v1.
+**Status (2026-12-10): prototype, not released.** The code has only the v1 features from [docs/architecture.md](docs/architecture.md): **dictate**, **spell check** a selection, **paste last** and cancel. It runs on one computer with your own OpenAI key (kept in the system keychain) and sends your audio and text to OpenAI for processing. Paste last uses this computer's last result, kept in memory. The cloud half of the v1 design (sign-in, Supabase, paste last from any of your computers) is not built. There is no record of a dictation completing on a real microphone yet. [docs/findings-2026-12-10.md](docs/findings-2026-12-10.md) has the full review and the plan. [Future issues](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture) list what comes after v1.
 
 ## Install
 
