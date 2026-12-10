@@ -12,16 +12,14 @@ export type ModelSettings = {
 export type Preset = { id: string; name: string; prompt: string; hotkey: string; model: string | null };
 
 export type Settings = {
-  hotkeys: { dictate: string; edit: string; undo: string; paste_last: string; cancel: string };
+  hotkeys: { dictate: string; undo: string; paste_last: string; cancel: string };
   transcription: { model: string; delay: string | null; languages: string[]; keywords: string[]; prompt: string | null };
   fallback_transcription_model: string;
   cleanup: ModelSettings;
   edit: ModelSettings;
   dictation_prompt: string;
-  edit_prompt: string;
   presets: Preset[];
   vocabulary: string[];
-  selection_mode: "instruct" | "replace";
   capture: {
     save_audio: boolean;
     watch_edits: boolean;

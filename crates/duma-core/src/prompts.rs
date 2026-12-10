@@ -2,7 +2,6 @@
 //! variable content goes in the input, delimited as data.
 
 use crate::settings::{Preset, Settings};
-use crate::store::Version;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PromptContext {
@@ -54,45 +53,6 @@ pub fn dictation(
     (settings.dictation_prompt.clone(), input)
 }
 
-/// `lineage` is the thread so far (oldest first, ending at the version being edited), if any.
-pub fn edit(
-    settings: &Settings,
-    lineage: &[Version],
-    current: Option<&str>,
-    instruction: &str,
-    context: &PromptContext,
-) -> (String, String) {
-    let mut input = context_block(context);
-    if lineage.len() > 1 {
-        input.push_str("<thread>\n");
-        for (n, version) in lineage.iter().enumerate() {
-            if let (Some(source), true) = (
-                &version.source,
-                version.kind == "instruction" || version.kind == "preset",
-            ) {
-                input.push_str(&format!(
-                    "<{} n=\"{n}\">{source}</{}>\n",
-                    version.kind, version.kind
-                ));
-            }
-            input.push_str(&format!(
-                "<version n=\"{n}\" kind=\"{}\">\n{}\n</version>\n",
-                version.kind, version.text
-            ));
-        }
-        input.push_str("</thread>\n");
-    }
-    match current {
-        Some(text) => input.push_str(&format!("<current_text>\n{text}\n</current_text>\n")),
-        None => input.push_str("<current_text></current_text>\n"),
-    }
-    input.push_str(&format!(
-        "<instruction>\n{}\n</instruction>",
-        instruction.trim()
-    ));
-    (settings.edit_prompt.clone(), input)
-}
-
 pub fn preset(preset: &Preset, text: &str) -> (String, String) {
     (
         format!(
@@ -116,40 +76,6 @@ pub fn hash(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn version(kind: &str, text: &str, source: Option<&str>) -> Version {
-        Version {
-            id: String::new(),
-            thread_id: String::new(),
-            parent_id: None,
-            created_at: String::new(),
-            kind: kind.into(),
-            text: text.into(),
-            source: source.map(str::to_string),
-            run_id: None,
-            model: None,
-        }
-    }
-
-    #[test]
-    fn edit_input_carries_thread_history() {
-        let settings = Settings::default();
-        let lineage = vec![
-            version("dictation", "First draft.", Some("first draft")),
-            version("instruction", "Shorter.", Some("make it shorter")),
-        ];
-        let (instructions, input) = edit(
-            &settings,
-            &lineage,
-            Some("Shorter."),
-            "more formal",
-            &PromptContext::default(),
-        );
-        assert_eq!(instructions, settings.edit_prompt);
-        assert!(input.contains("<instruction n=\"1\">make it shorter</instruction>"));
-        assert!(input.contains("<current_text>\nShorter.\n</current_text>"));
-        assert!(input.ends_with("<instruction>\nmore formal\n</instruction>"));
-    }
 
     #[test]
     fn dictation_wraps_transcript_as_data() {

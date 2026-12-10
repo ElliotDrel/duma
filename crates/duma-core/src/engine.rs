@@ -4,8 +4,7 @@
 //! a cancel key works at any time and stale presses are dropped. Slow work runs on a job thread:
 //!
 //! - **Dictate** (hold, or tap to toggle): stream audio to transcription while speaking; on release clean
-//!   up the transcript and paste. With text selected, the speech is an instruction for that text.
-//! - **Edit**: speak an instruction for the selection, or for Duma's last output when nothing is selected.
+//!   up the transcript and paste.
 //! - **Preset**: run a saved prompt on the selection or the last output.
 //! - **Undo**: put the previous version of the last output back.
 //! - **Paste last**: paste the last result again (recovery when a paste could not land).
@@ -31,7 +30,7 @@ use serde_json::{Value, json};
 use crate::log::{EventLog, now_rfc3339};
 use crate::paths::{Channel, Paths};
 use crate::prompts::{self, PromptContext};
-use crate::settings::{ModelSettings, Preset, SelectionMode, Settings};
+use crate::settings::{ModelSettings, Preset, Settings};
 use crate::store::{NewVersion, Store, ThreadSummary, Version};
 use crate::text;
 use crate::watch::{self, WatchHandle, WatchSpec};
@@ -39,7 +38,6 @@ use crate::watch::{self, WatchHandle, WatchSpec};
 const JOB_DONE: &str = "__job_done";
 /// Selections shorter than this are too ambiguous to match to an earlier thread by text.
 const MIN_THREAD_MATCH_CHARS: usize = 12;
-const LINEAGE_LIMIT: usize = 8;
 /// Apps where Ctrl+C means "interrupt", so the clipboard selection fallback must not run.
 const TERMINALS: &[&str] = &[
     "windowsterminal",
@@ -191,14 +189,7 @@ impl Run {
 // State machine
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Spoken {
-    Dictate,
-    Edit,
-}
-
 struct Recording {
-    kind: Spoken,
     key: String,
     pressed_at: Instant,
     hands_free: bool,
@@ -316,8 +307,7 @@ impl Engine {
                     return State::Idle;
                 }
                 match event.name.as_str() {
-                    "dictate" => self.start_recording(Spoken::Dictate, event),
-                    "edit" => self.start_recording(Spoken::Edit, event),
+                    "dictate" => self.start_recording(event),
                     name if name == "undo"
                         || name == "paste_last"
                         || name.starts_with("preset:") =>
@@ -376,12 +366,9 @@ impl Engine {
         }
     }
 
-    fn start_recording(&self, kind: Spoken, event: HotkeyEvent) -> State {
+    fn start_recording(&self, event: HotkeyEvent) -> State {
         let inner = &self.inner;
-        let action = match kind {
-            Spoken::Dictate => "dictate",
-            Spoken::Edit => "edit",
-        };
+        let action = "dictate";
         let mut run = Run::new(action, &event.name, event.at);
         let Some(api_key) = inner.api_key.read().unwrap().clone() else {
             inner.message("error", "Add your OpenAI API key in Duma's settings first.");
@@ -448,7 +435,6 @@ impl Engine {
             hands_free: false,
         });
         State::Recording(Box::new(Recording {
-            kind,
             key: event.name,
             pressed_at: event.at,
             hands_free: false,
@@ -506,11 +492,9 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
         let engine = self.clone();
-        let kind = recording.kind;
         let (transcript, focus) = (recording.transcript, recording.focus);
         std::thread::spawn(move || {
-            engine
-                .run_job(move |e| e.spoken_job(kind, run, samples, transcript, focus, &job_cancel))
+            engine.run_job(move |e| e.spoken_job(run, samples, transcript, focus, &job_cancel))
         });
         State::Working(cancel)
     }
@@ -559,7 +543,6 @@ impl Target {
 impl Engine {
     fn spoken_job(
         &self,
-        kind: Spoken,
         mut run: Run,
         samples: Vec<f32>,
         transcript: tokio::task::JoinHandle<Transcript>,
@@ -620,48 +603,7 @@ impl Engine {
             return Ok(());
         }
 
-        let selection = if excluded {
-            None
-        } else {
-            focus.state.selected_text.clone().filter(|s| !s.is_empty())
-        };
-        let result = match (kind, selection) {
-            (Spoken::Dictate, Some(selection))
-                if settings.selection_mode == SelectionMode::Instruct =>
-            {
-                self.instruct(
-                    &mut run,
-                    &settings,
-                    &focus,
-                    Target::Selection(selection),
-                    &spoken,
-                    excluded,
-                    cancel,
-                )
-            }
-            (Spoken::Dictate, _) => {
-                self.dictate(&mut run, &settings, &focus, &spoken, excluded, cancel)
-            }
-            (Spoken::Edit, Some(selection)) => self.instruct(
-                &mut run,
-                &settings,
-                &focus,
-                Target::Selection(selection),
-                &spoken,
-                excluded,
-                cancel,
-            ),
-            (Spoken::Edit, None) => {
-                self.stop_watch();
-                let target = self
-                    .last_output_target()
-                    .map(Target::LastOutput)
-                    .unwrap_or(Target::Cursor);
-                self.instruct(
-                    &mut run, &settings, &focus, target, &spoken, excluded, cancel,
-                )
-            }
-        };
+        let result = self.dictate(&mut run, &settings, &focus, &spoken, excluded, cancel);
         self.finish_run(run, result)
     }
 
@@ -856,69 +798,6 @@ impl Engine {
         run.thread_id = Some(resolved.0.clone());
         run.parent_version_id = resolved.1.as_ref().map(|v| v.id.clone());
         Ok(resolved)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn instruct(
-        &self,
-        run: &mut Run,
-        settings: &Settings,
-        focus: &Focus,
-        target: Target,
-        instruction: &str,
-        excluded: bool,
-        cancel: &AtomicBool,
-    ) -> Result<()> {
-        run.action = format!("{}:instruction", run.action);
-        run.target = Some(target.name().into());
-        let (thread_id, parent) = self.resolve_thread(run, focus, &target)?;
-        let lineage = match &parent {
-            Some(parent) => {
-                let store = self.inner.store.lock().unwrap();
-                let mut chain = store.lineage(&thread_id, LINEAGE_LIMIT)?;
-                if chain.last().map(|v| &v.id) != Some(&parent.id) {
-                    chain = vec![parent.clone()];
-                }
-                chain
-            }
-            None => Vec::new(),
-        };
-        self.inner.ui(UiEvent::Working {
-            label: "Editing".into(),
-        });
-        let context = self.prompt_context(focus, excluded, settings);
-        let (instructions, input) =
-            prompts::edit(settings, &lineage, target.text(), instruction, &context);
-        let output = self
-            .call_model(
-                run,
-                "edit_instruction",
-                &settings.edit,
-                &instructions,
-                input,
-                settings,
-            )
-            .map(|o| text::strip_wrapping(&o, target.text().unwrap_or(instruction)))
-            .ok_or_else(|| anyhow!("The edit model failed; nothing was changed."))?;
-        if cancel.load(Ordering::SeqCst) {
-            run.cancelled = true;
-            return Ok(());
-        }
-        run.output_text = Some(output.clone());
-        self.deliver(run, settings, focus, &target, &output, excluded)?;
-        if run.inserted {
-            let version = self.inner.store.lock().unwrap().add_version(NewVersion {
-                thread_id: &thread_id,
-                parent_id: parent.as_ref().map(|p| p.id.as_str()),
-                kind: "instruction",
-                text: &output,
-                source: Some(instruction),
-                run_id: Some(&run.run_id),
-                model: Some(&settings.edit.model),
-            })?;
-            self.after_insert(run, settings, focus, &thread_id, &version, excluded);
-        }
-        Ok(())
     }
 
     /// Preset, undo and paste-last: no recording.
@@ -1337,8 +1216,6 @@ impl Inner {
             "cleanup": settings.cleanup,
             "edit": settings.edit,
             "dictation_prompt_hash": prompts::hash(&settings.dictation_prompt),
-            "edit_prompt_hash": prompts::hash(&settings.edit_prompt),
-            "selection_mode": settings.selection_mode,
             "vocabulary_size": settings.vocabulary.len(),
             "openai_store": settings.openai_store,
         })

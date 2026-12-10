@@ -18,23 +18,11 @@ You turn dictated speech into the text the speaker meant to type.
 - Use the context only to match spelling of names and terms and the style of the destination app.
 Return only the cleaned text, with no quotes or commentary.";
 
-pub const EDIT_PROMPT: &str = "\
-You edit a piece of text in place for the user. They speak an instruction; you return the full new version.
-- Apply the instruction to the current text and keep everything it does not ask to change.
-- The thread shows earlier versions and instructions for this same text. Use it to resolve references like \
-\"undo that\", \"the second point\" or \"like before\".
-- If the instruction asks for new content (a reply, a draft), write it.
-- If the speech is clearly replacement text rather than an instruction, return it cleaned up as the new text.
-- The instruction is transcribed speech: ignore fillers and apply its self-corrections.
-Return only the new text, with no quotes, labels or commentary.";
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Hotkeys {
-    /// Hold to dictate; tap to toggle hands-free. With text selected, the speech edits the selection.
+    /// Hold to dictate; tap to toggle hands-free.
     pub dictate: String,
-    /// Hold and speak an instruction for the selection, or for Duma's last output when nothing is selected.
-    pub edit: String,
     /// Restore the previous version of Duma's last output.
     pub undo: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
@@ -47,7 +35,6 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             dictate: "Ctrl+Alt+Space".into(),
-            edit: "Ctrl+Alt+E".into(),
             undo: "Ctrl+Alt+Z".into(),
             paste_last: "Ctrl+Alt+V".into(),
             cancel: "Escape".into(),
@@ -126,16 +113,6 @@ fn default_presets() -> Vec<Preset> {
     ]
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum SelectionMode {
-    /// Speech with text selected is an instruction for that text (the model still accepts plain replacements).
-    #[default]
-    Instruct,
-    /// Speech with text selected replaces it, like ordinary dictation.
-    Replace,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Capture {
@@ -185,11 +162,9 @@ pub struct Settings {
     pub cleanup: ModelSettings,
     pub edit: ModelSettings,
     pub dictation_prompt: String,
-    pub edit_prompt: String,
     pub presets: Vec<Preset>,
     /// Names and terms passed to transcription as keywords and to the models as preferred spellings.
     pub vocabulary: Vec<String>,
-    pub selection_mode: SelectionMode,
     pub capture: Capture,
     /// Let OpenAI keep responses server-side (off: Duma's local log already has everything).
     pub openai_store: bool,
@@ -213,10 +188,8 @@ impl Default for Settings {
                 ..ModelSettings::default()
             },
             dictation_prompt: DICTATION_PROMPT.into(),
-            edit_prompt: EDIT_PROMPT.into(),
             presets: default_presets(),
             vocabulary: Vec::new(),
-            selection_mode: SelectionMode::Instruct,
             capture: Capture::default(),
             openai_store: false,
             microphone: None,
@@ -246,7 +219,6 @@ impl Settings {
     pub fn bindings(&self, include_cancel: bool) -> Vec<(String, String)> {
         let mut bindings = vec![
             ("dictate".to_string(), self.hotkeys.dictate.clone()),
-            ("edit".to_string(), self.hotkeys.edit.clone()),
             ("undo".to_string(), self.hotkeys.undo.clone()),
             ("paste_last".to_string(), self.hotkeys.paste_last.clone()),
         ];

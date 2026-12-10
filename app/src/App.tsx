@@ -322,22 +322,12 @@ function SettingsPage({
 
       <h2>Shortcuts</h2>
       <div className="card grid2">
-        {(["dictate", "edit", "undo", "paste_last", "cancel"] as const).map((k) => (
+        {(["dictate", "undo", "paste_last", "cancel"] as const).map((k) => (
           <label key={k}>
-            {{ dictate: "Dictate (hold, or tap for hands-free)", edit: "Voice edit", undo: "Undo last change", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
+            {{ dictate: "Dictate (hold, or tap for hands-free)", undo: "Undo last change", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
             <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
           </label>
         ))}
-        <label>
-          With text selected, dictation…
-          <select
-            value={draft.selection_mode}
-            onChange={(e) => set("selection_mode", e.target.value as Settings["selection_mode"])}
-          >
-            <option value="instruct">edits the selection (speech is an instruction)</option>
-            <option value="replace">replaces the selection</option>
-          </select>
-        </label>
       </div>
 
       <h2>Vocabulary</h2>
@@ -397,17 +387,13 @@ function SettingsPage({
           Dictation cleanup
           <textarea rows={8} value={draft.dictation_prompt} onChange={(e) => set("dictation_prompt", e.target.value)} />
         </label>
-        <label>
-          Voice edits
-          <textarea rows={8} value={draft.edit_prompt} onChange={(e) => set("edit_prompt", e.target.value)} />
-        </label>
         <button
           onClick={async () => {
             const defaults = await api.defaultSettings();
-            setDraft({ ...draft, dictation_prompt: defaults.dictation_prompt, edit_prompt: defaults.edit_prompt });
+            setDraft({ ...draft, dictation_prompt: defaults.dictation_prompt });
           }}
         >
-          Restore default prompts
+          Restore default prompt
         </button>
       </div>
 

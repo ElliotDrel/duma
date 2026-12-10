@@ -7,7 +7,6 @@ type View = { tone: "listen" | "work" | "done" | "info" | "error"; label: string
 
 const ACTION_LABELS: Record<string, string> = {
   dictate: "Listening",
-  edit: "Listening for an edit",
 };
 
 function reduce(view: View | null, event: UiEvent): View | null {
