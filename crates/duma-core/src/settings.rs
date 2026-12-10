@@ -106,8 +106,6 @@ pub struct Settings {
     pub cleanup: ModelSettings,
     pub edit: ModelSettings,
     pub dictation_prompt: String,
-    /// Names and terms passed to transcription as keywords and to the models as preferred spellings.
-    pub vocabulary: Vec<String>,
     pub capture: Capture,
     /// Let OpenAI keep responses server-side (off: Duma's local log already has everything).
     pub openai_store: bool,
@@ -131,7 +129,6 @@ impl Default for Settings {
                 ..ModelSettings::default()
             },
             dictation_prompt: DICTATION_PROMPT.into(),
-            vocabulary: Vec::new(),
             capture: Capture::default(),
             openai_store: false,
             microphone: None,
@@ -178,16 +175,6 @@ impl Settings {
             .iter()
             .any(|e| !e.trim().is_empty() && haystack.contains(&e.trim().to_lowercase()))
     }
-
-    pub fn transcribe_config(&self) -> TranscribeConfig {
-        let mut config = self.transcription.clone();
-        for word in &self.vocabulary {
-            if !config.keywords.contains(word) {
-                config.keywords.push(word.clone());
-            }
-        }
-        config
-    }
 }
 
 #[cfg(test)]
@@ -197,9 +184,7 @@ mod tests {
     #[test]
     fn partial_file_keeps_defaults() {
         let settings: Settings =
-            serde_json::from_str(r#"{ "vocabulary": ["Duma"], "cleanup": { "model": "x" } }"#)
-                .unwrap();
-        assert_eq!(settings.vocabulary, vec!["Duma"]);
+            serde_json::from_str(r#"{ "cleanup": { "model": "x" } }"#).unwrap();
         assert_eq!(settings.cleanup.model, "x");
         assert_eq!(settings.cleanup.reasoning_effort.as_deref(), Some("none"));
     }

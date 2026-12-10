@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
     for run in 1..=runs {
         // The app opens the socket on key-down, so connecting overlaps speech; measure it separately.
         let t = Instant::now();
-        let connection = Connection::open(&key, &settings.transcribe_config())
+        let connection = Connection::open(&key, &settings.transcription)
             .await
             .map_err(|t| anyhow::anyhow!("open failed: {:?}", t.error))?;
         let open_ms = t.elapsed().as_millis();

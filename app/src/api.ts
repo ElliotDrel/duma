@@ -16,7 +16,6 @@ export type Settings = {
   cleanup: ModelSettings;
   edit: ModelSettings;
   dictation_prompt: string;
-  vocabulary: string[];
   capture: {
     save_audio: boolean;
     log_context_chars: number;

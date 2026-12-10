@@ -370,7 +370,7 @@ impl Engine {
         let focus = std::thread::spawn(duma_platform::focus);
 
         // Open the socket while the user talks; audio queues until it is ready.
-        let config = settings.transcribe_config();
+        let config = settings.transcription.clone();
         let ui = inner.ui.clone();
         let key = api_key.clone();
         let transcript = inner.rt.spawn(async move {
@@ -526,12 +526,11 @@ impl Engine {
                 label: "Retrying transcription".into(),
             });
             let wav = wav_bytes(&samples);
-            let prompt = (!settings.vocabulary.is_empty()).then(|| settings.vocabulary.join(", "));
             let fallback = inner.rt.block_on(inner.client.transcribe_wav(
                 &api_key,
                 &settings.fallback_transcription_model,
                 wav,
-                prompt,
+                None,
             ));
             run.mark("fallback_transcript_done");
             if fallback.error.is_none() {
@@ -625,7 +624,6 @@ impl Engine {
                 .then(|| focus.app.window_title.clone())
                 .flatten(),
             before_cursor,
-            vocabulary: settings.vocabulary.clone(),
         }
     }
 
@@ -900,7 +898,6 @@ impl Inner {
             "cleanup": settings.cleanup,
             "edit": settings.edit,
             "dictation_prompt_hash": prompts::hash(&settings.dictation_prompt),
-            "vocabulary_size": settings.vocabulary.len(),
             "openai_store": settings.openai_store,
         })
     }

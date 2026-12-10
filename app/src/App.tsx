@@ -132,18 +132,15 @@ function SettingsPage({
   onKeySaved: () => void;
 }) {
   const [draft, setDraft] = useState<Settings>(settings);
-  const [vocabulary, setVocabulary] = useState(lines(settings.vocabulary));
   const [excluded, setExcluded] = useState(lines(settings.capture.excluded_apps));
   useEffect(() => {
     setDraft(settings);
-    setVocabulary(lines(settings.vocabulary));
     setExcluded(lines(settings.capture.excluded_apps));
   }, [settings]);
 
   const set = <K extends keyof Settings>(key: K, value: Settings[K]) => setDraft({ ...draft, [key]: value });
   const merged: Settings = {
     ...draft,
-    vocabulary: parseLines(vocabulary),
     capture: { ...draft.capture, excluded_apps: parseLines(excluded) },
   };
   const dirty = JSON.stringify(merged) !== JSON.stringify(settings);
@@ -187,12 +184,6 @@ function SettingsPage({
             <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
           </label>
         ))}
-      </div>
-
-      <h2>Vocabulary</h2>
-      <div className="card">
-        <p className="muted">Names and terms Duma should spell your way. One per line.</p>
-        <textarea rows={4} value={vocabulary} onChange={(e) => setVocabulary(e.target.value)} />
       </div>
 
       <h2>Data capture</h2>

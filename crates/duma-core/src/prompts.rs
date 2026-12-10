@@ -13,7 +13,6 @@ pub struct PromptContext {
     pub window_title: Option<String>,
     /// Bounded text before the cursor or selection.
     pub before_cursor: Option<String>,
-    pub vocabulary: Vec<String>,
 }
 
 fn context_block(context: &PromptContext) -> String {
@@ -23,12 +22,6 @@ fn context_block(context: &PromptContext) -> String {
     }
     if let Some(window) = context.window_title.as_deref().filter(|w| !w.is_empty()) {
         lines.push(format!("window: {window}"));
-    }
-    if !context.vocabulary.is_empty() {
-        lines.push(format!(
-            "preferred spellings: {}",
-            context.vocabulary.join(", ")
-        ));
     }
     if let Some(before) = context
         .before_cursor
