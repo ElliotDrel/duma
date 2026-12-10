@@ -42,13 +42,16 @@ const CAPTURE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// Pins the process-wide MTA so every thread that has not initialized COM is an implicit MTA member
 /// and UIA objects can move between worker threads. Never call UIA from the UI (STA) thread.
-fn ensure_com() {
-    static MTA: OnceLock<bool> = OnceLock::new();
-    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage().is_ok() });
+fn ensure_com() -> Result<()> {
+    static MTA: OnceLock<windows::core::Result<()>> = OnceLock::new();
+    // SAFETY: This process-lifetime MTA reference is acquired once and never decremented.
+    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(|_| ()))
+        .clone()
+        .context("initializing the COM multithreaded apartment")
 }
 
 fn automation() -> Result<IUIAutomation> {
-    ensure_com();
+    ensure_com()?;
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
     if let Ok(timeouts) = automation.cast::<IUIAutomation2>() {
@@ -97,8 +100,12 @@ pub fn focus() -> Focus {
         app: app_context(),
         ..Default::default()
     };
-    let Ok(automation) = automation() else {
-        return focus;
+    let automation = match automation() {
+        Ok(automation) => automation,
+        Err(error) => {
+            log::warn!("focused field unavailable: {error:#}");
+            return focus;
+        }
     };
     let Ok(element) = (unsafe { automation.GetFocusedElement() }) else {
         return focus;
