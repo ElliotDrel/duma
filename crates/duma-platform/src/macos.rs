@@ -502,11 +502,24 @@ impl ClipboardSnapshot {
     }
 
     pub fn restore(&self) -> Result<()> {
+        self.restore_inner(None)?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_if_current(&self, sequence: u64) -> Result<bool> {
+        self.restore_inner(Some(sequence))
+    }
+
+    fn restore_inner(&self, sequence: Option<u64>) -> Result<bool> {
         autoreleasepool(|_| {
             let board = pasteboard();
             let objects = self.prepare()?;
+            if sequence.is_some_and(|expected| clipboard_sequence() != expected) {
+                return Ok(false);
+            }
             unsafe { board.clearContents() };
-            write_objects(&board, &objects)
+            write_objects(&board, &objects)?;
+            Ok(true)
         })
     }
 

@@ -502,11 +502,24 @@ impl ClipboardSnapshot {
     }
 
     pub fn restore(&self) -> Result<()> {
+        self.restore_inner(None)?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_if_current(&self, sequence: u64) -> Result<bool> {
+        self.restore_inner(Some(sequence))
+    }
+
+    fn restore_inner(&self, sequence: Option<u64>) -> Result<bool> {
         let prepared = self.prepare()?;
         let owner = ClipboardWindow::new()?;
         let _guard = ClipboardGuard::open(Some(&owner))?;
+        if sequence.is_some_and(|expected| clipboard_sequence() != expected) {
+            return Ok(false);
+        }
         empty_clipboard()?;
-        publish_formats(prepared)
+        publish_formats(prepared)?;
+        Ok(true)
     }
 
     fn prepare(&self) -> Result<Vec<(u32, ClipboardMemory)>> {

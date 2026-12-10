@@ -55,36 +55,11 @@ pub struct InsertReport {
     pub total_ms: u64,
 }
 
-/// Restores the user's clipboard when dropped, unless something newer than our own write is on it.
-struct ClipboardRestore {
-    backup: Option<ClipboardSnapshot>,
-    ours: Option<u64>,
-}
-
-impl ClipboardRestore {
-    fn finish(mut self, report: &mut InsertReport) {
-        let Some(ours) = self.ours else { return };
-        if clipboard_sequence() != ours {
-            report.clipboard_changed_by_other = true;
-            self.backup = None;
-            return;
-        }
-        if let Some(backup) = self.backup.take() {
-            match backup.restore() {
-                Ok(()) => report.restored_clipboard = true,
-                Err(error) => report.restore_error = Some(error.to_string()),
-            }
-        }
-    }
-}
-
-impl Drop for ClipboardRestore {
-    fn drop(&mut self) {
-        if let (Some(backup), Some(ours)) = (self.backup.take(), self.ours)
-            && clipboard_sequence() == ours
-        {
-            let _ = backup.restore();
-        }
+fn restore_clipboard(backup: &ClipboardSnapshot, ours: u64, report: &mut InsertReport) {
+    match backup.restore_if_current(ours) {
+        Ok(true) => report.restored_clipboard = true,
+        Ok(false) => report.clipboard_changed_by_other = true,
+        Err(error) => report.restore_error = Some(error.to_string()),
     }
 }
 
@@ -114,12 +89,16 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
     report.clipboard_formats_backed_up = backup.format_count();
 
     let ours = imp::set_clipboard_text(text, &backup)?;
-    let restore = ClipboardRestore {
-        backup: Some(backup),
-        ours: Some(ours),
-    };
     sleep(PUBLISH_SETTLE);
-    send_paste()?;
+    if let Err(error) = send_paste() {
+        restore_clipboard(&backup, ours, &mut report);
+        return match report.restore_error {
+            Some(restore_error) => Err(error.context(format!(
+                "The paste failed and the clipboard could not be restored: {restore_error}"
+            ))),
+            None => Err(error),
+        };
+    }
     report.paste_sent_ms = started.elapsed().as_millis() as u64;
 
     match (field, before) {
@@ -144,7 +123,7 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
         _ => sleep(PASTE_GRACE),
     }
 
-    restore.finish(&mut report);
+    restore_clipboard(&backup, ours, &mut report);
     report.total_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -160,18 +139,19 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
     send_copy()?;
     let started = Instant::now();
     let mut copied = None;
-    let mut changed = false;
+    let mut copied_sequence = None;
     while started.elapsed() < COPY_TIMEOUT {
-        if clipboard_sequence() != before {
-            changed = true;
+        let sequence = clipboard_sequence();
+        if sequence != before {
+            copied_sequence = Some(sequence);
             sleep(Duration::from_millis(10));
             copied = clipboard_text();
             break;
         }
         sleep(Duration::from_millis(5));
     }
-    if changed {
-        let _ = backup.restore();
+    if let Some(sequence) = copied_sequence {
+        backup.restore_if_current(sequence)?;
     }
     Ok(copied.filter(|t| !t.is_empty()))
 }

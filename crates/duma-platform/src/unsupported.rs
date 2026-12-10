@@ -31,6 +31,10 @@ impl ClipboardSnapshot {
     pub fn restore(&self) -> Result<()> {
         bail!("unsupported platform")
     }
+
+    pub(crate) fn restore_if_current(&self, _sequence: u64) -> Result<bool> {
+        bail!("unsupported platform")
+    }
 }
 
 pub fn accessibility_trusted() -> bool {
