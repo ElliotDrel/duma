@@ -80,7 +80,7 @@ pub fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Minimal rule cleanup for very short dictations: trim and capitalize.
+/// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
 pub fn rules_cleanup(transcript: &str) -> String {
     let text = transcript.trim();
     let mut chars = text.chars();

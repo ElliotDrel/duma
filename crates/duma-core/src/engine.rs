@@ -19,16 +19,17 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, bail};
 use duma_openai::file_transcribe::FileTranscript;
 use duma_openai::responses::{ResponseOutcome, ResponseRequest, ResponsesClient};
-use duma_openai::transcribe::{self, Connection, Transcript};
+use duma_openai::transcribe::{self, Connection, TranscribeConfig, Transcript};
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use duma_platform::{FieldHandle, Focus, InsertReport};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::config::{self, ModelConfig};
 use crate::log::{EventLog, now_rfc3339};
 use crate::paths::{Channel, Paths};
 use crate::prompts::{self, PromptContext};
-use crate::settings::{ModelSettings, Settings};
+use crate::settings::Settings;
 use crate::text;
 
 const JOB_DONE: &str = "__job_done";
@@ -353,7 +354,7 @@ impl Engine {
         let focus = std::thread::spawn(duma_platform::focus);
 
         // Open the socket while the user talks; audio queues until it is ready.
-        let config = settings.transcription.clone();
+        let config = TranscribeConfig::default();
         let ui = inner.ui.clone();
         let key = api_key.clone();
         let transcript = inner.rt.spawn(async move {
@@ -375,10 +376,9 @@ impl Engine {
             session.finish().await
         });
         let client = inner.client.clone();
-        let warm_model = settings.cleanup.model.clone();
         inner
             .rt
-            .spawn(async move { client.warm(&api_key, &warm_model).await });
+            .spawn(async move { client.warm(&api_key, config::POLISH.model).await });
 
         self.rebind(true);
         inner.ui(UiEvent::Listening {
@@ -509,7 +509,7 @@ impl Engine {
             let wav = wav_bytes(&samples);
             let fallback = inner.rt.block_on(inner.client.transcribe_wav(
                 &api_key,
-                &settings.fallback_transcription_model,
+                config::FALLBACK_TRANSCRIPTION_MODEL,
                 wav,
                 None,
             ));
@@ -526,7 +526,7 @@ impl Engine {
         run.mark("focus_ready");
         let excluded =
             settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
-        self.note_focus(&mut run, &focus, excluded, &settings);
+        self.note_focus(&mut run, &focus, excluded);
 
         if spoken.is_empty() {
             run.spoken_text = Some(String::new());
@@ -548,7 +548,7 @@ impl Engine {
             return Ok(());
         }
 
-        let result = self.dictate(&mut run, &settings, &focus, &spoken, excluded, cancel);
+        let result = self.dictate(&mut run, &focus, &spoken, excluded, cancel);
         self.finish_run(run, result)
     }
 
@@ -570,16 +570,13 @@ impl Engine {
         result
     }
 
-    fn note_focus(&self, run: &mut Run, focus: &Focus, excluded: bool, settings: &Settings) {
+    fn note_focus(&self, run: &mut Run, focus: &Focus, excluded: bool) {
         run.app = Some(focus.app.clone());
         run.field = Some(focus.info.clone());
         run.excluded_app = excluded;
         if !excluded && let Some(text) = &focus.state.text {
-            let (before, selected, after) = text::context_around(
-                text,
-                focus.state.selection,
-                settings.capture.log_context_chars,
-            );
+            let (before, selected, after) =
+                text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
             run.field_context = Some(json!({
                 "before": before, "selected": selected, "after": after,
                 "selection_utf16": focus.state.selection, "field_len_utf16": text::utf16_len(text),
@@ -587,18 +584,11 @@ impl Engine {
         }
     }
 
-    fn prompt_context(&self, focus: &Focus, excluded: bool, settings: &Settings) -> PromptContext {
-        let before_cursor = (!excluded && settings.capture.model_context_chars > 0)
+    fn prompt_context(&self, focus: &Focus, excluded: bool) -> PromptContext {
+        let before_cursor = (!excluded && config::MODEL_CONTEXT_CHARS > 0)
             .then_some(focus.state.text.as_deref())
             .flatten()
-            .map(|t| {
-                text::context_around(
-                    t,
-                    focus.state.selection,
-                    settings.capture.model_context_chars,
-                )
-                .0
-            });
+            .map(|t| text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0);
         PromptContext {
             app_name: focus.app.app_name.clone(),
             window_title: (!excluded)
@@ -608,53 +598,43 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dictate(
         &self,
         run: &mut Run,
-        settings: &Settings,
         focus: &Focus,
         spoken: &str,
         excluded: bool,
         cancel: &AtomicBool,
     ) -> Result<()> {
         run.target = Some("cursor".into());
-        let words = spoken.split_whitespace().count();
-        let mut output =
-            if settings.rules_only_max_words > 0 && words <= settings.rules_only_max_words {
-                run.guard = Some("rules_only".into());
-                text::rules_cleanup(spoken)
-            } else {
-                self.inner.ui(UiEvent::Working {
-                    label: "Cleaning up".into(),
-                });
-                let context = self.prompt_context(focus, excluded, settings);
-                let (instructions, input) = prompts::dictation(settings, spoken, &context);
-                let outcome = self.call_model(
-                    run,
-                    "dictation_cleanup",
-                    &settings.cleanup,
-                    &instructions,
-                    input,
-                    settings,
-                );
-                match outcome {
-                    Some(cleaned) => {
-                        let cleaned = text::strip_wrapping(&cleaned, spoken);
-                        match text::dictation_guard(spoken, &cleaned) {
-                            Ok(()) => cleaned,
-                            Err(reason) => {
-                                run.guard = Some(format!("rejected: {reason}"));
-                                text::rules_cleanup(spoken)
-                            }
-                        }
-                    }
-                    None => {
-                        run.guard = Some("model_failed: raw transcript".into());
+        self.inner.ui(UiEvent::Working {
+            label: "Cleaning up".into(),
+        });
+        let context = self.prompt_context(focus, excluded);
+        let (instructions, input) = prompts::dictation(spoken, &context);
+        let outcome = self.call_model(
+            run,
+            "dictation_cleanup",
+            &config::POLISH,
+            &instructions,
+            input,
+        );
+        let mut output = match outcome {
+            Some(cleaned) => {
+                let cleaned = text::strip_wrapping(&cleaned, spoken);
+                match text::dictation_guard(spoken, &cleaned) {
+                    Ok(()) => cleaned,
+                    Err(reason) => {
+                        run.guard = Some(format!("rejected: {reason}"));
                         text::rules_cleanup(spoken)
                     }
                 }
-            };
+            }
+            None => {
+                run.guard = Some("model_failed: raw transcript".into());
+                text::rules_cleanup(spoken)
+            }
+        };
         if !excluded {
             let before = focus
                 .state
@@ -694,10 +674,10 @@ impl Engine {
             run.mark("focus_ready");
             let excluded =
                 settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
-            self.note_focus(&mut run, &focus, excluded, &settings);
+            self.note_focus(&mut run, &focus, excluded);
 
             let target = self.selection_target(&focus, excluded)?;
-            self.spell_check(&mut run, &settings, &focus, target, cancel)
+            self.spell_check(&mut run, &focus, target, cancel)
         })();
         self.finish_run(run, result)
     }
@@ -728,7 +708,6 @@ impl Engine {
     fn spell_check(
         &self,
         run: &mut Run,
-        settings: &Settings,
         focus: &Focus,
         target: Target,
         cancel: &AtomicBool,
@@ -743,10 +722,9 @@ impl Engine {
             .call_model(
                 run,
                 "spell_check",
-                &settings.edit,
+                &config::SPELL_CHECK,
                 &instructions,
                 input,
-                settings,
             )
             .map(|o| text::strip_wrapping(&o, &source))
             .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
@@ -769,10 +747,9 @@ impl Engine {
         &self,
         run: &mut Run,
         purpose: &str,
-        model: &ModelSettings,
+        model: &ModelConfig,
         instructions: &str,
         input: String,
-        settings: &Settings,
     ) -> Option<String> {
         let api_key = self
             .inner
@@ -782,13 +759,13 @@ impl Engine {
             .clone()
             .unwrap_or_default();
         let request = ResponseRequest {
-            model: model.model.clone(),
+            model: model.model.to_string(),
             instructions: instructions.to_string(),
             input,
-            reasoning_effort: model.reasoning_effort.clone(),
-            verbosity: model.verbosity.clone(),
+            reasoning_effort: model.reasoning_effort.map(str::to_string),
+            verbosity: None,
             service_tier: None,
-            store: settings.openai_store,
+            store: config::OPENAI_STORE,
             timeout_ms: model.timeout_ms,
         };
         run.mark(&format!("{purpose}_sent"));
@@ -873,13 +850,12 @@ impl Inner {
     }
 
     fn settings_snapshot(&self) -> Value {
-        let settings = self.settings.read().unwrap();
         json!({
-            "transcription": settings.transcription,
-            "cleanup": settings.cleanup,
-            "edit": settings.edit,
-            "dictation_prompt_hash": prompts::hash(&settings.dictation_prompt),
-            "openai_store": settings.openai_store,
+            "settings": *self.settings.read().unwrap(),
+            "transcription": TranscribeConfig::default(),
+            "polish_model": config::POLISH.model,
+            "spell_check_model": config::SPELL_CHECK.model,
+            "dictation_prompt_hash": prompts::hash(prompts::DICTATION_PROMPT),
         })
     }
 

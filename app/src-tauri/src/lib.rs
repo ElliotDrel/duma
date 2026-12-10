@@ -42,11 +42,6 @@ fn request_accessibility() {
     duma_core::platform::request_accessibility();
 }
 
-#[tauri::command]
-fn default_settings() -> Settings {
-    Settings::default()
-}
-
 pub fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -174,7 +169,6 @@ pub fn run() {
             save_settings,
             set_api_key,
             request_accessibility,
-            default_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Duma");

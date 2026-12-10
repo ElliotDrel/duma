@@ -2,29 +2,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type ModelSettings = {
-  model: string;
-  reasoning_effort: string | null;
-  verbosity: string | null;
-  timeout_ms: number;
-};
-
 export type Settings = {
   hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
-  transcription: { model: string; delay: string | null; languages: string[]; keywords: string[]; prompt: string | null };
-  fallback_transcription_model: string;
-  cleanup: ModelSettings;
-  edit: ModelSettings;
-  dictation_prompt: string;
-  capture: {
-    save_audio: boolean;
-    log_context_chars: number;
-    model_context_chars: number;
-    excluded_apps: string[];
-  };
-  openai_store: boolean;
   microphone: string | null;
-  rules_only_max_words: number;
+  capture: { save_audio: boolean; excluded_apps: string[] };
 };
 
 export type Status = {
@@ -47,7 +28,6 @@ export type UiEvent =
 export const api = {
   status: () => invoke<Status>("status"),
   settings: () => invoke<Settings>("get_settings"),
-  defaultSettings: () => invoke<Settings>("default_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   setApiKey: (key: string) => invoke<void>("set_api_key", { key }),
   requestAccessibility: () => invoke<void>("request_accessibility"),

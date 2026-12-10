@@ -153,27 +153,6 @@ function SettingsPage({
       <div className="card">
         <p className="muted">Key: {status.api_key ?? "not set"}</p>
         <ApiKeyField onSaved={onKeySaved} />
-        <div className="grid3">
-          <label>
-            Transcription model
-            <input
-              value={draft.transcription.model}
-              onChange={(e) => set("transcription", { ...draft.transcription, model: e.target.value })}
-            />
-          </label>
-          <label>
-            Cleanup model
-            <input value={draft.cleanup.model} onChange={(e) => set("cleanup", { ...draft.cleanup, model: e.target.value })} />
-          </label>
-          <label>
-            Spell check model
-            <input value={draft.edit.model} onChange={(e) => set("edit", { ...draft.edit, model: e.target.value })} />
-          </label>
-        </div>
-        <label className="check">
-          <input type="checkbox" checked={draft.openai_store} onChange={(e) => set("openai_store", e.target.checked)} />
-          Let OpenAI store responses (Duma keeps its own local log either way)
-        </label>
       </div>
 
       <h2>Shortcuts</h2>
@@ -197,15 +176,6 @@ function SettingsPage({
           Keep the audio of every dictation
         </label>
         <label>
-          Characters before the cursor sent to the model as context (0 sends none)
-          <input
-            type="number"
-            min={0}
-            value={draft.capture.model_context_chars}
-            onChange={(e) => set("capture", { ...draft.capture, model_context_chars: Number(e.target.value) })}
-          />
-        </label>
-        <label>
           Never read text in these apps (one per line)
           <textarea rows={3} value={excluded} onChange={(e) => setExcluded(e.target.value)} />
         </label>
@@ -213,22 +183,6 @@ function SettingsPage({
           <button onClick={() => void openPath(status.logs_dir)}>Open logs</button>
           <button onClick={() => void openPath(status.data_dir)}>Open data folder</button>
         </div>
-      </div>
-
-      <h2>Prompts</h2>
-      <div className="card">
-        <label>
-          Dictation cleanup
-          <textarea rows={8} value={draft.dictation_prompt} onChange={(e) => set("dictation_prompt", e.target.value)} />
-        </label>
-        <button
-          onClick={async () => {
-            const defaults = await api.defaultSettings();
-            setDraft({ ...draft, dictation_prompt: defaults.dictation_prompt });
-          }}
-        >
-          Restore default prompt
-        </button>
       </div>
 
       <div className="savebar">

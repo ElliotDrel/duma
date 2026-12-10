@@ -2,14 +2,14 @@
 //! (like a held key), then runs dictation cleanup, and prints where the time went.
 //!
 //! `cargo run -p duma-core --example bench -- <file.wav> [runs]`
-//! Uses `OPENAI_API_KEY` or the key saved in the app's keychain entry, and the default settings.
+//! Uses `OPENAI_API_KEY` or the key saved in the app's keychain entry, and the app's fixed models.
 
 use std::time::{Duration, Instant};
 
+use duma_core::config::POLISH;
 use duma_core::prompts::{self, PromptContext};
-use duma_core::settings::Settings;
 use duma_openai::responses::{ResponseRequest, ResponsesClient};
-use duma_openai::transcribe::{Connection, SAMPLE_RATE};
+use duma_openai::transcribe::{Connection, SAMPLE_RATE, TranscribeConfig};
 
 const CHUNK_MS: usize = 50;
 
@@ -30,14 +30,13 @@ async fn main() -> anyhow::Result<()> {
         "need {SAMPLE_RATE} Hz mono 16-bit, got {spec:?}"
     );
     let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>()?;
-    let settings = Settings::default();
     let responses = ResponsesClient::new();
-    responses.warm(&key, &settings.cleanup.model).await;
+    responses.warm(&key, POLISH.model).await;
 
     for run in 1..=runs {
         // The app opens the socket on key-down, so connecting overlaps speech; measure it separately.
         let t = Instant::now();
-        let connection = Connection::open(&key, &settings.transcription)
+        let connection = Connection::open(&key, &TranscribeConfig::default())
             .await
             .map_err(|t| anyhow::anyhow!("open failed: {:?}", t.error))?;
         let open_ms = t.elapsed().as_millis();
@@ -58,17 +57,16 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
-        let (instructions, input) =
-            prompts::dictation(&settings, &transcript.text, &PromptContext::default());
+        let (instructions, input) = prompts::dictation(&transcript.text, &PromptContext::default());
         let request = ResponseRequest {
-            model: settings.cleanup.model.clone(),
+            model: POLISH.model.to_string(),
             instructions,
             input,
-            reasoning_effort: settings.cleanup.reasoning_effort.clone(),
-            verbosity: settings.cleanup.verbosity.clone(),
+            reasoning_effort: POLISH.reasoning_effort.map(str::to_string),
+            verbosity: None,
             service_tier: None,
             store: false,
-            timeout_ms: settings.cleanup.timeout_ms,
+            timeout_ms: POLISH.timeout_ms,
         };
         let cleanup = responses.create(&key, &request).await;
         let total_ms = released.elapsed().as_millis();
