@@ -22,8 +22,6 @@ export type Settings = {
   vocabulary: string[];
   capture: {
     save_audio: boolean;
-    watch_edits: boolean;
-    watch_seconds: number;
     log_context_chars: number;
     model_context_chars: number;
     excluded_apps: string[];

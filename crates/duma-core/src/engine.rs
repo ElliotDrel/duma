@@ -32,7 +32,6 @@ use crate::prompts::{self, PromptContext};
 use crate::settings::{ModelSettings, Preset, Settings};
 use crate::store::{NewVersion, Store, ThreadSummary, Version};
 use crate::text;
-use crate::watch::{self, WatchHandle, WatchSpec};
 
 const JOB_DONE: &str = "__job_done";
 /// Selections shorter than this are too ambiguous to match to an earlier thread by text.
@@ -81,13 +80,11 @@ pub enum UiEvent {
 
 pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
-/// Duma's most recent output in a field, kept current by the edit watch.
+/// Duma's most recent output in a field.
 #[derive(Clone)]
 struct LastOutput {
     thread_id: String,
-    version_id: String,
     text: String,
-    start_utf16: Option<usize>,
 }
 
 struct Inner {
@@ -101,9 +98,6 @@ struct Inner {
     ui: UiSink,
     last_output: Mutex<Option<LastOutput>>,
     last_result: Mutex<Option<String>>,
-    watch: Mutex<Option<WatchHandle>>,
-    /// Where the last paste landed, until the run decides whether to watch it.
-    pending_watch: Mutex<Option<PendingWatch>>,
     hotkeys: Mutex<Option<Hotkeys>>,
 }
 
@@ -232,8 +226,6 @@ impl Engine {
             ui,
             last_output: Mutex::new(None),
             last_result: Mutex::new(None),
-            watch: Mutex::new(None),
-            pending_watch: Mutex::new(None),
             hotkeys: Mutex::new(None),
         });
         let engine = Self {
@@ -721,7 +713,7 @@ impl Engine {
             return Ok(());
         }
         run.output_text = Some(output.clone());
-        self.deliver(run, settings, focus, &Target::Cursor, &output, excluded)?;
+        self.deliver(run, focus, &Target::Cursor, &output)?;
         if run.inserted {
             let store = self.inner.store.lock().unwrap();
             let thread = store.create_thread(
@@ -739,7 +731,7 @@ impl Engine {
                 model: Some(&settings.cleanup.model),
             })?;
             drop(store);
-            self.after_insert(run, settings, focus, &thread, &version, excluded);
+            self.after_insert(run, &thread, &version);
         }
         Ok(())
     }
@@ -812,10 +804,8 @@ impl Engine {
                 let focus = duma_platform::focus();
                 run.app = Some(focus.app.clone());
                 run.output_text = Some(text.clone());
-                return self.deliver(&mut run, &settings, &focus, &Target::Cursor, &text, false);
+                return self.deliver(&mut run, &focus, &Target::Cursor, &text);
             }
-            // Use the user's latest manual edits as the base before changing anything.
-            self.stop_watch();
             let focus = duma_platform::focus();
             run.mark("focus_ready");
             let excluded =
@@ -830,9 +820,7 @@ impl Engine {
                 .cloned()
                 .ok_or_else(|| anyhow!("Unknown preset {preset_id}"))?;
             let target = self.selection_target(&focus, excluded)?;
-            self.run_preset(
-                &mut run, &settings, &focus, &preset, target, excluded, cancel,
-            )
+            self.run_preset(&mut run, &settings, &focus, &preset, target, cancel)
         })();
         self.finish_run(run, result)
     }
@@ -870,7 +858,6 @@ impl Engine {
         focus: &Focus,
         preset: &Preset,
         target: Target,
-        excluded: bool,
         cancel: &AtomicBool,
     ) -> Result<()> {
         run.target = Some(target.name().into());
@@ -905,7 +892,7 @@ impl Engine {
                 .message("info", &format!("{}: no changes needed.", preset.name));
             return Ok(());
         }
-        self.deliver(run, settings, focus, &target, &output, excluded)?;
+        self.deliver(run, focus, &target, &output)?;
         if run.inserted {
             let version = self.inner.store.lock().unwrap().add_version(NewVersion {
                 thread_id: &thread_id,
@@ -916,20 +903,13 @@ impl Engine {
                 run_id: Some(&run.run_id),
                 model: Some(&model.model),
             })?;
-            self.after_insert(run, settings, focus, &thread_id, &version, excluded);
+            self.after_insert(run, &thread_id, &version);
         }
         Ok(())
     }
 
     fn last_output_target(&self) -> Option<LastOutput> {
         self.inner.last_output.lock().unwrap().clone()
-    }
-
-    fn stop_watch(&self) {
-        let watch = self.inner.watch.lock().unwrap().take();
-        if let Some(watch) = watch {
-            watch.stop();
-        }
     }
 
     /// Calls a model and records the call. Returns the text, or `None` on failure.
@@ -975,18 +955,8 @@ impl Engine {
     }
 
     /// Puts `output` into the target field with the paste guards.
-    fn deliver(
-        &self,
-        run: &mut Run,
-        settings: &Settings,
-        focus: &Focus,
-        target: &Target,
-        output: &str,
-        excluded: bool,
-    ) -> Result<()> {
-        let _ = settings;
+    fn deliver(&self, run: &mut Run, focus: &Focus, target: &Target, output: &str) -> Result<()> {
         let inner = &self.inner;
-        self.stop_watch();
         *inner.last_result.lock().unwrap() = Some(output.to_string());
         let now = duma_platform::focus();
         run.focus_at_paste = Some(now.app.clone());
@@ -1019,12 +989,10 @@ impl Engine {
             let field = field
                 .as_ref()
                 .ok_or_else(|| anyhow!("Select the text to change first."))?;
-            let start = last.start_utf16.unwrap_or(0);
-            field.select(start, &last.text).map_err(|e| {
+            field.select(0, &last.text).map_err(|e| {
                 anyhow!("Couldn't find Duma's last text ({e}). Select it and try again.")
             })?;
         }
-        let before = field.as_ref().and_then(|f| f.read().ok());
         run.mark("paste_started");
         let report = duma_platform::insert_text(output, field.as_ref())?;
         run.mark("paste_sent");
@@ -1036,97 +1004,17 @@ impl Engine {
         }
         run.insert = Some(report);
         run.inserted = true;
-
-        // Remember where the output landed for presets on the last output, and watch it.
-        if let (Some(field), Some(before)) = (field, before) {
-            let replaced = before
-                .selection
-                .or_else(|| before.text.as_ref().map(|t| (text::utf16_len(t), 0)));
-            self.inner
-                .pending_watch
-                .lock()
-                .unwrap()
-                .replace(PendingWatch {
-                    field,
-                    before: before.text.unwrap_or_default(),
-                    replaced,
-                    excluded,
-                });
-        }
         Ok(())
     }
 
-    fn after_insert(
-        &self,
-        run: &mut Run,
-        settings: &Settings,
-        focus: &Focus,
-        thread_id: &str,
-        version: &Version,
-        excluded: bool,
-    ) {
-        let _ = focus;
+    fn after_insert(&self, run: &mut Run, thread_id: &str, version: &Version) {
         run.version_id = Some(version.id.clone());
         self.inner.log.event("version_created", json!(version));
-        let pending = self.inner.pending_watch.lock().unwrap().take();
-        let start = pending.as_ref().and_then(|p| p.replaced.map(|(s, _)| s));
         *self.inner.last_output.lock().unwrap() = Some(LastOutput {
             thread_id: thread_id.to_string(),
-            version_id: version.id.clone(),
             text: version.text.clone(),
-            start_utf16: start,
         });
-        let Some(pending) = pending else { return };
-        if !settings.capture.watch_edits
-            || excluded
-            || pending.excluded
-            || pending.before.is_empty() && pending.replaced.is_none()
-        {
-            return;
-        }
-        self.stop_watch();
-        let spec = WatchSpec {
-            run_id: run.run_id.clone(),
-            field: pending.field,
-            before: pending.before,
-            output: run.output_text.clone().unwrap_or_default(),
-            replaced: pending.replaced,
-            duration: Duration::from_secs(settings.capture.watch_seconds),
-        };
-        let change_inner = self.inner.clone();
-        let finish_inner = self.inner.clone();
-        let version_id = version.id.clone();
-        let thread = thread_id.to_string();
-        let finish_thread = thread_id.to_string();
-        let handle = watch::start(
-            spec,
-            self.inner.log.clone(),
-            move |span, start| {
-                if let Some(last) = change_inner.last_output.lock().unwrap().as_mut()
-                    && (last.version_id == version_id || last.thread_id == thread)
-                {
-                    last.text = span.to_string();
-                    last.start_utf16 = Some(start);
-                }
-            },
-            move |result| {
-                let Some(final_span) = result.final_span.clone().filter(|_| result.changed) else {
-                    return;
-                };
-                if !final_span.trim().is_empty() {
-                    finish_inner.record_manual_edit(&result.run_id, &finish_thread, &final_span);
-                }
-            },
-        );
-        *self.inner.watch.lock().unwrap() = Some(handle);
     }
-}
-
-struct PendingWatch {
-    field: FieldHandle,
-    before: String,
-    replaced: Option<(usize, usize)>,
-    excluded: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1172,39 +1060,6 @@ impl Inner {
         let path = self.paths.audio().join(format!("{run_id}.wav"));
         std::fs::write(&path, wav_bytes(samples)).ok()?;
         Some(path.to_string_lossy().into_owned())
-    }
-
-    /// The edit watch saw the user change Duma's text: store it as the thread's new head.
-    fn record_manual_edit(&self, run_id: &str, thread_id: &str, text: &str) {
-        let store = self.store.lock().unwrap();
-        let Ok(Some(head)) = store.head(thread_id) else {
-            return;
-        };
-        if head.text == text {
-            return;
-        }
-        if let Ok(version) = store.add_version(NewVersion {
-            thread_id,
-            parent_id: Some(&head.id),
-            kind: "manual_edit",
-            text,
-            source: None,
-            run_id: Some(run_id),
-            model: None,
-        }) {
-            self.log.event("version_created", json!(version));
-            if let Some(current) = self
-                .last_output
-                .lock()
-                .unwrap()
-                .as_mut()
-                .filter(|c| c.thread_id == thread_id)
-            {
-                current.version_id = version.id.clone();
-                current.text = version.text.clone();
-            }
-            self.ui(UiEvent::ThreadsChanged);
-        }
     }
 }
 

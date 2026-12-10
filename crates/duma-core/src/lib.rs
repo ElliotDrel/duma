@@ -4,7 +4,7 @@
 //! - [`store`]: threads and their versions in SQLite.
 //! - [`log`]: the append-only JSONL event log, the source of truth for analysis and training data.
 //! - [`prompts`]: model instructions and request builders.
-//! - [`engine`]: the hotkey-driven pipeline (dictate, preset, paste last) and the post-insert edit watch.
+//! - [`engine`]: the hotkey-driven pipeline (dictate, preset, paste last).
 
 pub mod engine;
 pub mod log;
@@ -14,7 +14,6 @@ pub mod secrets;
 pub mod settings;
 pub mod store;
 mod text;
-mod watch;
 
 pub use duma_platform as platform;
 

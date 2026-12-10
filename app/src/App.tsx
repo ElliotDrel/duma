@@ -346,22 +346,6 @@ function SettingsPage({
           />
           Keep the audio of every dictation
         </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={draft.capture.watch_edits}
-            onChange={(e) => set("capture", { ...draft.capture, watch_edits: e.target.checked })}
-          />
-          Learn from my edits: watch the field for
-          <input
-            className="tiny"
-            type="number"
-            min={5}
-            value={draft.capture.watch_seconds}
-            onChange={(e) => set("capture", { ...draft.capture, watch_seconds: Number(e.target.value) })}
-          />
-          seconds after inserting
-        </label>
         <label>
           Characters before the cursor sent to the model as context (0 sends none)
           <input

@@ -1,5 +1,5 @@
 //! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context,
-//! UTF-16 conversions and span tracking for the edit watch.
+//! UTF-16 conversions.
 
 /// Strips wrappers models sometimes add: a "Here is…:" preamble line and quotes the input did not have.
 pub fn strip_wrapping(output: &str, input: &str) -> String {
@@ -134,36 +134,6 @@ pub fn context_around(
     (before, text[a..b].to_string(), after)
 }
 
-/// Longest common prefix in bytes, on a char boundary.
-pub fn common_prefix(a: &str, b: &str) -> usize {
-    a.char_indices()
-        .zip(b.chars())
-        .find(|((_, x), y)| x != y)
-        .map(|((i, _), _)| i)
-        .unwrap_or_else(|| a.len().min(b.len()))
-}
-
-/// Longest common suffix in bytes, on a char boundary.
-pub fn common_suffix(a: &str, b: &str) -> usize {
-    let mut n = 0;
-    for (x, y) in a.chars().rev().zip(b.chars().rev()) {
-        if x != y {
-            break;
-        }
-        n += x.len_utf8();
-    }
-    n
-}
-
-/// Where Duma's span sits in `now`, given the field `before` an edit and that the span occupied
-/// `prefix` bytes from the start and `suffix` bytes from the end there. Returns (start, end, outside_changed).
-pub fn track_span(before: &str, prefix: usize, suffix: usize, now: &str) -> (usize, usize, bool) {
-    let p = common_prefix(before, now).min(prefix);
-    let s = common_suffix(before, now).min(suffix).min(now.len() - p);
-    let outside_changed = p < prefix || s < suffix;
-    (p, now.len() - s, outside_changed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,19 +195,5 @@ mod tests {
         );
         let (before, selected, _) = context_around("abc", None, 10);
         assert_eq!((before.as_str(), selected.as_str()), ("abc", ""));
-    }
-
-    #[test]
-    fn span_tracking() {
-        let before = "Hi Bob. OUTPUT here. Bye";
-        let (prefix, suffix) = (8, " Bye".len());
-        let now = "Hi Bob. OUTPUT edited here. Bye";
-        let (start, end, outside) = track_span(before, prefix, suffix, now);
-        assert_eq!(&now[start..end], "OUTPUT edited here.");
-        assert!(!outside);
-        let now = "Hey Bob. OUTPUT here. Bye";
-        let (start, end, outside) = track_span(before, prefix, suffix, now);
-        assert!(outside);
-        assert!(now[start..end].contains("OUTPUT here."));
     }
 }

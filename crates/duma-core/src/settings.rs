@@ -115,14 +115,11 @@ fn default_presets() -> Vec<Preset> {
 pub struct Capture {
     /// Keep the audio of every dictation.
     pub save_audio: bool,
-    /// Watch the field after inserting to learn from manual edits.
-    pub watch_edits: bool,
-    pub watch_seconds: u64,
     /// Characters of field text kept in the local log on each side of the cursor.
     pub log_context_chars: usize,
     /// Characters of field text sent to the model before the cursor (0 sends none).
     pub model_context_chars: usize,
-    /// App names or ids (case-insensitive substring) where Duma reads no field text and watches no edits.
+    /// App names or ids (case-insensitive substring) where Duma reads no field text.
     pub excluded_apps: Vec<String>,
 }
 
@@ -130,8 +127,6 @@ impl Default for Capture {
     fn default() -> Self {
         Self {
             save_audio: true,
-            watch_edits: true,
-            watch_seconds: 60,
             log_context_chars: 2000,
             model_context_chars: 600,
             excluded_apps: [
