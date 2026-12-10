@@ -28,7 +28,7 @@ pub use imp::{
     ClipboardSnapshot, FieldHandle, accessibility_trusted, request_accessibility,
     secure_input_active,
 };
-pub use insert::{InsertReport, capture_selection_via_clipboard, insert_text};
+pub use insert::{InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text};
 
 /// Stamped on every key event Duma injects, so its own Ctrl/Cmd+V can be told apart from the user's keys.
 pub const INJECTED_MARKER: usize = 0x0D0A_D0A0;

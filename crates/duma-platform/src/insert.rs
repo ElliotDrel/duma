@@ -25,9 +25,23 @@ const PASTE_GRACE: Duration = Duration::from_millis(400);
 const COPY_TIMEOUT: Duration = Duration::from_millis(400);
 const MODIFIER_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// What the field exposed after Duma sent the paste shortcut.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum PasteOutcome {
+    /// The field's text changed. This signal cannot establish what caused the change
+    /// or whether the intended text was inserted.
+    Confirmed,
+    /// The field was unreadable or no text change was observed within the confirmation window.
+    #[default]
+    Unverified,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct InsertReport {
     pub method: &'static str,
+    /// Whether the field's text was observed to change.
+    pub paste_outcome: PasteOutcome,
     pub modifier_wait_ms: u64,
     pub clipboard_formats_backed_up: usize,
     pub clipboard_backup_error: Option<String>,
@@ -85,7 +99,8 @@ fn wait_modifiers(report_ms: &mut u64) -> Result<()> {
 }
 
 /// Pastes `text` into the focused field and restores the user's clipboard.
-/// `field`, when readable, is used to confirm the paste landed before the clipboard is restored.
+/// Any observed change to readable field text counts as confirmation. This signal
+/// cannot verify the content or distinguish a paste from an unrelated edit.
 pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertReport> {
     let started = Instant::now();
     let mut report = InsertReport {
@@ -118,6 +133,7 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
                     .and_then(|s| s.text)
                     .is_some_and(|now| now != before)
                 {
+                    report.paste_outcome = PasteOutcome::Confirmed;
                     report.paste_observed_ms = Some(started.elapsed().as_millis() as u64);
                     // Some apps read the clipboard more than once; give them a moment.
                     sleep(Duration::from_millis(60));
