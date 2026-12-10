@@ -16,7 +16,7 @@ use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSRunningApplication, NSWorkspace,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
@@ -456,6 +456,7 @@ fn pasteboard() -> Retained<NSPasteboard> {
 /// Every item and type on the general pasteboard, except file promises (resolving them is slow and has side effects).
 pub struct ClipboardSnapshot {
     items: Vec<Vec<(String, Vec<u8>)>>,
+    sequence: u64,
 }
 
 impl ClipboardSnapshot {
@@ -464,27 +465,35 @@ impl ClipboardSnapshot {
             let started = std::time::Instant::now();
             let mut total = 0usize;
             let mut items = Vec::new();
-            if let Some(pasteboard_items) = unsafe { pasteboard().pasteboardItems() } {
+            let board = pasteboard();
+            let sequence = clipboard_sequence();
+            if let Some(pasteboard_items) = unsafe { board.pasteboardItems() } {
                 for item in pasteboard_items.iter() {
                     let mut entries = Vec::new();
                     for kind in unsafe { item.types() }.iter() {
                         let name = kind.to_string();
                         if name.contains("promise") {
-                            continue;
+                            bail!("clipboard contains a file promise that cannot be backed up");
                         }
                         if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
                             bail!("clipboard too large to back up ({total} bytes)");
                         }
-                        if let Some(data) = unsafe { item.dataForType(&kind) } {
-                            let bytes = data.to_vec();
-                            total += bytes.len();
-                            entries.push((name, bytes));
+                        let data = unsafe { item.dataForType(&kind) }
+                            .ok_or_else(|| anyhow!("clipboard format {name} could not be backed up"))?;
+                        if started.elapsed().as_millis() > 250 || data.len() > 64 * 1024 * 1024 - total {
+                            bail!("clipboard too large or slow to back up ({total} bytes saved)");
                         }
+                        let bytes = data.to_vec();
+                        total += bytes.len();
+                        entries.push((name, bytes));
                     }
                     items.push(entries);
                 }
             }
-            Ok(Self { items })
+            if clipboard_sequence() != sequence {
+                bail!("clipboard changed during backup");
+            }
+            Ok(Self { items, sequence })
         })
     }
 
@@ -495,27 +504,36 @@ impl ClipboardSnapshot {
     pub fn restore(&self) -> Result<()> {
         autoreleasepool(|_| {
             let board = pasteboard();
+            let objects = self.prepare()?;
             unsafe { board.clearContents() };
-            if self.items.is_empty() {
-                return Ok(());
-            }
-            let mut objects = Vec::new();
-            for entries in &self.items {
-                let item = unsafe { NSPasteboardItem::new() };
-                for (kind, bytes) in entries {
-                    let data = NSData::with_bytes(bytes);
-                    unsafe { item.setData_forType(&data, &NSString::from_str(kind)) };
-                }
-                objects.push(ProtocolObject::from_retained(item));
-            }
-            let array = NSArray::from_retained_slice(&objects);
-            if unsafe { board.writeObjects(&array) } {
-                Ok(())
-            } else {
-                Err(anyhow!("writing the clipboard failed"))
-            }
+            write_objects(&board, &objects)
         })
     }
+
+    fn prepare(&self) -> Result<Retained<NSArray<ProtocolObject<dyn NSPasteboardWriting>>>> {
+        let mut objects = Vec::new();
+        for entries in &self.items {
+            let item = unsafe { NSPasteboardItem::new() };
+            for (kind, bytes) in entries {
+                let data = NSData::with_bytes(bytes);
+                if !unsafe { item.setData_forType(&data, &NSString::from_str(kind)) } {
+                    bail!("clipboard format {kind} could not be prepared for restore");
+                }
+            }
+            objects.push(ProtocolObject::from_retained(item));
+        }
+        Ok(NSArray::from_retained_slice(&objects))
+    }
+}
+
+fn write_objects(
+    board: &NSPasteboard,
+    objects: &NSArray<ProtocolObject<dyn NSPasteboardWriting>>,
+) -> Result<()> {
+    if !objects.is_empty() && !unsafe { board.writeObjects(objects) } {
+        bail!("writing the clipboard failed");
+    }
+    Ok(())
 }
 
 pub fn clipboard_sequence() -> u64 {
@@ -529,21 +547,38 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 /// Writes Duma's temporary text, marked transient so clipboard managers skip it.
-pub fn set_clipboard_text(text: &str) -> Result<()> {
+pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Result<u64> {
     autoreleasepool(|_| {
         let board = pasteboard();
-        unsafe { board.clearContents() };
         let item = unsafe { NSPasteboardItem::new() };
-        unsafe { item.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) };
+        if !unsafe { item.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) } {
+            bail!("clipboard text could not be prepared");
+        }
         let empty = NSData::new();
         for kind in TRANSIENT_TYPES {
-            unsafe { item.setData_forType(&empty, &NSString::from_str(kind)) };
+            if !unsafe { item.setData_forType(&empty, &NSString::from_str(kind)) } {
+                bail!("clipboard marker {kind} could not be prepared");
+            }
         }
         let array = NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)]);
-        if unsafe { board.writeObjects(&array) } {
-            Ok(())
-        } else {
-            Err(anyhow!("writing the clipboard failed"))
+        let rollback = backup.prepare()?;
+        if clipboard_sequence() != backup.sequence {
+            bail!("The clipboard changed after it was saved, so nothing was pasted");
         }
+        let cleared = std::cell::Cell::new(0);
+        crate::replace_clipboard(
+            || {
+                cleared.set(unsafe { board.clearContents() });
+                Ok(())
+            },
+            || write_objects(&board, &array),
+            || {
+                if unsafe { board.changeCount() } != cleared.get() {
+                    bail!("the clipboard changed after it was cleared");
+                }
+                write_objects(&board, &rollback)
+            },
+        )?;
+        Ok(clipboard_sequence())
     })
 }

@@ -55,6 +55,6 @@ pub fn clipboard_sequence() -> u64 {
 pub fn clipboard_text() -> Option<String> {
     None
 }
-pub fn set_clipboard_text(_text: &str) -> Result<()> {
+pub(crate) fn set_clipboard_text(_text: &str, _backup: &ClipboardSnapshot) -> Result<u64> {
     bail!("unsupported platform")
 }

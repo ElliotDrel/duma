@@ -27,7 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{BSTR, Interface, PWSTR, w};
 
@@ -405,12 +406,41 @@ fn is_handle_format(format: u32) -> bool {
         || (0x200..=0x3FF).contains(&format)
 }
 
+// Use a window owned by this thread for writes. OpenClipboard(NULL) makes EmptyClipboard
+// leave the clipboard without an owner, which can make SetClipboardData fail.
+struct ClipboardWindow(HWND);
+
+impl ClipboardWindow {
+    fn new() -> Result<Self> {
+        // SAFETY: STATIC is a built-in class, and the message-only window belongs to this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0, 0, 0, 0,
+                Some(HWND_MESSAGE),
+                None, None, None,
+            )?
+        };
+        Ok(Self(hwnd))
+    }
+}
+
+impl Drop for ClipboardWindow {
+    fn drop(&mut self) {
+        // SAFETY: The window was created on this thread and is owned solely by this guard.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Result<Self> {
+    fn open(owner: Option<&ClipboardWindow>) -> Result<Self> {
         for _ in 0..20 {
-            if unsafe { OpenClipboard(Some(HWND::default())) }.is_ok() {
+            if unsafe { OpenClipboard(owner.map(|window| window.0)) }.is_ok() {
                 return Ok(Self);
             }
             sleep(Duration::from_millis(10));
@@ -428,12 +458,13 @@ impl Drop for ClipboardGuard {
 /// Every byte-based clipboard format the user had.
 pub struct ClipboardSnapshot {
     formats: Vec<(u32, Vec<u8>)>,
+    sequence: u64,
 }
 
 impl ClipboardSnapshot {
-    /// Has a time and size budget; over budget it fails and the caller skips the restore.
+    /// Has a time and size budget; over budget it fails so the caller can leave the clipboard alone.
     pub fn capture() -> Result<Self> {
-        let _guard = ClipboardGuard::open()?;
+        let _guard = ClipboardGuard::open(None)?;
         let started = Instant::now();
         let mut total = 0usize;
         let mut formats = Vec::new();
@@ -452,14 +483,18 @@ impl ClipboardSnapshot {
             if is_handle_format(format) {
                 continue;
             }
-            if let Ok(handle) = unsafe { GetClipboardData(format) }
-                && let Some(bytes) = unsafe { global_bytes(handle) }
-            {
-                total += bytes.len();
-                formats.push((format, bytes));
-            }
+            // SAFETY: The clipboard is open and format was returned by EnumClipboardFormats.
+            let handle = unsafe { GetClipboardData(format) }.context("reading clipboard data")?;
+            // SAFETY: Handle formats were excluded and the clipboard stays open during the read.
+            let bytes = unsafe { global_bytes(handle, CAPTURE_BYTE_BUDGET - total) }
+                .ok_or_else(|| anyhow!("clipboard format {format} could not be backed up"))?;
+            total += bytes.len();
+            formats.push((format, bytes));
         }
-        Ok(Self { formats })
+        Ok(Self {
+            formats,
+            sequence: clipboard_sequence(),
+        })
     }
 
     pub fn format_count(&self) -> usize {
@@ -467,53 +502,87 @@ impl ClipboardSnapshot {
     }
 
     pub fn restore(&self) -> Result<()> {
-        let _guard = ClipboardGuard::open()?;
-        unsafe { EmptyClipboard()? };
-        let failed = self
-            .formats
+        let prepared = self.prepare()?;
+        let owner = ClipboardWindow::new()?;
+        let _guard = ClipboardGuard::open(Some(&owner))?;
+        empty_clipboard()?;
+        publish_formats(prepared)
+    }
+
+    fn prepare(&self) -> Result<Vec<(u32, ClipboardMemory)>> {
+        self.formats
             .iter()
-            .filter(|(format, bytes)| unsafe { set_global(*format, bytes) }.is_err())
-            .count();
-        if failed > 0 {
-            bail!(
-                "{failed} of {} clipboard formats could not be restored",
-                self.formats.len()
-            );
-        }
-        Ok(())
+            .map(|(format, bytes)| Ok((*format, ClipboardMemory::new(bytes)?)))
+            .collect()
     }
 }
 
-unsafe fn global_bytes(handle: HANDLE) -> Option<Vec<u8>> {
+fn empty_clipboard() -> Result<()> {
+    // SAFETY: All callers hold the open write clipboard guard.
+    unsafe { EmptyClipboard() }.context("clearing the clipboard")
+}
+
+fn publish_formats(formats: Vec<(u32, ClipboardMemory)>) -> Result<()> {
+    let mut failed = 0;
+    for (format, memory) in formats {
+        if memory.publish(format).is_err() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} clipboard formats could not be restored");
+    }
+    Ok(())
+}
+
+unsafe fn global_bytes(handle: HANDLE, limit: usize) -> Option<Vec<u8>> {
     unsafe {
         let global = HGLOBAL(handle.0);
         let size = GlobalSize(global);
+        if size > limit || size > isize::MAX.unsigned_abs() {
+            return None;
+        }
         let pointer = GlobalLock(global);
         if pointer.is_null() {
             return None;
         }
-        let bytes = std::slice::from_raw_parts(pointer as *const u8, size).to_vec();
+        let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), size).to_vec();
         let _ = GlobalUnlock(global);
         Some(bytes)
     }
 }
 
-unsafe fn set_global(format: u32, bytes: &[u8]) -> Result<()> {
-    unsafe {
-        let global = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
-        let pointer = GlobalLock(global);
+struct ClipboardMemory(HGLOBAL);
+
+impl ClipboardMemory {
+    fn new(bytes: &[u8]) -> Result<Self> {
+        // SAFETY: The allocation size is nonzero and the handle is owned by ClipboardMemory.
+        let memory = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))? });
+        // SAFETY: The handle came from GlobalAlloc with GMEM_MOVEABLE and still belongs to memory.
+        let pointer = unsafe { GlobalLock(memory.0) };
         if pointer.is_null() {
-            let _ = GlobalFree(Some(global));
             bail!("GlobalLock failed");
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
-        let _ = GlobalUnlock(global);
-        // On success the clipboard owns the memory; on failure it is still ours to free.
-        if let Err(error) = SetClipboardData(format, Some(HANDLE(global.0))) {
-            let _ = GlobalFree(Some(global));
-            return Err(error).context("SetClipboardData");
-        }
+        // SAFETY: The new allocation has room for bytes, and cannot overlap the input slice.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len()) };
+        // SAFETY: This balances the successful GlobalLock before the memory is published.
+        let _ = unsafe { GlobalUnlock(memory.0) };
+        Ok(memory)
+    }
+
+    fn publish(self, format: u32) -> Result<()> {
+        // SAFETY: The clipboard is open and owned by this thread's window. The unlocked movable
+        // allocation is ours and is transferred to the system only on success.
+        unsafe { SetClipboardData(format, Some(HANDLE(self.0.0))) }.context("SetClipboardData")?;
+        std::mem::forget(self);
         Ok(())
+    }
+}
+
+impl Drop for ClipboardMemory {
+    fn drop(&mut self) {
+        // SAFETY: This handle still belongs to us because SetClipboardData did not take ownership.
+        let _ = unsafe { GlobalFree(Some(self.0)) };
     }
 }
 
@@ -522,9 +591,9 @@ pub fn clipboard_sequence() -> u64 {
 }
 
 pub fn clipboard_text() -> Option<String> {
-    let _guard = ClipboardGuard::open().ok()?;
+    let _guard = ClipboardGuard::open(None).ok()?;
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.ok()?;
-    let bytes = unsafe { global_bytes(handle) }?;
+    let bytes = unsafe { global_bytes(handle, usize::MAX) }?;
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -536,28 +605,39 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 /// Writes Duma's temporary text, marked so Win+V history, cloud clipboard and clipboard managers skip it.
-pub fn set_clipboard_text(text: &str) -> Result<()> {
-    let _guard = ClipboardGuard::open()?;
-    unsafe { EmptyClipboard()? };
-    let mut bytes: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Result<u64> {
+    let mut bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     bytes.extend_from_slice(&[0, 0]);
-    unsafe {
-        set_global(CF_UNICODETEXT.0 as u32, &bytes)?;
-        let zero = 0u32.to_le_bytes();
-        let _ = set_global(
-            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
-            &zero,
-        );
-        let _ = set_global(
-            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
-            &zero,
-        );
-        let _ = set_global(
-            RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
-            &zero,
-        );
+    let text = ClipboardMemory::new(&bytes)?;
+    let rollback = backup.prepare()?;
+    let owner = ClipboardWindow::new()?;
+    let _guard = ClipboardGuard::open(Some(&owner))?;
+    if clipboard_sequence() != backup.sequence {
+        bail!("The clipboard changed after it was saved, so nothing was pasted");
     }
-    Ok(())
+    crate::replace_clipboard(
+        empty_clipboard,
+        || {
+            text.publish(u32::from(CF_UNICODETEXT.0))?;
+            let zero = 0u32.to_le_bytes();
+            for name in [
+                w!("ExcludeClipboardContentFromMonitorProcessing"),
+                w!("CanIncludeInClipboardHistory"),
+                w!("CanUploadToCloudClipboard"),
+            ] {
+                // SAFETY: Each name is a static, nul-terminated UTF-16 string.
+                let format = unsafe { RegisterClipboardFormatW(name) };
+                if format != 0
+                    && let Ok(memory) = ClipboardMemory::new(&zero)
+                {
+                    let _ = memory.publish(format);
+                }
+            }
+            Ok(())
+        },
+        || publish_formats(rollback),
+    )?;
+    Ok(clipboard_sequence())
 }
 
 #[cfg(test)]
@@ -569,9 +649,9 @@ mod tests {
     #[ignore]
     fn clipboard_round_trip_restores_previous_text() {
         let original = ClipboardSnapshot::capture().unwrap();
-        set_clipboard_text("before").unwrap();
+        crate::set_clipboard_text("before").unwrap();
         let snapshot = ClipboardSnapshot::capture().unwrap();
-        set_clipboard_text("during").unwrap();
+        crate::set_clipboard_text("during").unwrap();
         assert_eq!(clipboard_text().as_deref(), Some("during"));
         snapshot.restore().unwrap();
         assert_eq!(clipboard_text().as_deref(), Some("before"));

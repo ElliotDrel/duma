@@ -21,6 +21,7 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 pub use imp::{
@@ -113,7 +114,36 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 pub fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
-    imp::set_clipboard_text(text)
+    let backup = save_clipboard()?;
+    imp::set_clipboard_text(text, &backup)?;
+    Ok(())
+}
+
+fn save_clipboard() -> Result<ClipboardSnapshot> {
+    capture_clipboard(ClipboardSnapshot::capture)
+}
+
+fn capture_clipboard<T>(capture: impl FnOnce() -> Result<T>) -> Result<T> {
+    capture().context("The clipboard could not be saved, so nothing was pasted")
+}
+
+/// Runs the write after a successful clear and reports any failure to put the old contents back.
+#[cfg(any(windows, target_os = "macos", test))]
+fn replace_clipboard(
+    clear: impl FnOnce() -> Result<()>,
+    write: impl FnOnce() -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    clear()?;
+    if let Err(error) = write() {
+        return match rollback() {
+            Ok(()) => Err(error.context("The clipboard write failed. Previous contents restored")),
+            Err(rollback_error) => Err(error.context(format!(
+                "The clipboard write failed and previous contents could not be restored: {rollback_error:#}"
+            ))),
+        };
+    }
+    Ok(())
 }
 
 /// Counts characters the way the field APIs do (UTF-16 code units on both platforms).
@@ -136,6 +166,46 @@ pub fn utf16_to_byte(s: &str, utf16_offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_capture_error_explains_why_nothing_was_pasted() {
+        let error = capture_clipboard(|| anyhow::bail!("clipboard locked")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The clipboard could not be saved, so nothing was pasted"
+        );
+        assert_eq!(error.root_cause().to_string(), "clipboard locked");
+    }
+
+    #[test]
+    fn clipboard_write_failure_restores_previous_contents() {
+        let clipboard = std::cell::Cell::new("previous");
+        let error = replace_clipboard(
+            || {
+                clipboard.set("");
+                Ok(())
+            },
+            || anyhow::bail!("write rejected"),
+            || {
+                clipboard.set("previous");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(clipboard.get(), "previous");
+        assert_eq!(error.root_cause().to_string(), "write rejected");
+    }
+
+    #[test]
+    fn clipboard_clear_failure_leaves_previous_contents_alone() {
+        let error = replace_clipboard(
+            || anyhow::bail!("clear rejected"),
+            || panic!("must not write if the clear failed"),
+            || panic!("must not roll back when the clear failed"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "clear rejected");
+    }
 
     #[test]
     fn utf16_offsets() {

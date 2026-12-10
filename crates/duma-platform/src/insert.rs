@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::{
     ClipboardSnapshot, FieldHandle, clipboard_sequence, clipboard_text, send_copy, send_paste,
-    set_clipboard_text,
+    imp, save_clipboard,
 };
 
 /// Time for the clipboard write to become visible to other processes.
@@ -95,20 +95,14 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
     wait_modifiers(&mut report.modifier_wait_ms)?;
 
     let before = field.and_then(|f| f.read().ok()).and_then(|s| s.text);
-    let backup = match ClipboardSnapshot::capture() {
-        Ok(snapshot) => {
-            report.clipboard_formats_backed_up = snapshot.format_count();
-            Some(snapshot)
-        }
-        Err(error) => {
-            report.clipboard_backup_error = Some(error.to_string());
-            None
-        }
-    };
-    let mut restore = ClipboardRestore { backup, ours: None };
+    let backup = save_clipboard()?;
+    report.clipboard_formats_backed_up = backup.format_count();
 
-    set_clipboard_text(text)?;
-    restore.ours = Some(clipboard_sequence());
+    let ours = imp::set_clipboard_text(text, &backup)?;
+    let restore = ClipboardRestore {
+        backup: Some(backup),
+        ours: Some(ours),
+    };
     sleep(PUBLISH_SETTLE);
     send_paste()?;
     report.paste_sent_ms = started.elapsed().as_millis() as u64;
@@ -145,7 +139,7 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
 pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
     let mut wait_ms = 0;
     wait_modifiers(&mut wait_ms)?;
-    let backup = ClipboardSnapshot::capture().ok();
+    let backup = save_clipboard()?;
     let before = clipboard_sequence();
     send_copy()?;
     let started = Instant::now();
@@ -160,7 +154,7 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
         }
         sleep(Duration::from_millis(5));
     }
-    if changed && let Some(backup) = backup {
+    if changed {
         let _ = backup.restore();
     }
     Ok(copied.filter(|t| !t.is_empty()))
