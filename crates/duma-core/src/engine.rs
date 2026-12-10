@@ -8,8 +8,7 @@
 //! - **Preset**: run a saved prompt on the selection or the last output.
 //! - **Paste last**: paste the last result again (recovery when a paste could not land).
 //!
-//! Every run writes the audio first (so nothing is lost), then one detailed `run_completed` event, and
-//! store writes are mirrored to the log.
+//! Every run writes the audio first (so nothing is lost), then one detailed `run_completed` event.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,12 +29,9 @@ use crate::log::{EventLog, now_rfc3339};
 use crate::paths::{Channel, Paths};
 use crate::prompts::{self, PromptContext};
 use crate::settings::{ModelSettings, Preset, Settings};
-use crate::store::{NewVersion, Store, ThreadSummary, Version};
 use crate::text;
 
 const JOB_DONE: &str = "__job_done";
-/// Selections shorter than this are too ambiguous to match to an earlier thread by text.
-const MIN_THREAD_MATCH_CHARS: usize = 12;
 /// Apps where Ctrl+C means "interrupt", so the clipboard selection fallback must not run.
 const TERMINALS: &[&str] = &[
     "windowsterminal",
@@ -75,28 +71,18 @@ pub enum UiEvent {
         text: String,
     },
     Idle,
-    ThreadsChanged,
 }
 
 pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
-/// Duma's most recent output in a field.
-#[derive(Clone)]
-struct LastOutput {
-    thread_id: String,
-    text: String,
-}
-
 struct Inner {
     paths: Paths,
     log: EventLog,
-    store: Mutex<Store>,
     settings: RwLock<Settings>,
     api_key: RwLock<Option<String>>,
     rt: tokio::runtime::Runtime,
     client: ResponsesClient,
     ui: UiSink,
-    last_output: Mutex<Option<LastOutput>>,
     last_result: Mutex<Option<String>>,
     hotkeys: Mutex<Option<Hotkeys>>,
 }
@@ -140,15 +126,12 @@ struct Run {
     fallback_transcript: Option<FileTranscript>,
     spoken_text: Option<String>,
     target: Option<String>,
-    thread_id: Option<String>,
-    parent_version_id: Option<String>,
     model_calls: Vec<ModelCall>,
     guard: Option<String>,
     output_text: Option<String>,
     insert: Option<InsertReport>,
     inserted: bool,
     focus_at_paste: Option<duma_platform::AppContext>,
-    version_id: Option<String>,
     cancelled: bool,
     error: Option<String>,
     settings: Option<Value>,
@@ -208,7 +191,6 @@ impl Engine {
         if !paths.settings().exists() {
             let _ = settings.save(&paths.settings());
         }
-        let store = Store::open(&paths.database())?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("duma-net")
@@ -218,13 +200,11 @@ impl Engine {
         let inner = Arc::new(Inner {
             paths,
             log,
-            store: Mutex::new(store),
             settings: RwLock::new(settings),
             api_key: RwLock::new(crate::secrets::api_key()),
             rt,
             client: ResponsesClient::new(),
             ui,
-            last_output: Mutex::new(None),
             last_result: Mutex::new(None),
             hotkeys: Mutex::new(None),
         });
@@ -507,7 +487,6 @@ impl Engine {
 enum Target {
     Cursor,
     Selection(String),
-    LastOutput(LastOutput),
 }
 
 impl Target {
@@ -515,7 +494,6 @@ impl Target {
         match self {
             Target::Cursor => "cursor",
             Target::Selection(_) => "selection",
-            Target::LastOutput(_) => "last_output",
         }
     }
 
@@ -523,7 +501,6 @@ impl Target {
         match self {
             Target::Cursor => None,
             Target::Selection(text) => Some(text),
-            Target::LastOutput(last) => Some(&last.text),
         }
     }
 }
@@ -607,7 +584,6 @@ impl Engine {
                 text: run.output_text.clone().unwrap_or_default(),
                 ms: run.elapsed_ms(),
             });
-            self.inner.ui(UiEvent::ThreadsChanged);
         } else if result.is_ok() || run.cancelled {
             self.inner.ui(UiEvent::Idle);
         }
@@ -714,78 +690,7 @@ impl Engine {
         }
         run.output_text = Some(output.clone());
         self.deliver(run, focus, &Target::Cursor, &output)?;
-        if run.inserted {
-            let store = self.inner.store.lock().unwrap();
-            let thread = store.create_thread(
-                focus.app.app_name.as_deref(),
-                focus.app.app_id.as_deref(),
-                focus.app.window_title.as_deref(),
-            )?;
-            let version = store.add_version(NewVersion {
-                thread_id: &thread,
-                parent_id: None,
-                kind: "dictation",
-                text: output.trim_start(),
-                source: Some(spoken),
-                run_id: Some(&run.run_id),
-                model: Some(&settings.cleanup.model),
-            })?;
-            drop(store);
-            self.after_insert(run, &thread, &version);
-        }
         Ok(())
-    }
-
-    /// Finds or creates the thread for `target` and returns (thread id, parent version).
-    fn resolve_thread(
-        &self,
-        run: &mut Run,
-        focus: &Focus,
-        target: &Target,
-    ) -> Result<(String, Option<Version>)> {
-        let store = self.inner.store.lock().unwrap();
-        let resolved = match target {
-            Target::LastOutput(last) => (last.thread_id.clone(), store.head(&last.thread_id)?),
-            Target::Selection(selection) => {
-                let last = self.inner.last_output.lock().unwrap().clone();
-                if let Some(last) = last.filter(|l| l.text.trim() == selection.trim()) {
-                    (last.thread_id.clone(), store.head(&last.thread_id)?)
-                } else if let Some(found) = (selection.chars().count() >= MIN_THREAD_MATCH_CHARS)
-                    .then(|| store.find_version_by_text(selection).ok().flatten())
-                    .flatten()
-                {
-                    (found.thread_id.clone(), Some(found))
-                } else {
-                    let thread = store.create_thread(
-                        focus.app.app_name.as_deref(),
-                        focus.app.app_id.as_deref(),
-                        focus.app.window_title.as_deref(),
-                    )?;
-                    let original = store.add_version(NewVersion {
-                        thread_id: &thread,
-                        parent_id: None,
-                        kind: "original",
-                        text: selection,
-                        source: None,
-                        run_id: Some(&run.run_id),
-                        model: None,
-                    })?;
-                    self.inner.log.event("version_created", json!(original));
-                    (thread, Some(original))
-                }
-            }
-            Target::Cursor => (
-                store.create_thread(
-                    focus.app.app_name.as_deref(),
-                    focus.app.app_id.as_deref(),
-                    focus.app.window_title.as_deref(),
-                )?,
-                None,
-            ),
-        };
-        run.thread_id = Some(resolved.0.clone());
-        run.parent_version_id = resolved.1.as_ref().map(|v| v.id.clone());
-        Ok(resolved)
     }
 
     /// Preset and paste-last: no recording.
@@ -825,7 +730,7 @@ impl Engine {
         self.finish_run(run, result)
     }
 
-    /// The selection (via accessibility, else the clipboard where safe), else Duma's last output.
+    /// The selection (via accessibility, else the clipboard where safe).
     fn selection_target(&self, focus: &Focus, excluded: bool) -> Result<Target> {
         if let Some(selection) = focus.state.selected_text.clone().filter(|s| !s.is_empty()) {
             return Ok(Target::Selection(selection));
@@ -845,9 +750,7 @@ impl Engine {
         {
             return Ok(Target::Selection(selection));
         }
-        self.last_output_target()
-            .map(Target::LastOutput)
-            .ok_or_else(|| anyhow!("Select some text first."))
+        bail!("Select some text first.")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -861,7 +764,6 @@ impl Engine {
         cancel: &AtomicBool,
     ) -> Result<()> {
         run.target = Some(target.name().into());
-        let (thread_id, parent) = self.resolve_thread(run, focus, &target)?;
         let source = target.text().unwrap_or_default().to_string();
         self.inner.ui(UiEvent::Working {
             label: preset.name.clone(),
@@ -893,23 +795,7 @@ impl Engine {
             return Ok(());
         }
         self.deliver(run, focus, &target, &output)?;
-        if run.inserted {
-            let version = self.inner.store.lock().unwrap().add_version(NewVersion {
-                thread_id: &thread_id,
-                parent_id: parent.as_ref().map(|p| p.id.as_str()),
-                kind: "preset",
-                text: &output,
-                source: Some(&preset.name),
-                run_id: Some(&run.run_id),
-                model: Some(&model.model),
-            })?;
-            self.after_insert(run, &thread_id, &version);
-        }
         Ok(())
-    }
-
-    fn last_output_target(&self) -> Option<LastOutput> {
-        self.inner.last_output.lock().unwrap().clone()
     }
 
     /// Calls a model and records the call. Returns the text, or `None` on failure.
@@ -971,7 +857,7 @@ impl Engine {
         }
         let field = match target {
             Target::Cursor => now.field.clone(),
-            Target::Selection(_) | Target::LastOutput(_) => {
+            Target::Selection(_) => {
                 let original = focus.field.clone();
                 if !original.as_ref().is_some_and(FieldHandle::is_focused) {
                     bail!(
@@ -981,18 +867,6 @@ impl Engine {
                 original
             }
         };
-        if let Target::LastOutput(last) = target {
-            let last = self
-                .last_output_target()
-                .filter(|l| l.thread_id == last.thread_id)
-                .unwrap_or_else(|| last.clone());
-            let field = field
-                .as_ref()
-                .ok_or_else(|| anyhow!("Select the text to change first."))?;
-            field.select(0, &last.text).map_err(|e| {
-                anyhow!("Couldn't find Duma's last text ({e}). Select it and try again.")
-            })?;
-        }
         run.mark("paste_started");
         let report = duma_platform::insert_text(output, field.as_ref())?;
         run.mark("paste_sent");
@@ -1005,15 +879,6 @@ impl Engine {
         run.insert = Some(report);
         run.inserted = true;
         Ok(())
-    }
-
-    fn after_insert(&self, run: &mut Run, thread_id: &str, version: &Version) {
-        run.version_id = Some(version.id.clone());
-        self.inner.log.event("version_created", json!(version));
-        *self.inner.last_output.lock().unwrap() = Some(LastOutput {
-            thread_id: thread_id.to_string(),
-            text: version.text.clone(),
-        });
     }
 }
 
@@ -1135,14 +1000,6 @@ impl Engine {
             channel: Channel::current().as_str(),
             version: crate::APP_VERSION,
         }
-    }
-
-    pub fn threads(&self, limit: usize, offset: usize) -> Result<Vec<ThreadSummary>> {
-        self.inner.store.lock().unwrap().threads(limit, offset)
-    }
-
-    pub fn thread(&self, id: &str) -> Result<Vec<Version>> {
-        self.inner.store.lock().unwrap().versions(id)
     }
 
     pub fn log_event(&self, event: &str, data: Value) {

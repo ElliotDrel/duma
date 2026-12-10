@@ -1,11 +1,11 @@
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState } from "react";
-import { api, onUiEvent, type Preset, type Settings, type Status, type ThreadSummary, type Version } from "./api";
+import { api, type Preset, type Settings, type Status } from "./api";
 
-type Page = "threads" | "presets" | "settings";
+type Page = "presets" | "settings";
 
 export function App() {
-  const [page, setPage] = useState<Page>("threads");
+  const [page, setPage] = useState<Page>("settings");
   const [status, setStatus] = useState<Status | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -42,7 +42,7 @@ export function App() {
         <div className="brand">
           Duma{status.channel === "dev" && <span className="badge">dev</span>}
         </div>
-        {(["threads", "presets", "settings"] as Page[]).map((p) => (
+        {(["presets", "settings"] as Page[]).map((p) => (
           <button key={p} className={page === p ? "active" : ""} onClick={() => setPage(p)}>
             {p[0].toUpperCase() + p.slice(1)}
           </button>
@@ -51,7 +51,6 @@ export function App() {
       </aside>
       <main>
         {needsSetup && <Setup status={status} onChange={refresh} />}
-        {page === "threads" && <Threads settings={settings} />}
         {page === "presets" && <Presets settings={settings} onSave={save} />}
         {page === "settings" && <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={refresh} />}
       </main>
@@ -113,80 +112,6 @@ function ApiKeyField({ onSaved }: { onSaved: () => void }) {
       </button>
       {error && <span className="error">{error}</span>}
     </div>
-  );
-}
-
-// ---------------------------------------------------------------------------------------------
-
-const KIND_LABELS: Record<string, string> = {
-  dictation: "Dictated",
-  original: "Original",
-  instruction: "Voice edit",
-  preset: "Preset",
-  manual_edit: "Your edit",
-};
-
-function when(iso: string) {
-  const date = new Date(iso);
-  return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-}
-
-function Threads({ settings }: { settings: Settings }) {
-  const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [versions, setVersions] = useState<Version[]>([]);
-  const [query, setQuery] = useState("");
-
-  const load = useCallback(() => void api.threads().then(setThreads), []);
-  useEffect(() => {
-    load();
-    const unlisten = onUiEvent((e) => e.type === "threads_changed" && load());
-    return () => void unlisten.then((f) => f());
-  }, [load]);
-  useEffect(() => {
-    if (selected) void api.thread(selected).then(setVersions);
-  }, [selected, threads]);
-
-  const shown = threads.filter((t) => !query || (t.head_text ?? "").toLowerCase().includes(query.toLowerCase()));
-  const head = threads.find((t) => t.id === selected)?.head_id;
-
-  return (
-    <section className="threads">
-      <div className="list">
-        <input className="search" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} />
-        {shown.length === 0 && (
-          <div className="empty">
-            Nothing yet. Hold <kbd>{settings.hotkeys.dictate}</kbd> and speak.
-          </div>
-        )}
-        {shown.map((t) => (
-          <button key={t.id} className={`thread ${selected === t.id ? "active" : ""}`} onClick={() => setSelected(t.id)}>
-            <div className="preview">{t.head_text || "(empty)"}</div>
-            <div className="meta">
-              {t.app_name ?? "Unknown app"} · {when(t.updated_at)} · {t.version_count} version{t.version_count === 1 ? "" : "s"}
-            </div>
-          </button>
-        ))}
-      </div>
-      <div className="detail">
-        {!selected && <div className="empty">Select a thread to see every version and instruction.</div>}
-        {selected &&
-          versions.map((v) => (
-            <article key={v.id} className={`version ${v.id === head ? "head" : ""}`}>
-              <header>
-                <span className={`kind ${v.kind}`}>{KIND_LABELS[v.kind] ?? v.kind}</span>
-                {v.id === head && <span className="current">current</span>}
-                <span className="meta">{when(v.created_at)}</span>
-                <button className="link" onClick={() => void navigator.clipboard.writeText(v.text)}>
-                  Copy
-                </button>
-              </header>
-              {v.source && v.kind !== "manual_edit" && <div className="source">“{v.source}”</div>}
-              <p>{v.text}</p>
-            </article>
-          ))}
-      </div>
-    </section>
   );
 }
 

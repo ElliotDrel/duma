@@ -68,7 +68,6 @@ button {
 button:disabled { opacity: 0.45; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 button.danger { color: #b8402e; }
-button.link { border: none; background: none; padding: 0 4px; color: var(--accent); }
 
 input, textarea, select {
   font: inherit;
@@ -114,41 +113,6 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: 
 .step { margin-bottom: 12px; }
 .step p { margin: 0 0 8px; line-height: 1.5; }
 .error { color: #b8402e; font-size: 12.5px; }
-
-main > .threads { display: grid; grid-template-columns: 340px 1fr; flex: 1; min-height: 0; }
-.threads .list { border-right: 1px solid var(--line); overflow: auto; padding: 12px; }
-.search { margin-bottom: 10px; }
-.thread {
-  display: block;
-  width: 100%;
-  text-align: left;
-  border: none;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  background: none;
-  padding: 10px 8px;
-}
-.thread.active { background: var(--chip); border-radius: 8px; }
-.preview { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.4; }
-.meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
-.detail { overflow: auto; padding: 18px 26px; }
-.empty { color: var(--muted); padding: 24px 8px; line-height: 1.6; }
-kbd { font-family: ui-monospace, monospace; font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; }
-
-.version { border-left: 2px solid var(--line); padding: 2px 0 14px 16px; margin-left: 6px; }
-.version.head { border-left-color: var(--accent); }
-.version header { display: flex; align-items: center; gap: 8px; }
-.version header .meta { margin: 0; }
-.version p { white-space: pre-wrap; line-height: 1.5; margin: 6px 0 0; }
-.kind { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--chip); }
-.kind.manual_edit { background: #dcebdc; color: #2c5a35; }
-.kind.instruction, .kind.preset { background: #f7dfd2; color: #8a3a17; }
-@media (prefers-color-scheme: dark) {
-  .kind.manual_edit { background: #24382a; color: #a9d6b2; }
-  .kind.instruction, .kind.preset { background: #3d2a22; color: #f0b59a; }
-}
-.current { font-size: 11px; color: var(--accent); }
-.source { color: var(--muted); font-style: italic; margin-top: 6px; }
 
 .toast {
   position: fixed;

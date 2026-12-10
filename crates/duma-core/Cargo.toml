@@ -1,6 +1,6 @@
 [package]
 name = "duma-core"
-description = "Duma engine: threads, versions, prompts, the dictation and edit pipeline, and the event log"
+description = "Duma engine: settings, prompts, the dictation and spell-check pipeline, and the event log"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,7 +23,6 @@ dirs = "6"
 dotenvy = "0.15"
 hound = "3.5"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
 similar = "2"
 
 [dev-dependencies]

@@ -7,7 +7,6 @@ use std::sync::Arc;
 use duma_core::engine::{Engine, Status, UiEvent, UiSink};
 use duma_core::paths::{Channel, Paths};
 use duma_core::settings::Settings;
-use duma_core::store::{ThreadSummary, Version};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -36,20 +35,6 @@ fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult
 #[tauri::command]
 fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<()> {
     engine.set_api_key(&key).map_err(err)
-}
-
-#[tauri::command]
-fn list_threads(
-    engine: State<'_, Engine>,
-    limit: usize,
-    offset: usize,
-) -> CommandResult<Vec<ThreadSummary>> {
-    engine.threads(limit, offset).map_err(err)
-}
-
-#[tauri::command]
-fn get_thread(engine: State<'_, Engine>, id: String) -> CommandResult<Vec<Version>> {
-    engine.thread(&id).map_err(err)
 }
 
 #[tauri::command]
@@ -188,8 +173,6 @@ pub fn run() {
             get_settings,
             save_settings,
             set_api_key,
-            list_threads,
-            get_thread,
             request_accessibility,
             default_settings,
         ])
