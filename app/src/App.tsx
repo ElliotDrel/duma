@@ -322,9 +322,9 @@ function SettingsPage({
 
       <h2>Shortcuts</h2>
       <div className="card grid2">
-        {(["dictate", "undo", "paste_last", "cancel"] as const).map((k) => (
+        {(["dictate", "paste_last", "cancel"] as const).map((k) => (
           <label key={k}>
-            {{ dictate: "Dictate (hold, or tap for hands-free)", undo: "Undo last change", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
+            {{ dictate: "Dictate (hold, or tap for hands-free)", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
             <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
           </label>
         ))}

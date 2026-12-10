@@ -6,7 +6,6 @@
 //! - **Dictate** (hold, or tap to toggle): stream audio to transcription while speaking; on release clean
 //!   up the transcript and paste.
 //! - **Preset**: run a saved prompt on the selection or the last output.
-//! - **Undo**: put the previous version of the last output back.
 //! - **Paste last**: paste the last result again (recovery when a paste could not land).
 //!
 //! Every run writes the audio first (so nothing is lost), then one detailed `run_completed` event, and
@@ -308,10 +307,7 @@ impl Engine {
                 }
                 match event.name.as_str() {
                     "dictate" => self.start_recording(event),
-                    name if name == "undo"
-                        || name == "paste_last"
-                        || name.starts_with("preset:") =>
-                    {
+                    name if name == "paste_last" || name.starts_with("preset:") => {
                         let cancel = Arc::new(AtomicBool::new(false));
                         self.rebind(true);
                         let engine = self.clone();
@@ -800,7 +796,7 @@ impl Engine {
         Ok(resolved)
     }
 
-    /// Preset, undo and paste-last: no recording.
+    /// Preset and paste-last: no recording.
     fn direct_action(&self, name: &str, at: Instant, cancel: &AtomicBool) -> Result<()> {
         let inner = &self.inner;
         let settings = inner.settings.read().unwrap().clone();
@@ -826,9 +822,6 @@ impl Engine {
                 settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
             self.note_focus(&mut run, &focus, excluded, &settings);
 
-            if name == "undo" {
-                return self.undo(&mut run, &settings, &focus, excluded);
-            }
             let preset_id = name.trim_start_matches("preset:");
             let preset = settings
                 .presets
@@ -924,55 +917,6 @@ impl Engine {
                 model: Some(&model.model),
             })?;
             self.after_insert(run, settings, focus, &thread_id, &version, excluded);
-        }
-        Ok(())
-    }
-
-    fn undo(
-        &self,
-        run: &mut Run,
-        settings: &Settings,
-        focus: &Focus,
-        excluded: bool,
-    ) -> Result<()> {
-        let last = self
-            .last_output_target()
-            .ok_or_else(|| anyhow!("Nothing to undo."))?;
-        let store = self.inner.store.lock().unwrap();
-        let head = store
-            .head(&last.thread_id)?
-            .ok_or_else(|| anyhow!("Nothing to undo."))?;
-        let parent_id = head
-            .parent_id
-            .clone()
-            .ok_or_else(|| anyhow!("This is the first version; nothing to undo."))?;
-        let parent = store
-            .version(&parent_id)?
-            .ok_or_else(|| anyhow!("The previous version is missing."))?;
-        drop(store);
-        run.target = Some("last_output".into());
-        run.thread_id = Some(last.thread_id.clone());
-        run.parent_version_id = Some(parent.id.clone());
-        run.output_text = Some(parent.text.clone());
-        self.deliver(
-            run,
-            settings,
-            focus,
-            &Target::LastOutput(last.clone()),
-            &parent.text,
-            excluded,
-        )?;
-        if run.inserted {
-            self.inner
-                .store
-                .lock()
-                .unwrap()
-                .set_head(&last.thread_id, &parent.id)?;
-            self.inner.log.event(
-                "thread_head_moved",
-                json!({ "thread_id": last.thread_id, "head_id": parent.id, "run_id": run.run_id }),
-            );
-            self.after_insert(run, settings, focus, &last.thread_id, &parent, excluded);
         }
         Ok(())
     }
@@ -1093,7 +1037,7 @@ impl Engine {
         run.insert = Some(report);
         run.inserted = true;
 
-        // Remember where the output landed for refine/undo, and watch it.
+        // Remember where the output landed for presets on the last output, and watch it.
         if let (Some(field), Some(before)) = (field, before) {
             let replaced = before
                 .selection

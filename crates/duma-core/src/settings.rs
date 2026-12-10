@@ -23,8 +23,6 @@ Return only the cleaned text, with no quotes or commentary.";
 pub struct Hotkeys {
     /// Hold to dictate; tap to toggle hands-free.
     pub dictate: String,
-    /// Restore the previous version of Duma's last output.
-    pub undo: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
     pub paste_last: String,
     /// Only registered while Duma is listening or working.
@@ -35,7 +33,6 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             dictate: "Ctrl+Alt+Space".into(),
-            undo: "Ctrl+Alt+Z".into(),
             paste_last: "Ctrl+Alt+V".into(),
             cancel: "Escape".into(),
         }
@@ -219,7 +216,6 @@ impl Settings {
     pub fn bindings(&self, include_cancel: bool) -> Vec<(String, String)> {
         let mut bindings = vec![
             ("dictate".to_string(), self.hotkeys.dictate.clone()),
-            ("undo".to_string(), self.hotkeys.undo.clone()),
             ("paste_last".to_string(), self.hotkeys.paste_last.clone()),
         ];
         bindings.extend(
