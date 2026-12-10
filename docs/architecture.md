@@ -1,5 +1,7 @@
 # Duma v1 architecture
 
+> **Not built yet (checked 2026-12-10).** This is the target design. The code on `main` is still the earlier prototype: no Supabase, no sign-in, and everything under "To remove" below is still there. See [findings-2026-12-10.md](findings-2026-12-10.md).
+
 Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
 
 ## Core features
@@ -47,15 +49,15 @@ The OpenAI key lives only in Supabase secrets, and only signed-in users can call
 
 ## Speed
 
-Measured with `crates/duma-core/examples/bench.rs`. Today: transcript 0.33-0.54 s after release, polish 1.15-2.0 s. Polish is the bottleneck. v1 levers: a stable cacheable prompt prefix, a warm connection to `polish`, and the `polish` function hosted near OpenAI (US East).
+Measured with `crates/duma-core/examples/bench.rs` on a pre-recorded clip, not live speech. Today: transcript 0.33-0.54 s after release, polish 1.15-2.0 s. Polish is the bottleneck. v1 levers: a stable cacheable prompt prefix, a warm connection to `polish`, and the `polish` function hosted near OpenAI (US East).
 
-## Non-negotiables (to be guarded by CI)
+## Non-negotiables (to be guarded by CI; none are guarded yet)
 
 - Text lands in the field the user was in, never anywhere else.
 - The user's clipboard is restored after a paste.
 - No secret in the app, the repo, or the logs.
 - Release-to-text latency does not regress beyond the bench budget.
 
-## Removed from the pre-v1 code
+## To remove from the current code (not done yet)
 
 Threads and versions, voice edit, presets (except spell check), undo, edit watch, vocabulary, selection modes, local SQLite store, user-supplied API key in the keychain, most of the Settings page.

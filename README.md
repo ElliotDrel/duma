@@ -2,11 +2,11 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-v1 does three things: **dictate**, **spell check** a selection, and **paste last** result from any of your computers. See [docs/architecture.md](docs/architecture.md) for how it works and [future issues](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture) for what comes next.
+**Status (2026-12-10): prototype, not released.** The code on `main` is the first prototype: it uses your own OpenAI key and keeps everything on one computer. The v1 in [docs/architecture.md](docs/architecture.md) (**dictate**, **spell check** a selection, **paste last** from any of your computers) is the target and is not built yet. [docs/findings-2026-12-10.md](docs/findings-2026-12-10.md) has the full review and the plan. [Future issues](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture) list what comes after v1.
 
 ## Install
 
-Download the latest installer from [Releases](https://github.com/ElliotDrel/duma/releases/latest) (`.dmg` for Mac, `-setup.exe` for Windows). Duma updates itself.
+There are no installers yet. Run it from source (below).
 
 ## Develop
 
@@ -24,7 +24,7 @@ Latency bench (needs the key): `cargo run -p duma-core --example bench -- <24kHz
 
 ## Release
 
-Bump `version` in the root `Cargo.toml`, commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`. CI builds the installers, publishes the release, and installed apps update on next launch.
+Not usable yet: the repo has no `TAURI_SIGNING_PRIVATE_KEY` secret, so a release cannot sign its updates. Once it does: bump `version` in the root `Cargo.toml`, commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`. CI builds the installers, publishes the release, and installed apps update on next launch.
 
 ## License
 
