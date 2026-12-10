@@ -14,9 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 duma-core.workspace = true
-anyhow.workspace = true
 log.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-opener = "2"
