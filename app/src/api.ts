@@ -9,16 +9,13 @@ export type ModelSettings = {
   timeout_ms: number;
 };
 
-export type Preset = { id: string; name: string; prompt: string; hotkey: string; model: string | null };
-
 export type Settings = {
-  hotkeys: { dictate: string; paste_last: string; cancel: string };
+  hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
   transcription: { model: string; delay: string | null; languages: string[]; keywords: string[]; prompt: string | null };
   fallback_transcription_model: string;
   cleanup: ModelSettings;
   edit: ModelSettings;
   dictation_prompt: string;
-  presets: Preset[];
   vocabulary: string[];
   capture: {
     save_audio: boolean;

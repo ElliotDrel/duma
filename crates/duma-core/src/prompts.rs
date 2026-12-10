@@ -1,7 +1,11 @@
 //! Request builders. Static instructions go first (and stay byte-identical) so prompt caching applies;
 //! variable content goes in the input, delimited as data.
 
-use crate::settings::{Preset, Settings};
+use crate::settings::Settings;
+
+/// Spell check's fixed instructions (byte-identical to the old built-in "Spell check" preset).
+pub const SPELL_CHECK_PROMPT: &str = "Fix the grammar and spelling of the text. Preserve all formatting, line breaks, and special characters. \
+     Do not add or remove any content.\nReturn only the resulting text, with no quotes or commentary.";
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PromptContext {
@@ -53,12 +57,9 @@ pub fn dictation(
     (settings.dictation_prompt.clone(), input)
 }
 
-pub fn preset(preset: &Preset, text: &str) -> (String, String) {
+pub fn spell_check(text: &str) -> (String, String) {
     (
-        format!(
-            "{}\nReturn only the resulting text, with no quotes or commentary.",
-            preset.prompt.trim()
-        ),
+        SPELL_CHECK_PROMPT.to_string(),
         format!("<text>\n{text}\n</text>"),
     )
 }

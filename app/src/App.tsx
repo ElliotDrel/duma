@@ -1,11 +1,8 @@
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState } from "react";
-import { api, type Preset, type Settings, type Status } from "./api";
-
-type Page = "presets" | "settings";
+import { api, type Settings, type Status } from "./api";
 
 export function App() {
-  const [page, setPage] = useState<Page>("settings");
   const [status, setStatus] = useState<Status | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -42,17 +39,11 @@ export function App() {
         <div className="brand">
           Duma{status.channel === "dev" && <span className="badge">dev</span>}
         </div>
-        {(["presets", "settings"] as Page[]).map((p) => (
-          <button key={p} className={page === p ? "active" : ""} onClick={() => setPage(p)}>
-            {p[0].toUpperCase() + p.slice(1)}
-          </button>
-        ))}
         <div className="nav-foot">v{status.version}</div>
       </aside>
       <main>
         {needsSetup && <Setup status={status} onChange={refresh} />}
-        {page === "presets" && <Presets settings={settings} onSave={save} />}
-        {page === "settings" && <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={refresh} />}
+        <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={refresh} />
       </main>
       {toast && <div className="toast">{toast}</div>}
     </div>
@@ -117,63 +108,6 @@ function ApiKeyField({ onSaved }: { onSaved: () => void }) {
 
 // ---------------------------------------------------------------------------------------------
 
-function Presets({ settings, onSave }: { settings: Settings; onSave: (s: Settings) => Promise<void> }) {
-  const [presets, setPresets] = useState<Preset[]>(settings.presets);
-  useEffect(() => setPresets(settings.presets), [settings]);
-  const update = (i: number, patch: Partial<Preset>) =>
-    setPresets(presets.map((p, j) => (j === i ? { ...p, ...patch } : p)));
-  const dirty = JSON.stringify(presets) !== JSON.stringify(settings.presets);
-
-  return (
-    <section className="page">
-      <h1>Presets</h1>
-      <p className="lede">
-        Select text anywhere and press a preset's shortcut. With nothing selected, a preset runs on Duma's last
-        output. Every run becomes a version in that text's thread.
-      </p>
-      {presets.map((p, i) => (
-        <div className="card" key={i}>
-          <div className="grid2">
-            <label>
-              Name
-              <input value={p.name} onChange={(e) => update(i, { name: e.target.value })} />
-            </label>
-            <label>
-              Shortcut
-              <input value={p.hotkey} onChange={(e) => update(i, { hotkey: e.target.value })} placeholder="Ctrl+Alt+5" />
-            </label>
-          </div>
-          <label>
-            Prompt
-            <textarea rows={3} value={p.prompt} onChange={(e) => update(i, { prompt: e.target.value })} />
-          </label>
-          <div className="row">
-            <label className="grow">
-              Model (blank uses the edit model)
-              <input value={p.model ?? ""} onChange={(e) => update(i, { model: e.target.value || null })} />
-            </label>
-            <button className="danger" onClick={() => setPresets(presets.filter((_, j) => j !== i))}>
-              Delete
-            </button>
-          </div>
-        </div>
-      ))}
-      <div className="row">
-        <button
-          onClick={() =>
-            setPresets([...presets, { id: crypto.randomUUID().slice(0, 8), name: "New preset", prompt: "", hotkey: "", model: null }])
-          }
-        >
-          Add preset
-        </button>
-        <button className="primary" disabled={!dirty} onClick={() => void onSave({ ...settings, presets })}>
-          Save presets
-        </button>
-      </div>
-    </section>
-  );
-}
-
 // ---------------------------------------------------------------------------------------------
 
 function lines(list: string[]) {
@@ -235,7 +169,7 @@ function SettingsPage({
             <input value={draft.cleanup.model} onChange={(e) => set("cleanup", { ...draft.cleanup, model: e.target.value })} />
           </label>
           <label>
-            Edit model
+            Spell check model
             <input value={draft.edit.model} onChange={(e) => set("edit", { ...draft.edit, model: e.target.value })} />
           </label>
         </div>
@@ -247,9 +181,9 @@ function SettingsPage({
 
       <h2>Shortcuts</h2>
       <div className="card grid2">
-        {(["dictate", "paste_last", "cancel"] as const).map((k) => (
+        {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((k) => (
           <label key={k}>
-            {{ dictate: "Dictate (hold, or tap for hands-free)", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
+            {{ dictate: "Dictate (hold, or tap for hands-free)", spell_check: "Spell check the selection", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
             <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
           </label>
         ))}

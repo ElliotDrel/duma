@@ -23,6 +23,8 @@ Return only the cleaned text, with no quotes or commentary.";
 pub struct Hotkeys {
     /// Hold to dictate; tap to toggle hands-free.
     pub dictate: String,
+    /// Replace the selected text with a spelling- and grammar-corrected version.
+    pub spell_check: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
     pub paste_last: String,
     /// Only registered while Duma is listening or working.
@@ -33,6 +35,7 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             dictate: "Ctrl+Alt+Space".into(),
+            spell_check: "Ctrl+Alt+1".into(),
             paste_last: "Ctrl+Alt+V".into(),
             cancel: "Escape".into(),
         }
@@ -57,57 +60,6 @@ impl Default for ModelSettings {
             timeout_ms: 6000,
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-#[derive(Default)]
-pub struct Preset {
-    pub id: String,
-    pub name: String,
-    pub prompt: String,
-    pub hotkey: String,
-    /// Overrides the edit model for this preset.
-    pub model: Option<String>,
-}
-
-fn default_presets() -> Vec<Preset> {
-    let preset = |id: &str, name: &str, hotkey: &str, prompt: &str| Preset {
-        id: id.into(),
-        name: name.into(),
-        hotkey: hotkey.into(),
-        prompt: prompt.into(),
-        model: None,
-    };
-    vec![
-        preset(
-            "spell-check",
-            "Spell check",
-            "Ctrl+Alt+1",
-            "Fix the grammar and spelling of the text. Preserve all formatting, line breaks, and special characters. \
-             Do not add or remove any content.",
-        ),
-        preset(
-            "polish",
-            "Polish",
-            "Ctrl+Alt+2",
-            "Improve the clarity and flow of the text. Keep the author's voice, meaning and roughly the same length. \
-             Fix grammar and spelling.",
-        ),
-        preset(
-            "concise",
-            "Make concise",
-            "Ctrl+Alt+3",
-            "Make the text more concise without losing information or changing its tone.",
-        ),
-        preset(
-            "prompt",
-            "Prompt engineer",
-            "Ctrl+Alt+4",
-            "Rewrite the text as a clear, well-structured prompt for an AI assistant: state the goal, the context, \
-             the constraints and the expected output. Keep every requirement the author mentioned.",
-        ),
-    ]
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -154,7 +106,6 @@ pub struct Settings {
     pub cleanup: ModelSettings,
     pub edit: ModelSettings,
     pub dictation_prompt: String,
-    pub presets: Vec<Preset>,
     /// Names and terms passed to transcription as keywords and to the models as preferred spellings.
     pub vocabulary: Vec<String>,
     pub capture: Capture,
@@ -180,7 +131,6 @@ impl Default for Settings {
                 ..ModelSettings::default()
             },
             dictation_prompt: DICTATION_PROMPT.into(),
-            presets: default_presets(),
             vocabulary: Vec::new(),
             capture: Capture::default(),
             openai_store: false,
@@ -207,17 +157,13 @@ impl Settings {
         Ok(())
     }
 
-    /// Hotkey bindings as (action name, shortcut). Preset actions are `preset:<id>`.
+    /// Hotkey bindings as (action name, shortcut).
     pub fn bindings(&self, include_cancel: bool) -> Vec<(String, String)> {
         let mut bindings = vec![
             ("dictate".to_string(), self.hotkeys.dictate.clone()),
+            ("spell_check".to_string(), self.hotkeys.spell_check.clone()),
             ("paste_last".to_string(), self.hotkeys.paste_last.clone()),
         ];
-        bindings.extend(
-            self.presets
-                .iter()
-                .map(|p| (format!("preset:{}", p.id), p.hotkey.clone())),
-        );
         if include_cancel {
             bindings.push(("cancel".to_string(), self.hotkeys.cancel.clone()));
         }
@@ -256,7 +202,6 @@ mod tests {
         assert_eq!(settings.vocabulary, vec!["Duma"]);
         assert_eq!(settings.cleanup.model, "x");
         assert_eq!(settings.cleanup.reasoning_effort.as_deref(), Some("none"));
-        assert_eq!(settings.presets.len(), 4);
     }
 
     #[test]

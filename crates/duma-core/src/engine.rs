@@ -5,7 +5,7 @@
 //!
 //! - **Dictate** (hold, or tap to toggle): stream audio to transcription while speaking; on release clean
 //!   up the transcript and paste.
-//! - **Preset**: run a saved prompt on the selection or the last output.
+//! - **Spell check**: replace the selection with a spelling- and grammar-corrected version.
 //! - **Paste last**: paste the last result again (recovery when a paste could not land).
 //!
 //! Every run writes the audio first (so nothing is lost), then one detailed `run_completed` event.
@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::log::{EventLog, now_rfc3339};
 use crate::paths::{Channel, Paths};
 use crate::prompts::{self, PromptContext};
-use crate::settings::{ModelSettings, Preset, Settings};
+use crate::settings::{ModelSettings, Settings};
 use crate::text;
 
 const JOB_DONE: &str = "__job_done";
@@ -279,7 +279,7 @@ impl Engine {
                 }
                 match event.name.as_str() {
                     "dictate" => self.start_recording(event),
-                    name if name == "paste_last" || name.starts_with("preset:") => {
+                    name @ ("paste_last" | "spell_check") => {
                         let cancel = Arc::new(AtomicBool::new(false));
                         self.rebind(true);
                         let engine = self.clone();
@@ -693,7 +693,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Preset and paste-last: no recording.
+    /// Spell check and paste-last: no recording.
     fn direct_action(&self, name: &str, at: Instant, cancel: &AtomicBool) -> Result<()> {
         let inner = &self.inner;
         let settings = inner.settings.read().unwrap().clone();
@@ -717,15 +717,8 @@ impl Engine {
                 settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
             self.note_focus(&mut run, &focus, excluded, &settings);
 
-            let preset_id = name.trim_start_matches("preset:");
-            let preset = settings
-                .presets
-                .iter()
-                .find(|p| p.id == preset_id)
-                .cloned()
-                .ok_or_else(|| anyhow!("Unknown preset {preset_id}"))?;
             let target = self.selection_target(&focus, excluded)?;
-            self.run_preset(&mut run, &settings, &focus, &preset, target, cancel)
+            self.spell_check(&mut run, &settings, &focus, target, cancel)
         })();
         self.finish_run(run, result)
     }
@@ -753,37 +746,31 @@ impl Engine {
         bail!("Select some text first.")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_preset(
+    fn spell_check(
         &self,
         run: &mut Run,
         settings: &Settings,
         focus: &Focus,
-        preset: &Preset,
         target: Target,
         cancel: &AtomicBool,
     ) -> Result<()> {
         run.target = Some(target.name().into());
         let source = target.text().unwrap_or_default().to_string();
         self.inner.ui(UiEvent::Working {
-            label: preset.name.clone(),
+            label: "Spell check".into(),
         });
-        let (instructions, input) = prompts::preset(preset, &source);
-        let model = ModelSettings {
-            model: preset.model.clone().unwrap_or(settings.edit.model.clone()),
-            ..settings.edit.clone()
-        };
+        let (instructions, input) = prompts::spell_check(&source);
         let output = self
             .call_model(
                 run,
-                &format!("preset:{}", preset.id),
-                &model,
+                "spell_check",
+                &settings.edit,
                 &instructions,
                 input,
                 settings,
             )
             .map(|o| text::strip_wrapping(&o, &source))
-            .ok_or_else(|| anyhow!("{} failed; nothing was changed.", preset.name))?;
+            .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
         if cancel.load(Ordering::SeqCst) {
             run.cancelled = true;
             return Ok(());
@@ -791,7 +778,7 @@ impl Engine {
         run.output_text = Some(output.clone());
         if output == source {
             self.inner
-                .message("info", &format!("{}: no changes needed.", preset.name));
+                .message("info", "Spell check: no changes needed.");
             return Ok(());
         }
         self.deliver(run, focus, &target, &output)?;
