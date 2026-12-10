@@ -24,7 +24,6 @@ export type Settings = {
   };
   openai_store: boolean;
   microphone: string | null;
-  tap_toggle_ms: number;
   rules_only_max_words: number;
 };
 
@@ -38,7 +37,7 @@ export type Status = {
 };
 
 export type UiEvent =
-  | { type: "listening"; action: string; hands_free: boolean }
+  | { type: "listening"; action: string }
   | { type: "partial"; text: string }
   | { type: "working"; label: string }
   | { type: "done"; action: string; text: string; ms: number }

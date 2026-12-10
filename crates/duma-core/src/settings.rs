@@ -21,7 +21,7 @@ Return only the cleaned text, with no quotes or commentary.";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Hotkeys {
-    /// Hold to dictate; tap to toggle hands-free.
+    /// Hold to dictate, release to paste.
     pub dictate: String,
     /// Replace the selected text with a spelling- and grammar-corrected version.
     pub spell_check: String,
@@ -110,8 +110,6 @@ pub struct Settings {
     /// Let OpenAI keep responses server-side (off: Duma's local log already has everything).
     pub openai_store: bool,
     pub microphone: Option<String>,
-    /// A press shorter than this toggles hands-free recording instead of push-to-talk.
-    pub tap_toggle_ms: u64,
     /// Dictations up to this many words skip the cleanup model and use rules only (0 = always use the model).
     pub rules_only_max_words: usize,
 }
@@ -132,7 +130,6 @@ impl Default for Settings {
             capture: Capture::default(),
             openai_store: false,
             microphone: None,
-            tap_toggle_ms: 300,
             rules_only_max_words: 0,
         }
     }

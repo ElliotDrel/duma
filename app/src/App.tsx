@@ -180,7 +180,7 @@ function SettingsPage({
       <div className="card grid2">
         {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((k) => (
           <label key={k}>
-            {{ dictate: "Dictate (hold, or tap for hands-free)", spell_check: "Spell check the selection", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
+            {{ dictate: "Dictate (hold to talk)", spell_check: "Spell check the selection", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
             <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
           </label>
         ))}

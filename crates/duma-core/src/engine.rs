@@ -3,7 +3,7 @@
 //! The engine thread only reacts to events (never blocks on the network), so presses are timestamped,
 //! a cancel key works at any time and stale presses are dropped. Slow work runs on a job thread:
 //!
-//! - **Dictate** (hold, or tap to toggle): stream audio to transcription while speaking; on release clean
+//! - **Dictate** (hold to talk): stream audio to transcription while speaking; on release clean
 //!   up the transcript and paste.
 //! - **Spell check**: replace the selection with a spelling- and grammar-corrected version.
 //! - **Paste last**: paste the last result again (recovery when a paste could not land).
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use duma_openai::file_transcribe::FileTranscript;
@@ -53,7 +53,6 @@ const TERMINALS: &[&str] = &[
 pub enum UiEvent {
     Listening {
         action: String,
-        hands_free: bool,
     },
     Partial {
         text: String,
@@ -114,7 +113,6 @@ struct Run {
     t0: Option<Instant>,
     /// Milliseconds from the key press.
     timings: BTreeMap<String, u64>,
-    hands_free: bool,
     app: Option<duma_platform::AppContext>,
     field: Option<duma_platform::FieldInfo>,
     /// Bounded field text around the cursor at the key press.
@@ -168,7 +166,6 @@ impl Run {
 struct Recording {
     key: String,
     pressed_at: Instant,
-    hands_free: bool,
     run: Run,
     mic: duma_platform::audio::Recording,
     transcript: tokio::task::JoinHandle<Transcript>,
@@ -271,7 +268,6 @@ impl Engine {
     }
 
     fn handle(&self, state: State, event: HotkeyEvent) -> State {
-        let tap_ms = self.inner.settings.read().unwrap().tap_toggle_ms;
         match state {
             State::Idle => {
                 if !event.pressed {
@@ -293,25 +289,12 @@ impl Engine {
                     _ => State::Idle,
                 }
             }
-            State::Recording(mut recording) => {
+            State::Recording(recording) => {
                 if event.name == "cancel" && event.pressed {
                     self.cancel_recording(*recording);
                     return State::Idle;
                 }
                 if event.name != recording.key {
-                    return State::Recording(recording);
-                }
-                let held = event.at.duration_since(recording.pressed_at);
-                if !event.pressed && !recording.hands_free && held < Duration::from_millis(tap_ms) {
-                    recording.hands_free = true;
-                    recording.run.hands_free = true;
-                    self.inner.ui(UiEvent::Listening {
-                        action: recording.run.action.clone(),
-                        hands_free: true,
-                    });
-                    return State::Recording(recording);
-                }
-                if !event.pressed && recording.hands_free {
                     return State::Recording(recording);
                 }
                 self.finish_recording(*recording, event.at)
@@ -400,12 +383,10 @@ impl Engine {
         self.rebind(true);
         inner.ui(UiEvent::Listening {
             action: action.into(),
-            hands_free: false,
         });
         State::Recording(Box::new(Recording {
             key: event.name,
             pressed_at: event.at,
-            hands_free: false,
             run,
             mic,
             transcript,
