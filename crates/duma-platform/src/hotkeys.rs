@@ -4,10 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState};
+use anyhow::{Context, Result};
+use handy_keys::{BlockingHotkeys, Error, Hotkey, KeyEvent, KeyboardListener};
 
 #[derive(Clone, Debug)]
 pub struct HotkeyEvent {
@@ -17,100 +18,125 @@ pub struct HotkeyEvent {
     pub at: Instant,
 }
 
+#[derive(Debug)]
 struct State {
-    manager: HotkeyManager,
-    names: HashMap<u32, String>,
-    ids: Vec<HotkeyId>,
-    held: HashSet<String>,
+    names: HashMap<Hotkey, String>,
+    held: HashSet<Hotkey>,
     events: Sender<HotkeyEvent>,
 }
 
-/// Owns the hotkey hook. Bindings can be replaced at runtime.
-#[derive(Clone)]
-pub struct Hotkeys {
-    state: Arc<Mutex<State>>,
+impl State {
+    fn forward(&mut self, raw: &KeyEvent) -> Result<(), std::sync::mpsc::SendError<HotkeyEvent>> {
+        let at = Instant::now();
+        for (&hotkey, name) in &self.names {
+            let modifiers_match = hotkey.modifiers.matches(raw.modifiers);
+            let changed = if raw.is_key_down {
+                modifiers_match && hotkey.key == raw.key && self.held.insert(hotkey)
+            } else {
+                let released = if raw.key.is_some() {
+                    hotkey.key == raw.key
+                } else {
+                    !modifiers_match
+                };
+                released && self.held.remove(&hotkey)
+            };
+            if changed {
+                self.events.send(HotkeyEvent {
+                    name: name.clone(),
+                    pressed: raw.is_key_down,
+                    at,
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
-const POLL: Duration = Duration::from_millis(5);
+#[derive(Debug)]
+struct Hook {
+    state: Arc<Mutex<State>>,
+    blocking: BlockingHotkeys,
+    worker: Option<JoinHandle<()>>,
+    stop: Sender<()>,
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Owns the hotkey hook. Bindings can be replaced at runtime.
+#[derive(Clone, Debug)]
+pub struct Hotkeys {
+    hook: Arc<Hook>,
+}
 
 impl Hotkeys {
     /// Starts the hook and forwards press/release events for registered bindings to `events`.
     pub fn start(events: Sender<HotkeyEvent>) -> Result<Self> {
-        let manager =
-            HotkeyManager::new_with_blocking().context("starting the global hotkey listener")?;
+        let blocking = Arc::new(Mutex::new(HashSet::new()));
+        let listener = KeyboardListener::new_with_blocking(Arc::clone(&blocking))
+            .context("starting the global hotkey listener")?;
         let state = Arc::new(Mutex::new(State {
-            manager,
             names: HashMap::new(),
-            ids: Vec::new(),
             held: HashSet::new(),
             events,
         }));
-        let thread_state = state.clone();
-        std::thread::Builder::new()
+        let thread_state = Arc::clone(&state);
+        let (stop, stopping) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
             .name("duma-hotkeys".into())
             .spawn(move || {
-                loop {
-                    let delivered = {
-                        let mut state = thread_state.lock().expect("hotkey state");
-                        let Some(raw) = state.manager.try_recv() else {
-                            drop(state);
-                            std::thread::sleep(POLL);
-                            continue;
-                        };
-                        let Some(name) = state.names.get(&raw.id.as_u32()).cloned() else {
-                            continue;
-                        };
-                        let pressed = raw.state == HotkeyState::Pressed;
-                        if pressed {
-                            state.held.insert(name.clone());
-                        } else {
-                            state.held.remove(&name);
-                        }
-                        state
-                            .events
-                            .send(HotkeyEvent {
-                                name,
-                                pressed,
-                                at: Instant::now(),
-                            })
-                            .is_ok()
+                // handy-keys 0.3.5 exposes no way to interrupt recv() while it owns
+                // the listener. The timeout bounds idle shutdown without delaying events.
+                while matches!(stopping.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    let raw = match listener.recv_timeout(Duration::from_millis(100)) {
+                        Ok(raw) => raw,
+                        Err(Error::Timeout) => continue,
+                        Err(_) => break,
                     };
-                    if !delivered {
-                        return;
+                    if thread_state.lock().expect("hotkey state poisoned").forward(&raw).is_err() {
+                        break;
                     }
                 }
             })?;
-        Ok(Self { state })
+        Ok(Self {
+            hook: Arc::new(Hook {
+                state,
+                blocking,
+                worker: Some(worker),
+                stop,
+            }),
+        })
     }
 
-    /// Makes the registered bindings equal `bindings` (name → "Ctrl+Alt+Space"). Unchanged bindings are
-    /// left alone, so a key being held is not disturbed. A removed binding that is held gets a release
-    /// event, so hold-to-talk can't get stuck. Returns the bindings that failed, with the reason.
+    /// Makes the registered bindings equal `bindings` (name to "Ctrl+Alt+Space"). Unchanged bindings
+    /// are left alone. A removed binding that is held gets a release event.
+    /// Returns the bindings that failed, with the reason.
     pub fn set_bindings(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
-        let mut state = self.state.lock().expect("hotkey state");
-        let wanted: HashMap<String, Hotkey> = bindings
-            .iter()
-            .filter(|(_, b)| !b.trim().is_empty())
-            .filter_map(|(n, b)| b.parse::<Hotkey>().ok().map(|h| (n.clone(), h)))
-            .collect();
-        let mut failed: Vec<(String, String)> = bindings
-            .iter()
-            .filter(|(_, b)| !b.trim().is_empty() && b.parse::<Hotkey>().is_err())
-            .map(|(n, b)| (n.clone(), format!("{b}: not a valid shortcut")))
-            .collect();
-
-        // Drop bindings that were removed or changed.
-        let ids = std::mem::take(&mut state.ids);
-        for id in ids {
-            let name = state.names.get(&id.as_u32()).cloned().unwrap_or_default();
-            let current = state.manager.get_hotkey(id);
-            if wanted.get(&name).is_some_and(|h| Some(*h) == current) {
-                state.ids.push(id);
+        let mut wanted = HashMap::new();
+        let mut failed = Vec::new();
+        for (name, binding) in bindings.iter().filter(|(_, binding)| !binding.trim().is_empty()) {
+            match binding.parse::<Hotkey>() {
+                Ok(hotkey) => { wanted.insert(name, hotkey); }
+                Err(_) => failed.push((name.clone(), format!("{binding}: not a valid shortcut"))),
+            }
+        }
+        let mut state = self.hook.state.lock().expect("hotkey state poisoned");
+        let mut blocking = self.hook.blocking.lock().expect("blocking hotkeys poisoned");
+        let old_names = std::mem::take(&mut state.names);
+        for (hotkey, name) in old_names {
+            if wanted.get(&name) == Some(&hotkey) {
+                wanted.remove(&name);
+                state.names.insert(hotkey, name);
                 continue;
             }
-            let _ = state.manager.unregister(id);
-            state.names.remove(&id.as_u32());
-            if state.held.remove(&name) {
+            blocking.remove(&hotkey);
+            if state.held.remove(&hotkey) {
                 let _ = state.events.send(HotkeyEvent {
                     name,
                     pressed: false,
@@ -118,17 +144,11 @@ impl Hotkeys {
                 });
             }
         }
-        // Add new ones.
         for (name, hotkey) in wanted {
-            if state.names.values().any(|n| *n == name) {
-                continue;
-            }
-            match state.manager.register(hotkey).map_err(|e| anyhow!(e)) {
-                Ok(id) => {
-                    state.names.insert(id.as_u32(), name);
-                    state.ids.push(id);
-                }
-                Err(error) => failed.push((name, error.to_string())),
+            if blocking.insert(hotkey) {
+                state.names.insert(hotkey, name.clone());
+            } else {
+                failed.push((name.clone(), format!("hotkey already registered: {hotkey}")));
             }
         }
         failed
