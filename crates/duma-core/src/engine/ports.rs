@@ -25,6 +25,7 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn check_key(&self, key: &str) -> impl Future<Output = KeyCheck> + Send;
     fn store_key(&self, key: &str) -> Result<()>;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
+    fn running(&self) -> bool;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
     fn read(&self, focus: &mut Focus);
@@ -98,16 +99,12 @@ impl Ports for Native {
         crate::secrets::set_api_key(key)
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
-        match &self.hotkeys {
-            Some(keys) if keys.is_running() => keys.set_bindings(bindings),
-            // Startup already reported that the listener could not start.
-            None => Vec::new(),
-            Some(_) => bindings
-                .iter()
-                .filter(|(_, binding)| !binding.trim().is_empty())
-                .map(|(name, _)| (name.clone(), "the shortcut listener stopped".into()))
-                .collect(),
-        }
+        self.hotkeys
+            .as_ref()
+            .map_or_default(|keys| keys.set_bindings(bindings))
+    }
+    fn running(&self) -> bool {
+        self.hotkeys.as_ref().is_some_and(Hotkeys::is_running)
     }
     fn trusted(&self) -> bool {
         duma_platform::accessibility_trusted()

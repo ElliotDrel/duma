@@ -132,6 +132,8 @@ pub struct Status {
     pub api_key: Option<String>,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
+    pub listener_running: bool,
+    pub shortcut_errors: Vec<(String, String)>,
     /// A dictation, spell check or paste is in progress.
     pub busy: bool,
     pub data_dir: String,
@@ -160,6 +162,7 @@ struct State {
     settings: Settings,
     settings_warning: Option<String>,
     key: Option<String>,
+    shortcut_errors: Vec<(String, String)>,
     ui: UiSink,
     log: EventLog,
 }
@@ -180,8 +183,11 @@ impl Engine {
             let (tx, rx) = mpsc::channel();
             let hotkeys = Hotkeys::start(tx)
                 .inspect_err(|e| {
-                    let text = format!("Global shortcuts are unavailable: {e}");
-                    ui(UiEvent::message(Level::Error, text));
+                    log::error!("starting shortcuts: {e}");
+                    ui(UiEvent::message(
+                        Level::Error,
+                        "Shortcuts are off. Restart Duma from Settings.",
+                    ));
                 })
                 .ok();
             let weak = events.downgrade();
@@ -220,6 +226,7 @@ impl Engine {
             paths,
             settings,
             settings_warning,
+            shortcut_errors: Vec::new(),
             key: if startup == Startup::Normal {
                 ports.key()
             } else {
@@ -281,15 +288,21 @@ impl Engine {
 }
 
 impl State {
-    fn bind(&self, ports: &impl Ports, mode: Mode) {
-        let failed = ports.bind(&self.settings.hotkeys.bindings(mode));
-        if !failed.is_empty() {
-            self.log.event("hotkeys_failed", json!({"failed":failed}));
-            let names: Vec<_> = failed.iter().map(|(n, e)| format!("{n} ({e})")).collect();
-            let names = names.join(", ");
-            let text = format!("Some shortcuts could not be registered: {names}");
-            (self.ui)(UiEvent::message(Level::Warning, text));
+    fn bind(&mut self, ports: &impl Ports, mode: Mode) {
+        let mut valid = Vec::new();
+        let mut failed = Vec::new();
+        for (name, binding) in self.settings.hotkeys.bindings(Mode::Active) {
+            if let Err(reason) = duma_platform::hotkeys::validate(&binding, &valid) {
+                failed.push((name, reason.into()));
+            } else if name != CANCEL || mode == Mode::Active {
+                valid.push((name, binding));
+            }
         }
+        failed.extend(ports.bind(&valid));
+        if !failed.is_empty() && failed != self.shortcut_errors {
+            self.log.event("hotkeys_failed", json!({"failed":failed}));
+        }
+        self.shortcut_errors = failed;
     }
 
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
@@ -302,6 +315,8 @@ impl State {
                     settings_warning: self.settings_warning.clone(),
                     api_key: self.key.as_deref().map(crate::secrets::masked),
                     accessibility_trusted: ports.trusted(),
+                    listener_running: ports.running(),
+                    shortcut_errors: self.shortcut_errors.clone(),
                     busy: mode == Mode::Active,
                     data_dir: self.paths.root.display().to_string(),
                     logs_dir: self.paths.logs().display().to_string(),

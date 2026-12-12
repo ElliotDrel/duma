@@ -12,6 +12,8 @@ export type Status = {
   api_key: string | null;
   settings_warning: string | null;
   accessibility_trusted: boolean;
+  listener_running: boolean;
+  shortcut_errors: [keyof Settings["hotkeys"], string][];
   busy: boolean;
   data_dir: string;
   logs_dir: string;
@@ -31,6 +33,7 @@ export const api = {
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   setApiKey: (key: string) => invoke<string>("set_api_key", { key }),
+  restart: () => invoke<void>("restart"),
   requestAccessibility: () => invoke<void>("request_accessibility"),
 };
 

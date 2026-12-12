@@ -76,6 +76,20 @@ struct Hook {
     worker: JoinHandle<()>,
 }
 
+/// Check a shortcut against earlier bindings, including when it is currently inactive.
+pub fn validate(binding: &str, earlier: &[(String, String)]) -> Result<(), &'static str> {
+    let key = binding
+        .parse::<Hotkey>()
+        .map_err(|_| "Choose a valid shortcut.")?;
+    if earlier
+        .iter()
+        .any(|(_, other)| other.parse::<Hotkey>().ok() == Some(key))
+    {
+        return Err("Already in use. Choose another shortcut.");
+    }
+    Ok(())
+}
+
 /// Owns the hotkey hook. Bindings can be replaced at runtime.
 #[derive(Clone, Debug)]
 pub struct Hotkeys {

@@ -41,7 +41,7 @@ export function App() {
     try {
       await api.saveSettings(next);
       setSettings(next);
-      setStatus((current) => current && { ...current, settings_warning: null });
+      void refresh("status");
       setToast("Saved");
     } catch (error) {
       setToast(String(error));
@@ -60,7 +60,7 @@ export function App() {
     setKeyMessage(message);
     void refresh("status");
   }
-  const needsSetup = !status.api_key || !status.accessibility_trusted;
+  const needsSetup = !status.api_key || !status.accessibility_trusted || !status.listener_running || status.shortcut_errors.length > 0;
 
   return (
     <div className="shell">
@@ -85,6 +85,8 @@ function Setup({ status, onChange }: { status: Status; onChange: (message: strin
   return (
     <section className="setup">
       <h2>Finish setting up</h2>
+      {!status.listener_running && <button onClick={() => void api.restart()}>Restart Duma</button>}
+      {status.shortcut_errors.map(([name, reason]) => <p key={name}>{name} · {reason}</p>)}
       {!status.api_key && (
         <div className="step">
           <p>Add your OpenAI API key. It is stored in your system keychain, never in files or logs.</p>
@@ -227,6 +229,7 @@ function SettingsPage({
           <label key={k}>
             {{ dictate: "Dictate (hold to talk)", spell_check: "Spell check the selection", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
             <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
+            <span className="error">{status.shortcut_errors.find(([name]) => name === k)?.[1]}</span>
           </label>
         ))}
       </div>

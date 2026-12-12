@@ -11,6 +11,8 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct World {
     bindings: Vec<(String, String)>,
+    binding_errors: Vec<(String, String)>,
+    listener_stopped: bool,
     keychain: Option<String>,
     check: Option<KeyCheck>,
     checked: Vec<String>,
@@ -90,7 +92,10 @@ impl Ports for Fake {
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.world().bindings = bindings.to_vec();
-        vec![]
+        self.world().binding_errors.clone()
+    }
+    fn running(&self) -> bool {
+        !self.world().listener_stopped
     }
     fn trusted(&self) -> bool {
         true
@@ -743,6 +748,30 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    let failures = vec![(DICTATE.to_owned(), "unavailable".to_owned())];
+    rig.fake.world().binding_errors.clone_from(&failures);
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.status().unwrap().shortcut_errors, failures);
+    rig.fake.world().listener_stopped = true;
+    let status = rig.engine.status().unwrap();
+    assert!(!status.listener_running);
+    assert_eq!(status.shortcut_errors, failures);
+    rig.fake.world().binding_errors.clear();
+    settings
+        .hotkeys
+        .cancel
+        .clone_from(&settings.hotkeys.dictate);
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.status().unwrap().shortcut_errors[0].0, CANCEL);
+    settings.hotkeys.cancel = "Escape".into();
+    rig.engine.set_settings(settings).unwrap();
+    assert!(rig.engine.status().unwrap().shortcut_errors.is_empty());
 }
 
 #[test]

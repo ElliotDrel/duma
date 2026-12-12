@@ -47,6 +47,11 @@ async fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<&'
 }
 
 #[tauri::command]
+fn restart(app: AppHandle) {
+    app.request_restart();
+}
+
+#[tauri::command]
 fn request_accessibility() {
     duma_core::platform::request_accessibility();
 }
@@ -144,6 +149,8 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     }
     if status.api_key.is_none()
         || !status.accessibility_trusted
+        || !status.listener_running
+        || !status.shortcut_errors.is_empty()
         || status.settings_warning.is_some()
     {
         show_main(&handle);
@@ -221,6 +228,7 @@ pub fn run() -> tauri::Result<()> {
             save_settings,
             set_api_key,
             request_accessibility,
+            restart,
         ])
         .run(context)
 }
