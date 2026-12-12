@@ -149,6 +149,18 @@ pub enum Startup {
     Smoke,
 }
 
+/// The same recovery advice applies to a test recording and a dictation.
+pub fn microphone_message(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("denied") || error.contains("permission") {
+        "Microphone access is off, so allow Duma in system privacy settings."
+    } else if error.contains("in use") {
+        "The microphone is busy, so close other recording apps and retry."
+    } else {
+        "Duma couldn’t open the microphone, so connect one or choose another in Settings."
+    }
+}
+
 /// Handle to the engine thread.
 #[derive(Clone, Debug)]
 pub struct Engine {

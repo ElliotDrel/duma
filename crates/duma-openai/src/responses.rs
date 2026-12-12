@@ -157,7 +157,7 @@ impl ResponsesClient {
                 .await;
             let retryable = match sent {
                 Err(error) => {
-                    attempt.error = Some(error.to_string());
+                    attempt.error = Some(crate::request_error(&error));
                     error.is_connect() || error.is_timeout() || error.is_request()
                 }
                 Ok(response) => {

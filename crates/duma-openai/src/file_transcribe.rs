@@ -87,7 +87,10 @@ impl ResponsesClient {
                         break;
                     }
                 }
-                Err(error) => out.error = Some(error.to_string()),
+                Err(error) => {
+                    out.http_status = None;
+                    out.error = Some(crate::request_error(&error));
+                }
             }
             if attempt == 1 {
                 tokio::time::sleep(Duration::from_millis(300)).await;

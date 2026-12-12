@@ -27,6 +27,8 @@ struct World {
     pastes: Vec<(String, String)>,
     answer: String,
     model_failure: bool,
+    microphone_error: Option<String>,
+    model_status: Option<u16>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
@@ -47,6 +49,9 @@ impl Ports for Fake {
         _device: Option<String>,
         chunks: UnboundedSender<Vec<i16>>,
     ) -> Result<ports::Stop> {
+        if let Some(error) = self.world().microphone_error.clone() {
+            anyhow::bail!(error);
+        }
         Ok(Box::new(move || {
             let _ = chunks.send(vec![1, 2]);
             Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
@@ -75,6 +80,10 @@ impl Ports for Fake {
         ResponseOutcome {
             text: w.answer.clone(),
             error: w.model_failure.then(|| "model failed".into()),
+            attempts: vec![duma_openai::responses::Attempt {
+                http_status: w.model_status,
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -347,6 +356,52 @@ fn failed_spell_check_never_touches_selection() {
     assert_eq!(w.selection, "unchanged");
     assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "spell_check");
     assert_eq!(w.pastes.len(), 0);
+}
+
+#[test]
+fn service_errors_give_recovery_steps_and_keep_raw_evidence() {
+    for (status, advice) in [(401, "change it"), (429, "credit")] {
+        let rig = Rig::new();
+        rig.fake.world().selection = "helo".into();
+        rig.fake.world().model_failure = true;
+        rig.fake.world().model_status = Some(status);
+        rig.press(Action::SpellCheck);
+        assert!(
+            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice) && !text.contains("model failed"))
+        );
+        assert_eq!(
+            rig.runs()[0]["evidence"]["model"]["outcome"]["error"],
+            "model failed"
+        );
+    }
+    for (raw, advice) in [("offline", "internet"), ("Timeout: transport", "try again")] {
+        let rig = Rig::new();
+        rig.fake.world().live.error = Some("disconnected".into());
+        rig.fake.world().fallback.error = Some(raw.into());
+        assert!(matches!(rig.dictate(), UiEvent::Message { text, .. } if text.contains(advice)));
+        assert_eq!(rig.runs()[0]["evidence"]["fallback"]["error"], raw);
+    }
+}
+
+#[test]
+fn microphone_failures_keep_system_detail_out_of_the_pill() {
+    for (raw, advice) in [
+        ("access was denied", "privacy"),
+        ("no input device", "connect one"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().microphone_error = Some(raw.into());
+        rig.press(Action::Dictate);
+        assert!(
+            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice) && !text.contains(raw))
+        );
+        assert!(
+            rig.runs()[0]["run"]["outcome"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(raw)
+        );
+    }
 }
 
 #[test]
