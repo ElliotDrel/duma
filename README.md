@@ -2,9 +2,9 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted project exists, but Google sign-in is not configured and the `runs` table and `token` and `polish` functions are not deployed yet. You can build the app, but you cannot sign in or use the shortcuts for dictation, spell check or paste last yet.
+**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. Sign-in and live dictation still need [backend setup](supabase/README.md) and verification.
 
-Duma streams microphone audio to OpenAI for live transcription using a short-lived client secret. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. **Paste last** repeats exactly what Duma last pasted on this computer unless another computer has a newer result. After a restart it uses the newest saved result. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
+Duma streams microphone audio to OpenAI for live transcription using a short-lived client secret. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. **Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
 
 ## Install
 

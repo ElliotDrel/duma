@@ -24,7 +24,7 @@ const LOGOUT: &str = "/auth/v1/logout?scope=local";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
 const NEWEST: &str =
-    "/rest/v1/runs?select=id,output&output=not.is.null&order=created_at.desc&limit=1";
+    "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
 const MARGIN: i64 = 60;
 
 fn challenge(verifier: &str) -> String {
@@ -108,7 +108,7 @@ async fn callback(listener: TcpListener) -> anyhow::Result<String> {
         })
         .filter(|s| !s.is_empty());
     let message = if code.is_some() {
-        "Signed in. You can close this tab."
+        "Return to Duma to check whether sign-in succeeded."
     } else {
         "Sign-in failed. Please try again in Duma."
     };
@@ -453,7 +453,14 @@ impl Session {
         };
         let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
             .map_err(|_| Error::Other)?;
-        let text = crate::text::strip_wrapping(output);
+        let mut text = crate::text::strip_wrapping(output);
+        // The server saves model output before the originating client validates it.
+        if rows[0]["mode"] == "dictate" {
+            let spoken = rows[0]["input"].as_str().ok_or(Error::Other)?;
+            if crate::text::dictation_guard(spoken, &text).is_err() {
+                text = crate::text::rules_cleanup(spoken);
+            }
+        }
         Ok((!text.trim().is_empty()).then_some((id, text)))
     }
 }
@@ -530,7 +537,10 @@ mod tests {
                 page
             };
             let (code, page) = tokio::join!(receive(listener, Duration::from_secs(2)), browser);
-            assert_eq!(page.contains("Signed in. You can close this tab."), success);
+            assert_eq!(
+                page.contains("Return to Duma to check whether sign-in succeeded."),
+                success
+            );
             assert_eq!(code.ok().as_deref(), success.then_some("a+b"));
             assert!(!page.contains(query));
         }

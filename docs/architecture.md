@@ -1,6 +1,6 @@
 # Duma v1 architecture
 
-> **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). Google sign-in is not configured yet. The `runs` table and the `token` and `polish` functions still need deployment. Until then, the app can start but cannot sign in or complete a run.
+> **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. End-to-end use requires [Google OAuth and the server secret](../supabase/README.md).
 
 Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
 
@@ -8,7 +8,7 @@ Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the c
 
 1. **Dictate:** hold the hotkey, speak, release. Duma records, transcribes, polishes, and pastes the text at the cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
-3. **Paste last** repeats exactly what Duma last pasted here unless another signed-in computer has a newer result.
+3. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
 
 Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit watch.
 
@@ -34,7 +34,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 **Spell check.** Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
 
-**Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags and uses that output if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
+**Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
 There is no local database and no sync. The app reads the cloud on demand.
 
@@ -47,7 +47,7 @@ There is no local database and no sync. The app reads the cloud on demand.
 
 ## Paying for users' AI
 
-The OpenAI project’s monthly budget limit is the spending guard. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. There is no invite list or per-user cap in v1.
+Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) on the OpenAI project before broadening access. Alerts alone do not stop requests, and enforcement can lag. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. There is no invite list or per-user cap in v1.
 
 ## Speed
 

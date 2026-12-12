@@ -135,12 +135,12 @@ impl Backend for Fake {
                 }
                 Ok(json!({"text":w.answer, "model":"server-model"}))
             }
-            "/rest/v1/runs?select=id,output&output=not.is.null&order=created_at.desc&limit=1" => {
+            "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
                 assert!(body.is_none());
                 match w.newest.clone() {
                     Some(result) => {
                         let (id, output) = result?;
-                        Ok(json!([{"id":id, "output":output}]))
+                        Ok(json!([{"id":id, "mode":"dictate", "input":"hello", "output":output}]))
                     }
                     None => Ok(json!([])),
                 }
@@ -749,6 +749,17 @@ fn paste_last_uses_cloud_after_restart() {
     rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "previous session".into())));
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "previous session"));
+}
+
+#[test]
+fn paste_last_rechecks_dictation_after_restart() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((
+        Uuid::now_v7(),
+        "an unrelated answer invented by the model".into(),
+    )));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "Hello"));
 }
 
 #[test]
