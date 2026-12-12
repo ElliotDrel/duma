@@ -1,5 +1,8 @@
 project_id = "duma"
 
+[remotes.production]
+project_id = "lppvkjxiuixbljckwyfg"
+
 [auth]
 additional_redirect_urls = ["http://127.0.0.1:53682/callback"]
 

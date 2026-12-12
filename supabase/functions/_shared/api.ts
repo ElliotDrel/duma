@@ -52,7 +52,7 @@ export function endpoint(
         );
       }
       const user = await auth.json();
-      if (!user?.id || user.role !== "authenticated") {
+      if (!user?.id || user.role !== "authenticated" || user.is_anonymous) {
         throw new Failure("unauthorized");
       }
       if (request.method !== "POST") throw new Failure("bad_request");

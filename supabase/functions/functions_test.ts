@@ -126,6 +126,7 @@ Deno.test("token requests two hours of transcription with manual commits", async
   assert.equal(status, 200);
   assert.deepEqual(data, secret);
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "https://project.invalid/auth/v1/user");
   assert.equal(calls[0].headers.get("authorization"), "Bearer fake-user");
   assert.equal(calls[0].headers.get("apikey"), "fake-public");
   assert.equal(calls[1].method, "POST");
@@ -284,6 +285,13 @@ for (const action of [token, polish]) {
     expectError(
       await invoke(action, {
         userResponse: () => Response.json({ role: "anon" }),
+      }),
+      401,
+      "unauthorized",
+    );
+    expectError(
+      await invoke(action, {
+        userResponse: () => Response.json({ ...user, is_anonymous: true }),
       }),
       401,
       "unauthorized",
