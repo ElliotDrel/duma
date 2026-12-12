@@ -10,17 +10,7 @@ pub struct FieldHandle;
 
 impl FieldHandle {
     /// Reads the field text and selection.
-    ///
-    /// # Errors
-    /// Returns an error if the platform cannot read the captured field.
     pub fn read(&self) -> Result<FieldState> {
-        bail!("unsupported platform")
-    }
-    /// Selects text at a UTF-16 offset.
-    ///
-    /// # Errors
-    /// Returns an error if the match is gone or the platform rejects the selection.
-    pub fn select(&self, _start: usize, _expected: &str) -> Result<()> {
         bail!("unsupported platform")
     }
     /// Whether the field still has keyboard focus.
@@ -31,28 +21,17 @@ impl FieldHandle {
 
 /// Stub clipboard snapshot on unsupported systems.
 #[derive(Debug)]
-pub struct ClipboardSnapshot;
+pub(crate) struct ClipboardSnapshot;
 
 impl ClipboardSnapshot {
     /// Saves the clipboard contents.
-    ///
-    /// # Errors
-    /// Returns an error if the clipboard is inaccessible or cannot be copied safely.
-    pub fn capture() -> Result<Self> {
+    pub(crate) fn capture() -> Result<Self> {
         bail!("unsupported platform")
     }
     /// Number of saved clipboard formats.
-    pub fn format_count(&self) -> usize {
+    pub(crate) fn format_count(&self) -> usize {
         0
     }
-    /// Writes the saved contents to the clipboard.
-    ///
-    /// # Errors
-    /// Returns an error if the platform cannot publish the saved contents.
-    pub fn restore(&self) -> Result<()> {
-        bail!("unsupported platform")
-    }
-
     pub(crate) fn restore_if_current(&self, _sequence: u64) -> Result<bool> {
         bail!("unsupported platform")
     }
@@ -64,11 +43,8 @@ pub fn accessibility_trusted() -> bool {
 }
 /// Requests accessibility access where supported.
 pub fn request_accessibility() {}
-/// Whether system secure input is active.
-pub fn secure_input_active() -> bool {
-    false
-}
-pub(crate) fn focus() -> Focus {
+/// Captures identity and input protection without reading text or selection.
+pub fn focus() -> Focus {
     Focus::default()
 }
 pub(crate) fn modifiers_down() -> bool {

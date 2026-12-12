@@ -73,17 +73,7 @@ impl State {
 struct Hook {
     state: Arc<Mutex<State>>,
     blocking: BlockingHotkeys,
-    worker: Option<JoinHandle<()>>,
-    stop: Sender<()>,
-}
-
-impl Drop for Hook {
-    fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
+    worker: JoinHandle<()>,
 }
 
 /// Owns the hotkey hook. Bindings can be replaced at runtime.
@@ -94,9 +84,6 @@ pub struct Hotkeys {
 
 impl Hotkeys {
     /// Starts the hook and forwards press/release events for registered bindings to `events`.
-    ///
-    /// # Errors
-    /// Returns an error if the system hook or its worker cannot start.
     pub fn start(events: Sender<HotkeyEvent>) -> Result<Self> {
         let blocking = Arc::new(Mutex::new(HashSet::new()));
         let listener = KeyboardListener::new_with_blocking(Arc::clone(&blocking))
@@ -106,31 +93,31 @@ impl Hotkeys {
             held: HashSet::new(),
             events,
         }));
-        let thread_state = Arc::clone(&state);
-        let (stop, stopping) = std::sync::mpsc::channel::<()>();
+        let thread_state = Arc::downgrade(&state);
         let worker = std::thread::Builder::new()
             .name("duma-hotkeys".into())
             .spawn(move || {
-                // handy-keys 0.3.5 exposes no way to interrupt recv() while it owns
-                // the listener. The timeout bounds idle shutdown without delaying events.
-                while matches!(
-                    stopping.try_recv(),
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                ) {
-                    let raw = match listener.recv_timeout(Duration::from_millis(100)) {
+                // The listener has no interruptible receive. A weak reference lets the
+                // final handle drop without waiting for a key or the timeout.
+                loop {
+                    let event = listener.recv_timeout(Duration::from_millis(100));
+                    let Some(state) = thread_state.upgrade() else {
+                        break;
+                    };
+                    let raw = match event {
                         Ok(raw) => raw,
                         Err(Error::Timeout) => continue,
                         Err(error) => {
                             log::error!("the global hotkey listener stopped: {error}");
                             // No release can arrive any more. End a dictation that is being
                             // held instead of leaving the microphone open.
-                            if let Ok(mut state) = thread_state.lock() {
+                            if let Ok(mut state) = state.lock() {
                                 state.release_all();
                             }
                             return;
                         }
                     };
-                    let Ok(mut state) = thread_state.lock() else {
+                    let Ok(mut state) = state.lock() else {
                         break;
                     };
                     if state.forward(&raw).is_err() {
@@ -142,8 +129,7 @@ impl Hotkeys {
             hook: Arc::new(Hook {
                 state,
                 blocking,
-                worker: Some(worker),
-                stop,
+                worker,
             }),
         })
     }
@@ -151,10 +137,7 @@ impl Hotkeys {
     /// Whether the listener thread is still delivering shortcuts.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.hook
-            .worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+        !self.hook.worker.is_finished()
     }
 
     /// Makes the registered bindings equal `bindings` (name to "Ctrl+Alt+Space"). Unchanged bindings

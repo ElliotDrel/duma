@@ -11,10 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use crate::{
-    ClipboardSnapshot, FieldHandle, clipboard_sequence, clipboard_text, imp, save_clipboard,
-    send_copy, send_paste,
-};
+use crate::native::{self, clipboard_sequence, clipboard_text};
+use crate::{ClipboardSnapshot, FieldHandle, save_clipboard};
 
 /// Time for the clipboard write to become visible to other processes.
 const PUBLISH_SETTLE: Duration = Duration::from_millis(30);
@@ -72,38 +70,37 @@ fn restore_clipboard(backup: &ClipboardSnapshot, ours: u64, report: &mut InsertR
     }
 }
 
-fn wait_modifiers(report_ms: &mut u64) -> Result<()> {
+fn wait_modifiers() -> Result<u64> {
     let started = Instant::now();
-    let released = crate::wait_modifiers_released(MODIFIER_TIMEOUT);
-    *report_ms = crate::duration_ms(started.elapsed());
-    if !released {
-        bail!("a modifier key is still held; not pasting so it cannot trigger another shortcut");
+    while native::modifiers_down() {
+        if started.elapsed() > MODIFIER_TIMEOUT {
+            bail!(
+                "a modifier key is still held; not pasting so it cannot trigger another shortcut"
+            );
+        }
+        sleep(Duration::from_millis(5));
     }
-    Ok(())
+    Ok(crate::duration_ms(started.elapsed()))
 }
 
 /// Pastes `text` into the focused field and restores the user's clipboard.
 /// Any observed change to readable field text counts as confirmation. This signal
 /// cannot verify the content or distinguish a paste from an unrelated edit.
-///
-/// # Errors
-/// Returns an error if modifiers stay held, the clipboard cannot be saved or written,
-/// or the paste shortcut cannot be sent.
 pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertReport> {
     let started = Instant::now();
     let mut report = InsertReport {
         method: "clipboard_paste",
+        modifier_wait_ms: wait_modifiers()?,
         ..Default::default()
     };
-    wait_modifiers(&mut report.modifier_wait_ms)?;
 
     let before = field.and_then(|f| f.read().ok()).and_then(|s| s.text);
     let backup = save_clipboard()?;
     report.clipboard_formats_backed_up = backup.format_count();
 
-    let ours = imp::set_clipboard_text(text, &backup)?;
+    let ours = native::set_clipboard_text(text, &backup)?;
     sleep(PUBLISH_SETTLE);
-    if let Err(error) = send_paste() {
+    if let Err(error) = native::send_shortcut('v') {
         restore_clipboard(&backup, ours, &mut report);
         return match report.restore_error {
             Some(restore_error) => Err(error.context(format!(
@@ -145,16 +142,11 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
 /// Reads the selection by sending Ctrl/Cmd+C, for fields that do not expose text to accessibility APIs.
 /// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
-///
-/// # Errors
-/// Returns an error if modifiers stay held, the clipboard cannot be saved or restored,
-/// or the copy shortcut cannot be sent.
 pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
-    let mut wait_ms = 0;
-    wait_modifiers(&mut wait_ms)?;
+    wait_modifiers()?;
     let backup = save_clipboard()?;
     let before = clipboard_sequence();
-    if let Err(error) = send_copy() {
+    if let Err(error) = native::send_shortcut('c') {
         // A shortcut that failed part way may still have copied, so put the clipboard back.
         let sequence = clipboard_sequence();
         if sequence != before {
@@ -163,21 +155,16 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
         return Err(error);
     }
     let started = Instant::now();
-    let mut copied = None;
-    let mut copied_sequence = None;
     while started.elapsed() < COPY_TIMEOUT {
         if clipboard_sequence() != before {
             sleep(Duration::from_millis(10));
-            copied = clipboard_text();
+            let copied = clipboard_text();
             // An app that renders its copy lazily advances the sequence again when the text is
             // read, so the number that identifies the copied data is the one after the read.
-            copied_sequence = Some(clipboard_sequence());
-            break;
+            backup.restore_if_current(clipboard_sequence())?;
+            return Ok(copied.filter(|t| !t.is_empty()));
         }
         sleep(Duration::from_millis(5));
     }
-    if let Some(sequence) = copied_sequence {
-        backup.restore_if_current(sequence)?;
-    }
-    Ok(copied.filter(|t| !t.is_empty()))
+    Ok(None)
 }

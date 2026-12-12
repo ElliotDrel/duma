@@ -14,19 +14,10 @@ const CHUNK_MS: u32 = 50;
 pub type ChunkHandler = Box<dyn FnMut(&[f32]) + Send>;
 
 /// Delivers chunks to a callback and collects a full copy of the recording.
-pub struct StreamSink {
+struct StreamSink {
     on_chunk: ChunkHandler,
     samples: Vec<f32>,
     first_audio: Option<Instant>,
-}
-
-impl fmt::Debug for StreamSink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StreamSink")
-            .field("sample_count", &self.samples.len())
-            .field("first_audio", &self.first_audio)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Sink for StreamSink {
@@ -44,10 +35,8 @@ impl Sink for StreamSink {
 pub struct Recording {
     recorder: Recorder<StreamSink>,
     started: Instant,
-    /// Name of the recording device.
-    pub device_name: String,
-    /// Time to open the input device, in milliseconds.
-    pub open_ms: u64,
+    device_name: String,
+    open_ms: u64,
 }
 
 impl fmt::Debug for Recording {
@@ -80,9 +69,6 @@ pub struct RecordingStats {
 }
 
 /// Opens the microphone and streams mono audio at `sample_rate` into `on_chunk`.
-///
-/// # Errors
-/// Returns an error if the capture configuration, device, or stream cannot be started.
 pub fn start(
     device: Option<String>,
     sample_rate: u32,
@@ -120,9 +106,6 @@ pub fn start(
 
 impl Recording {
     /// Stops and returns every sample recorded.
-    ///
-    /// # Errors
-    /// Returns an error if the recorder fails to stop or return its samples.
     pub fn stop(self) -> Result<(Vec<f32>, RecordingStats)> {
         let sample_rate = self.recorder.info().format.sample_rate;
         let stopped = self.recorder.stop()?;
@@ -140,10 +123,4 @@ impl Recording {
         };
         Ok((stopped.sink.samples, stats))
     }
-}
-
-/// Lists available input device names.
-pub fn input_devices() -> Vec<String> {
-    handy_recorder::list_input_devices()
-        .map_or_default(|devices| devices.into_iter().map(|d| d.name).collect())
 }

@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["audio"]
-# Microphone capture. Off only for cross-target `cargo check` from Windows, where CoreAudio bindgen cannot run.
+# Headless engine checks can omit the native recorder.
 audio = ["dep:handy-recorder"]
 
 [dependencies]

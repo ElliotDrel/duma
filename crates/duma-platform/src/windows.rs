@@ -24,10 +24,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_CONTROLTYPE_ID,
-    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    TextPatternRangeEndpoint_Start, UIA_CONTROLTYPE_ID, UIA_ComboBoxControlTypeId,
+    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
     HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows::core::{AgileReference, BOOL, BSTR, Interface, PWSTR, w};
+use windows::core::{AgileReference, BOOL, Interface, PWSTR, w};
 
 use crate::{AppContext, FieldInfo, FieldState, Focus};
 
@@ -79,15 +79,6 @@ pub fn accessibility_trusted() -> bool {
 /// Windows UI Automation requires no permission prompt.
 pub fn request_accessibility() {}
 
-/// Windows has no secure-input mode equivalent; password fields are detected per element.
-pub fn secure_input_active() -> bool {
-    false
-}
-
-// ---------------------------------------------------------------------------------------------
-// Focus and fields
-// ---------------------------------------------------------------------------------------------
-
 /// The focused UI Automation element, resolved in the apartment that uses it.
 #[derive(Clone)]
 pub struct FieldHandle {
@@ -101,7 +92,8 @@ impl std::fmt::Debug for FieldHandle {
     }
 }
 
-pub(crate) fn focus() -> Focus {
+/// Captures identity and input protection without reading text or selection.
+pub fn focus() -> Focus {
     let mut focus = Focus {
         app: app_context(),
         ..Default::default()
@@ -133,19 +125,8 @@ pub(crate) fn focus() -> Focus {
 
 impl FieldHandle {
     /// Reads the field text and selection.
-    ///
-    /// # Errors
-    /// Returns an error if the platform cannot read the captured field.
     pub fn read(&self) -> Result<FieldState> {
         LocalField(self.element.resolve()?).read()
-    }
-
-    /// Selects the exact text at the UTF-16 offset, or the match nearest that offset.
-    ///
-    /// # Errors
-    /// Returns an error if the match is gone or the platform rejects the selection.
-    pub fn select(&self, start: usize, expected: &str) -> Result<()> {
-        LocalField(self.element.resolve()?).select(start, expected)
     }
 
     /// Whether this element still has keyboard focus.
@@ -232,71 +213,6 @@ impl LocalField {
             });
         }
         Ok(FieldState::default())
-    }
-
-    fn select(&self, start: usize, expected: &str) -> Result<()> {
-        let pattern = self.text_pattern().context("field has no text pattern")?;
-        // SAFETY: The pattern came from this apartment's element and remains live.
-        let document = unsafe { pattern.DocumentRange()? };
-        // SAFETY: document is a live range in this apartment.
-        let range = unsafe { document.Clone()? };
-        // SAFETY: Both arguments refer to the same live range and endpoints are valid.
-        unsafe {
-            range.MoveEndpointByRange(
-                TextPatternRangeEndpoint_End,
-                &range,
-                TextPatternRangeEndpoint_Start,
-            )?;
-        };
-        let offset = i32::try_from(start).context("text offset exceeds the UI Automation range")?;
-        let length = i32::try_from(crate::utf16_len(expected))
-            .context("text length exceeds the UI Automation range")?;
-        // SAFETY: range is live and TextUnit_Character is a valid UIA unit.
-        unsafe { range.Move(TextUnit_Character, offset)? };
-        // SAFETY: range is live; the end endpoint and character unit are valid.
-        unsafe {
-            range.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, length)?
-        };
-        // SAFETY: range is live; -1 requests all text in the range.
-        if unsafe { range.GetText(-1)? } == expected {
-            // SAFETY: range is valid and the text was checked just above.
-            unsafe { range.Select()? };
-            return Ok(());
-        }
-
-        let needle = BSTR::from(expected);
-        let mut best: Option<(usize, IUIAutomationTextRange)> = None;
-        // SAFETY: document is a live range in this apartment.
-        let mut search = unsafe { document.Clone()? };
-        for _ in 0..50 {
-            // SAFETY: search is live, needle owns valid UTF-16, and the flags request a forward, case-sensitive search.
-            let Ok(found) = (unsafe { search.FindText(&needle, false, false) }) else {
-                break;
-            };
-            let distance = prefix_len(&document, &found)?.abs_diff(start);
-            // SAFETY: document is a live range in this apartment.
-            let rest = unsafe { document.Clone()? };
-            // SAFETY: Both ranges are live, from the same element, and the endpoints are valid.
-            unsafe {
-                rest.MoveEndpointByRange(
-                    TextPatternRangeEndpoint_Start,
-                    &found,
-                    TextPatternRangeEndpoint_End,
-                )?;
-            };
-            if best.as_ref().is_none_or(|(d, _)| distance < *d) {
-                best = Some((distance, found));
-            }
-            // SAFETY: rest is a live range and 1 bounds the amount of returned text.
-            if unsafe { rest.GetText(1)? }.is_empty() {
-                break;
-            }
-            search = rest;
-        }
-        let (_, found) = best.context("the text to replace is no longer in the field")?;
-        // SAFETY: found is a live range returned by the exact-match search.
-        unsafe { found.Select()? };
-        Ok(())
     }
 }
 
@@ -425,10 +341,6 @@ fn control_type_name(id: i32) -> String {
     name.to_string()
 }
 
-// ---------------------------------------------------------------------------------------------
-// Keyboard
-// ---------------------------------------------------------------------------------------------
-
 pub(crate) fn modifiers_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()
@@ -471,10 +383,6 @@ pub(crate) fn send_shortcut(letter: char) -> Result<()> {
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------------------------
-// Clipboard
-// ---------------------------------------------------------------------------------------------
 
 /// Formats whose ownership contract cannot safely be reproduced from copied bytes.
 fn is_handle_format(format: u32) -> bool {
@@ -539,7 +447,7 @@ impl Drop for ClipboardGuard {
 }
 
 /// Every byte-based clipboard format the user had.
-pub struct ClipboardSnapshot {
+pub(crate) struct ClipboardSnapshot {
     formats: Vec<(u32, Vec<u8>)>,
     sequence: u64,
 }
@@ -555,10 +463,7 @@ impl std::fmt::Debug for ClipboardSnapshot {
 
 impl ClipboardSnapshot {
     /// Has a time and size budget; over budget it fails so the caller can leave the clipboard alone.
-    ///
-    /// # Errors
-    /// Returns an error if the clipboard is inaccessible or cannot be copied safely.
-    pub fn capture() -> Result<Self> {
+    pub(crate) fn capture() -> Result<Self> {
         let _guard = ClipboardGuard::open(None)?;
         let started = Instant::now();
         let mut total = 0usize;
@@ -608,15 +513,13 @@ impl ClipboardSnapshot {
     }
 
     /// Number of saved clipboard formats.
-    pub fn format_count(&self) -> usize {
+    pub(crate) fn format_count(&self) -> usize {
         self.formats.len()
     }
 
     /// Writes the saved contents to the clipboard.
-    ///
-    /// # Errors
-    /// Returns an error if the platform cannot publish the saved contents.
-    pub fn restore(&self) -> Result<()> {
+    #[cfg(test)]
+    fn restore(&self) -> Result<()> {
         self.restore_inner(None)?;
         Ok(())
     }
@@ -663,6 +566,7 @@ fn publish_formats(formats: Vec<(u32, ClipboardMemory)>) -> Result<()> {
     Ok(())
 }
 
+/// # Safety
 /// The handle must be a clipboard HGLOBAL and the clipboard must stay open for the read.
 unsafe fn global_bytes(handle: HANDLE, limit: usize) -> Result<Option<Vec<u8>>> {
     let global = HGLOBAL(handle.0);
