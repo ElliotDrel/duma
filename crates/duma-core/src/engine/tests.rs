@@ -324,7 +324,7 @@ impl Rig {
         self.finish()
     }
     fn reserve_restart(&self) -> Option<OwnedRwLockWriteGuard<()>> {
-        self.engine.try_reserve_restart(Duration::ZERO).unwrap()
+        self.engine.try_reserve_restart(Duration::ZERO)
     }
 }
 
@@ -826,13 +826,13 @@ fn status_reports_busy_only_while_a_run_is_active() {
 fn restart_waits_for_a_quiet_engine_and_never_interrupts_work() {
     let rig = Rig::new();
     let quiet = Duration::from_secs(10);
-    assert!(rig.engine.try_reserve_restart(quiet).unwrap().is_none());
+    assert!(rig.engine.try_reserve_restart(quiet).is_none());
     rig.press(Action::Dictate);
     assert!(rig.reserve_restart().is_none());
     assert!(matches!(rig.next(), UiEvent::Listening));
     rig.release();
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
-    assert!(rig.engine.try_reserve_restart(quiet).unwrap().is_none());
+    assert!(rig.engine.try_reserve_restart(quiet).is_none());
     assert!(rig.reserve_restart().is_some());
 
     let spell = blocked(Block::Model, Action::SpellCheck);
@@ -876,9 +876,9 @@ fn restart_defers_to_settings_even_when_no_job_is_running() {
     engine.status().unwrap();
     let quiet = Duration::from_millis(200);
     std::thread::sleep(quiet);
-    assert!(engine.try_reserve_restart(quiet).unwrap().is_some());
+    assert!(engine.try_reserve_restart(quiet).is_some());
     engine.settings_blurred();
-    assert!(engine.try_reserve_restart(quiet).unwrap().is_none());
+    assert!(engine.try_reserve_restart(quiet).is_none());
     let operation = engine.settings_activity().unwrap();
     assert!(rig.reserve_restart().is_none());
     drop(operation);
@@ -1265,19 +1265,9 @@ fn disconnected_engine_refuses_commands_but_allows_restart_after_settings_finish
     };
     assert!(engine.status().is_err());
     let operation = engine.settings_activity().unwrap();
-    assert!(
-        engine
-            .try_reserve_restart(Duration::ZERO)
-            .unwrap()
-            .is_none()
-    );
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_none());
     drop(operation);
-    assert!(
-        engine
-            .try_reserve_restart(Duration::ZERO)
-            .unwrap()
-            .is_some()
-    );
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_some());
     assert!(engine.settings().is_err());
     assert!(engine.set_settings(Settings::default()).is_err());
 }
@@ -1290,7 +1280,12 @@ fn accepted_command_reports_a_lost_reply() {
         events,
         ..rig.engine
     };
-    let worker = std::thread::spawn(move || drop(rx.blocking_recv().unwrap()));
+    let worker = std::thread::spawn(move || {
+        drop(rx.blocking_recv().unwrap());
+        drop(rx.blocking_recv().unwrap());
+    });
+    // A live engine that loses its reply must not grant permission to restart.
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_none());
     assert!(
         engine
             .status()

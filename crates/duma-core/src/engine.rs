@@ -314,16 +314,12 @@ impl Engine {
 
     /// Keep the guard through install and exit.
     /// Dropping it (including on installer failure) immediately allows work again.
-    pub fn try_reserve_restart(
-        &self,
-        quiet: Duration,
-    ) -> Result<Option<OwnedRwLockWriteGuard<()>>> {
+    pub fn try_reserve_restart(&self, quiet: Duration) -> Option<OwnedRwLockWriteGuard<()>> {
         match self.request(|reply| Event::ReserveRestart(quiet, reply)) {
+            Ok(reservation) => reservation,
             // A stopped engine cannot start jobs. Still protect independent Settings work.
-            Err(_) if self.events.is_closed() => {
-                Ok(Arc::clone(&self.activity).try_write_owned().ok())
-            }
-            result => result,
+            Err(_) if self.events.is_closed() => Arc::clone(&self.activity).try_write_owned().ok(),
+            Err(_) => None, // Lost reply from a live engine. Retry on the next idle poll.
         }
     }
 
@@ -380,7 +376,7 @@ impl Engine {
         self.log.event(event, data);
     }
 
-    /// Give the background writer a bounded chance to finish before installer exit.
+    /// Wait up to one second before installer exit. Log delivery is best effort.
     pub fn flush_log(&self) {
         self.log.flush();
     }

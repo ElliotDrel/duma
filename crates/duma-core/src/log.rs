@@ -67,7 +67,7 @@ impl EventLog {
         Ok(log)
     }
 
-    /// Waits for preceding write attempts to finish. Each line closes its file.
+    /// Waits up to one second for prior write attempts. Returning does not guarantee completion or success.
     pub(crate) fn flush(&self) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(WriteRequest::Flush(tx)).is_ok() {

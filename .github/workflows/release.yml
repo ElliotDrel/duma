@@ -33,18 +33,18 @@ jobs:
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable tag like v1.2.3, got $GITHUB_REF_NAME"; exit 1; }
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
 
-      # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
       - name: Refuse to overwrite a published version
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name' > published.txt
-          if grep -Fxq "$GITHUB_REF_NAME" published.txt; then exit 1; fi
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$published"; then echo "$GITHUB_REF_NAME already published"; exit 1; fi
 
+      # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
       - name: Install pinned Rust tools
         shell: bash
         run: |
