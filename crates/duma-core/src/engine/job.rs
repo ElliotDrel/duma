@@ -188,6 +188,7 @@ impl<P: Ports> Job<P> {
                 .ok_or_else(|| anyhow!("Nothing to paste yet."));
         }
         let Some(key) = self.snapshot.key.take() else {
+            (self.snapshot.ui)(UiEvent::ShowSettings);
             bail!("Add your OpenAI API key in Duma's settings first.");
         };
         if action == Action::Dictate {

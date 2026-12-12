@@ -87,6 +87,7 @@ impl Event {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
+    ShowSettings,
     Listening,
     Working {
         label: &'static str,

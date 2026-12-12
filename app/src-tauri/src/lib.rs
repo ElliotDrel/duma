@@ -50,6 +50,8 @@ fn request_accessibility() {
 
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -89,6 +91,8 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     let handle = app.handle().clone();
     if let Err(error) = overlay::create(&handle) {
         if startup == Startup::Smoke {
@@ -99,6 +103,10 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
+            if matches!(event, UiEvent::ShowSettings) {
+                show_main(&ui_handle);
+                return;
+            }
             overlay::on_event(&ui_handle, &event);
             let _ = ui_handle.emit("duma://ui", &event);
         }

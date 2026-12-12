@@ -360,6 +360,21 @@ fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings()
 }
 
 #[test]
+fn missing_key_opens_settings_only_for_actions_that_need_it() {
+    let rig = Rig::new();
+    rig.engine.set_api_key("").unwrap();
+    for action in [Action::Dictate, Action::SpellCheck] {
+        rig.press(action);
+        assert!(matches!(rig.next(), UiEvent::ShowSettings));
+        assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("API key")));
+    }
+    rig.press(Action::PasteLast);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Nothing to paste"))
+    );
+}
+
+#[test]
 fn old_settings_json_is_applied_by_engine() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("settings.json"),r#"{"hotkeys":{"dictate":"Alt+D","edit":"Alt+E"},"presets":[],"capture":{"save_audio":false}}"#).unwrap();
