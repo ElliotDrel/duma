@@ -70,6 +70,8 @@ export function endpoint(
         headers: { "Cache-Control": "no-store" },
       });
     } catch (error) {
+      // The only server-side trace of a bug or a bad setup. Failures are expected outcomes.
+      if (!(error instanceof Failure)) console.error("unexpected error", error);
       const { code, message } = failure(error);
       return Response.json({ error: { code, message } }, {
         status: errors[code][0],
@@ -89,8 +91,12 @@ export async function openai(
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250));
     const retry = path === "responses" && attempt === 0;
     const signal = AbortSignal.timeout(timeoutMs);
+    const timedOut = (error: unknown) =>
+      signal.aborted ||
+      (error instanceof DOMException && error.name === "TimeoutError");
+    let response;
     try {
-      const response = await fetch(`https://api.openai.com/v1/${path}`, {
+      response = await fetch(`https://api.openai.com/v1/${path}`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${key}`,
@@ -99,27 +105,27 @@ export async function openai(
         body: JSON.stringify(body),
         signal,
       });
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (
-          retry &&
-          ([408, 409, 429].includes(response.status) || response.status >= 500)
-        ) {
-          continue;
-        }
-        throw new Failure(
-          response.status === 429 ? "rate_limited" : "upstream",
-        );
-      }
-      return await response.json();
     } catch (error) {
-      if (error instanceof Failure) throw error;
-      const timeout = signal.aborted ||
-        (error instanceof DOMException && error.name === "TimeoutError");
-      if (retry && (timeout || error instanceof TypeError)) {
+      if (retry && (timedOut(error) || error instanceof TypeError)) continue;
+      throw new Failure(timedOut(error) ? "timeout" : "upstream");
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      // The status is the only clue to a wrong model name or a bad key.
+      console.error(`openai ${path} answered ${response.status}`);
+      if (
+        retry &&
+        ([408, 409, 429].includes(response.status) || response.status >= 500)
+      ) {
         continue;
       }
-      throw new Failure(timeout ? "timeout" : "upstream");
+      throw new Failure(response.status === 429 ? "rate_limited" : "upstream");
+    }
+    // OpenAI has already run this request, so a broken body is never re-sent.
+    try {
+      return await response.json();
+    } catch (error) {
+      throw new Failure(timedOut(error) ? "timeout" : "upstream");
     }
   }
 }

@@ -8,10 +8,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// before_cursor matches the desktop's MODEL_CONTEXT_CHARS.
+const limits = { app_name: 200, window_title: 300, before_cursor: 600 };
+
 function isContext(value: unknown): value is PromptContext {
   return isObject(value) &&
-    ["app_name", "window_title", "before_cursor"].every((field) =>
-      value[field] === undefined || typeof value[field] === "string"
+    Object.entries(limits).every(([field, limit]) =>
+      value[field] === undefined ||
+      (typeof value[field] === "string" && [...value[field]].length <= limit)
     );
 }
 
@@ -22,9 +26,9 @@ async function parse(request: Request) {
   if (
     typeof run_id !== "string" || !uuid.test(run_id) ||
     (mode !== "dictate" && mode !== "spellcheck") ||
-    typeof text !== "string" || !text.trim() || [...text].length > 20000 ||
-    !isContext(context) || [...(context.before_cursor ?? "")].length > 2000 ||
-    !isObject(timings)
+    typeof text !== "string" || !/\P{White_Space}/u.test(text) ||
+    [...text].length > 20000 || !isContext(context) ||
+    !isObject(timings) || JSON.stringify(timings).length > 2000
   ) {
     throw new Failure("bad_request");
   }
@@ -97,13 +101,15 @@ export async function polish(request: Request, ctx: Context) {
     error = failure(cause);
   }
   // Write a consistent input/result pair even if two attempts finish out of order.
+  // The user already spoke, so a failed record must not cost them the text or
+  // hide the real error.
   await save(ctx, {
     ...run,
     result: output,
     model_name: model,
     error_code: error?.code ?? null,
     stages: { ...timings, polish_ms: Math.round(performance.now() - started) },
-  });
+  }).catch(() => console.error("saving the result failed"));
   if (error) throw error;
   return { text: output, model };
 }

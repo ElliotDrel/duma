@@ -1,8 +1,9 @@
 # Duma backend
 
-Google sign-in uses PKCE with `http://127.0.0.1:53682/callback`. The desktop
-reads its user's `runs` for paste last. `token` issues a transcription secret.
-`polish` saves the input before calling OpenAI, then saves the result or error.
+Google sign-in is configured for PKCE with `http://127.0.0.1:53682/callback`.
+A signed-in user can read their own `runs`, which is what paste last needs.
+`token` issues a transcription secret. `polish` saves the input before calling
+OpenAI, then saves the result or error.
 
 Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
 using the default publishable key. This happens in the handler so a failed

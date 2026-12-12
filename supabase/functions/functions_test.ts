@@ -220,7 +220,7 @@ Deno.test("Rust prompt bytes and whitespace rules stay stable", async () => {
 
 Deno.test("validate before writing and count Unicode characters at both limits", async () => {
   const text = "📝".repeat(20000);
-  const before_cursor = "📝".repeat(2000);
+  const before_cursor = "📝".repeat(600);
   assert.equal(
     (await invoke(polish, {
       body: { ...run, text, context: { before_cursor } },
@@ -237,11 +237,15 @@ Deno.test("validate before writing and count Unicode characters at both limits",
         { mode: "edit" },
         { text: 5 },
         { text: " " },
+        { text: "\u0085\u2003" },
         { text: text + "x" },
         { context: [] },
         { context: { window_title: 4 } },
         { context: { before_cursor: before_cursor + "x" } },
+        { context: { app_name: "a".repeat(201) } },
+        { context: { window_title: "w".repeat(301) } },
         { timings: [] },
+        { timings: { note: "t".repeat(2000) } },
       ].map((fields) => ({ ...run, ...fields })),
     ]
   ) {
@@ -267,7 +271,28 @@ Deno.test("database failures stop processing without exposing details", async ()
   const result = await invoke(polish, { begin: fail });
   expectError(result, 500, "internal");
   assert.equal(result.calls.length, 2);
-  expectError(await invoke(polish, { finish: fail }), 500, "internal");
+  // The text was already produced: a failed final record still returns it.
+  const kept = await invoke(polish, { finish: fail });
+  assert.equal(kept.status, 200);
+  assert.deepEqual(kept.data, { text: "Clean.", model });
+  // And a failed final record never replaces the real error.
+  const both = await invoke(polish, {
+    finish: fail,
+    ai: () => new Response(null, { status: 401 }),
+  });
+  expectError(both, 502, "upstream");
+});
+
+Deno.test("a response that arrived is never sent to OpenAI twice", async () => {
+  let attempts = 0;
+  const result = await invoke(polish, {
+    ai: () => {
+      attempts++;
+      return new Response("raw response");
+    },
+  });
+  expectError(result, 502, "upstream");
+  assert.equal(attempts, 1);
 });
 
 for (const action of [token, polish]) {
