@@ -10,6 +10,7 @@ export type Settings = {
 
 export type Status = {
   api_key: string | null;
+  settings_warning: string | null;
   accessibility_trusted: boolean;
   data_dir: string;
   logs_dir: string;
@@ -18,11 +19,10 @@ export type Status = {
 };
 
 export type UiEvent =
-  | { type: "listening"; action: string }
-  | { type: "partial"; text: string }
+  | { type: "listening" }
   | { type: "working"; label: string }
-  | { type: "done"; action: string; text: string; ms: number }
-  | { type: "message"; level: string; text: string }
+  | { type: "done"; text: string; ms: number; paste_outcome: "Confirmed" | "Unverified" }
+  | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
 export const api = {

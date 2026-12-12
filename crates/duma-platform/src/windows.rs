@@ -119,9 +119,6 @@ pub(crate) fn focus() -> Focus {
     };
     let local = LocalField(element);
     focus.info = local.info();
-    if !focus.info.is_secure {
-        focus.state = local.read().unwrap_or_default();
-    }
     if let (Ok(element), Ok(automation)) = (
         AgileReference::new(&local.0),
         AgileReference::new(&automation),

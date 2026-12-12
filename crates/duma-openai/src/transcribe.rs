@@ -101,8 +101,10 @@ pub struct Connection {
 impl Connection {
     /// Connects, sends `session.update` and waits for `session.updated`, so a bad configuration fails here
     /// rather than mid-dictation.
-    // The error is the full failure record (timings, server events) for the run log, so it is large on purpose.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the caller logs the full failed session, including timings and server events"
+    )]
     pub async fn open(api_key: &str, config: &TranscribeConfig) -> Result<Self, Transcript> {
         let started = Instant::now();
         let mut record = Transcript::default();
@@ -122,18 +124,18 @@ impl Connection {
         }
     }
 
-    /// Starts streaming. `on_delta` receives partial text as it arrives.
-    pub fn start(self, on_delta: Box<dyn Fn(&str) + Send>) -> LiveSession {
+    /// Starts streaming. Deltas remain local to the session log.
+    pub fn start(self) -> LiveSession {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (done_tx, done_rx) = oneshot::channel();
+        let (mut done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
             let mut record = self.record;
-            if let Err(error) = run(self.ws, rx, on_delta, &mut record, self.started).await {
+            let result = tokio::select! {
+                _ = done_tx.closed() => return,
+                result = run(self.ws, rx, &mut record, self.started) => result,
+            };
+            if let Err(error) = result {
                 record.error.get_or_insert(error.to_string());
-            }
-            if record.text.is_empty() && record.error.is_some() {
-                record.text = record.deltas.iter().map(|(_, d)| d.as_str()).collect();
-                record.text_from_deltas = !record.text.is_empty();
             }
             let _ = done_tx.send(record);
         });
@@ -218,7 +220,6 @@ fn parse(message: Message, record: &mut Transcript, started: Instant) -> Result<
 enum Command {
     Audio(Vec<u8>),
     Commit,
-    Cancel,
 }
 
 pub struct LiveSession {
@@ -249,17 +250,11 @@ impl LiveSession {
             }
         }
     }
-
-    pub fn cancel(self) {
-        let _ = self.tx.send(Command::Cancel);
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Transcript {
     pub text: String,
-    /// The final event never arrived; `text` is the concatenated partial transcripts.
-    pub text_from_deltas: bool,
     pub error: Option<String>,
     pub item_id: Option<String>,
     pub connect_ms: u64,
@@ -304,7 +299,6 @@ async fn send(
 async fn run(
     ws: Ws,
     mut rx: mpsc::UnboundedReceiver<Command>,
-    on_delta: Box<dyn Fn(&str) + Send>,
     out: &mut Transcript,
     started: Instant,
 ) -> Result<()> {
@@ -338,7 +332,7 @@ async fn run(
                     send(&mut sink, &commit).await?;
                     out.client_events.push((ms(started), commit));
                 }
-                Some(Command::Cancel) | None => {
+                None => {
                     let _ = sink.close().await;
                     bail!("transcription cancelled");
                 }
@@ -355,7 +349,6 @@ async fn run(
                         let delta = event["delta"].as_str().unwrap_or_default();
                         out.first_delta_ms.get_or_insert(ms(started));
                         out.deltas.push((ms(started), delta.to_string()));
-                        on_delta(delta);
                         continue;
                     }
                     "input_audio_buffer.committed" => {

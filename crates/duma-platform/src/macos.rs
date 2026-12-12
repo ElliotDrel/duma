@@ -385,9 +385,6 @@ impl AxWorker {
         });
         let Some(element) = element else { return focus };
         focus.info = element.info();
-        if !focus.info.is_secure {
-            focus.state = element.read().unwrap_or_default();
-        }
         if let Some(next_id) = self.next_id.checked_add(1) {
             let id = self.next_id;
             self.next_id = next_id;

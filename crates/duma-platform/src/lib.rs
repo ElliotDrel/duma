@@ -81,8 +81,8 @@ pub struct Focus {
     pub state: FieldState,
 }
 
-/// Captures the focused app, window and text field.
-pub fn focus() -> Focus {
+/// Captures identity and input protection without reading text or selection.
+pub fn focus_without_text() -> Focus {
     imp::focus()
 }
 

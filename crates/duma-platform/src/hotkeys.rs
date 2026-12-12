@@ -53,6 +53,20 @@ impl State {
         }
         Ok(())
     }
+
+    /// Sends a release for every held shortcut.
+    fn release_all(&mut self) {
+        let at = Instant::now();
+        for hotkey in std::mem::take(&mut self.held) {
+            if let Some(name) = self.names.get(&hotkey) {
+                let _ = self.events.send(HotkeyEvent {
+                    name: name.clone(),
+                    pressed: false,
+                    at,
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -106,7 +120,15 @@ impl Hotkeys {
                     let raw = match listener.recv_timeout(Duration::from_millis(100)) {
                         Ok(raw) => raw,
                         Err(Error::Timeout) => continue,
-                        Err(_) => break,
+                        Err(error) => {
+                            log::error!("the global hotkey listener stopped: {error}");
+                            // No release can arrive any more. End a dictation that is being
+                            // held instead of leaving the microphone open.
+                            if let Ok(mut state) = thread_state.lock() {
+                                state.release_all();
+                            }
+                            return;
+                        }
                     };
                     let Ok(mut state) = thread_state.lock() else {
                         break;
@@ -124,6 +146,15 @@ impl Hotkeys {
                 stop,
             }),
         })
+    }
+
+    /// Whether the listener thread is still delivering shortcuts.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.hook
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
     }
 
     /// Makes the registered bindings equal `bindings` (name to "Ctrl+Alt+Space"). Unchanged bindings
