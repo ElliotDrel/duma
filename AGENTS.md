@@ -7,6 +7,7 @@ Voice typing for Mac and Windows: hold a key, speak, release, and polished text 
 - **Cloud first, and only cloud.** Speech and polish run on hosted models behind Duma's own backend. The app signs in. It never holds an OpenAI key and never runs a model on the computer. Elliot committed to this on 2026-12-12 as the one direction, so there is one path to make good instead of two to maintain.
 - **Do not add a second avenue.** No local models, no bring-your-own-key, no offline mode, no local-only storage option. Delete code that only serves one of these. If a task seems to need one, stop and raise it with Elliot: that is a change of direction, not a feature.
 - **Keep it simple.** Nothing has shipped, so there is nothing to optimise, migrate or stay compatible with. Build the fewest moving parts that make dictate, spell check and paste last work well. Anything else is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not code.
+- **Delete first, in this order.** (1) Question every requirement, whoever gave it, Elliot included. (2) Delete the part or the step. If nothing ever has to be added back, not enough was deleted. (3) Only then simplify what is left. (4) Then make it faster. (5) Automate last. Never optimise something that should not exist. When you delete something Elliot asked for, say what and why.
 - **Version 1 is Duma on Elliot's MacBook, ready to use.** Do not tag, release or call anything v1 before that.
 
 ## Why cloud first
