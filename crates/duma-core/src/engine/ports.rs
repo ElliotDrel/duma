@@ -31,6 +31,7 @@ pub(super) trait Desktop {
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
+    fn read(&self, focus: &mut Focus);
     fn focused(&self, original: &Focus) -> bool;
     fn copy_selection(&self) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
@@ -100,7 +101,12 @@ impl Desktop for Native {
         duma_platform::accessibility_trusted()
     }
     fn focus(&self) -> Focus {
-        duma_platform::focus()
+        duma_platform::focus_without_text()
+    }
+    fn read(&self, focus: &mut Focus) {
+        if let Some(field) = &focus.field {
+            focus.state = field.read().unwrap_or_default();
+        }
     }
     fn focused(&self, original: &Focus) -> bool {
         original

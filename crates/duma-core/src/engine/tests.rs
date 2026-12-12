@@ -11,6 +11,8 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct World {
     bindings: Vec<(String, String)>,
+    reads: usize,
+    observed: usize,
     before: String,
     selection: String,
     app: String,
@@ -80,6 +82,12 @@ impl Desktop for Fake {
         let w = self.world();
         let mut focus = Focus::default();
         focus.app.app_name = Some(w.app.clone());
+        focus.app.window_title = Some("sensitive-title".into());
+        focus
+    }
+    fn read(&self, focus: &mut Focus) {
+        let mut w = self.world();
+        w.reads += 1;
         focus.state = FieldState {
             text: Some(format!("{}{}", w.before, w.selection)),
             selection: Some((
@@ -88,7 +96,6 @@ impl Desktop for Fake {
             )),
             selected_text: Some(w.selection.clone()),
         };
-        focus
     }
     fn focused(&self, original: &Focus) -> bool {
         original.app.app_name.as_ref() == Some(&self.world().app)
@@ -106,6 +113,7 @@ impl Desktop for Fake {
         }
         let app = w.app.clone();
         if let Some(target) = target {
+            w.observed += 1;
             assert_eq!(target.app.app_name.as_ref(), Some(&app));
         }
         w.pastes.push((app, text.into()));
@@ -427,4 +435,44 @@ fn a6_successful_fallback_is_the_only_text_sent_to_polish() {
     let w = rig.fake.world();
     assert!(w.requests[0].input.contains("complete sentence"));
     assert!(!w.requests[0].input.contains("hello world"));
+}
+
+#[test]
+fn a7_excluded_dictation_and_paste_last_never_read_or_log_the_field() {
+    let rig = Rig::new();
+    rig.fake.world().app = "Bitwarden".into();
+    rig.fake.world().before = "private-value".into();
+    rig.dictate();
+    rig.press(Action::PasteLast);
+    rig.finish();
+    let w = rig.fake.world();
+    assert_eq!((w.reads, w.observed), (0, 0));
+    assert_eq!(w.pastes.len(), 2);
+    assert_eq!(w.pastes[0].1, "Hello, world!");
+    for data in [w.requests[0].input.clone(), json!(rig.runs()).to_string()] {
+        assert!(!data.contains("private-value") && !data.contains("sensitive-title"));
+    }
+}
+
+#[test]
+fn a7_excluded_spell_check_refuses_before_selection_or_model() {
+    let rig = Rig::new();
+    rig.fake.world().app = "1Password".into();
+    rig.fake.world().selection = "private-selection".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("excluded")));
+    let w = rig.fake.world();
+    assert_eq!(w.reads, 0);
+    assert!(w.pastes.is_empty() && w.requests.is_empty());
+    assert!(!json!(rig.runs()).to_string().contains("private-selection"));
+}
+
+#[test]
+fn a7_recheck_exclusions_when_focus_changes_before_paste() {
+    let rig = Rig::new();
+    rig.fake.world().switch_to = Some("KeePass".into());
+    rig.dictate();
+    let w = rig.fake.world();
+    assert_eq!(w.pastes.len(), 1);
+    assert_eq!((w.reads, w.observed), (1, 0));
 }

@@ -70,9 +70,21 @@ pub(super) enum Delivery {
     Unchanged,
 }
 
-enum CopyPolicy {
-    Allow,
-    Forbid,
+fn excluded(focus: &mut Focus, settings: &Settings) -> bool {
+    let app = &mut focus.app;
+    if settings.is_excluded(app.app_name.as_deref(), app.app_id.as_deref()) {
+        app.window_title = None;
+        return true;
+    }
+    false
+}
+
+fn capture(desktop: &impl Desktop, settings: &Settings) -> Focus {
+    let mut focus = desktop.focus();
+    if !excluded(&mut focus, settings) && !focus.info.is_secure {
+        desktop.read(&mut focus);
+    }
+    focus
 }
 
 pub(super) enum Ready {
@@ -184,16 +196,17 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             return self.dictate(key, release).await;
         }
         self.stage = Stage::Selection;
-        let focus = self.ports.focus();
-        let excluded = self.note_focus(&focus);
-        let source = self.selection(
-            &focus,
-            if excluded {
-                CopyPolicy::Forbid
-            } else {
-                CopyPolicy::Allow
-            },
-        )?;
+        let mut focus = capture(&self.ports, &self.settings);
+        ensure!(
+            !excluded(&mut focus, &self.settings),
+            "Spell check is unavailable in excluded apps."
+        );
+        ensure!(
+            !focus.info.is_secure,
+            "Duma cannot spell check a password field."
+        );
+        self.note_focus(&focus);
+        let source = self.selection(&focus)?;
         self.working("Spell check");
         let output = self
             .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
@@ -219,7 +232,8 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let desktop = self.ports.clone();
-        let focus = tokio::task::spawn_blocking(move || desktop.focus());
+        let settings = self.settings.clone();
+        let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
         let speech = self.ports.clone();
         let live_key = key.clone();
         let mut live = JoinSet::new();
@@ -270,14 +284,14 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             bail!("Didn't catch anything.");
         }
         let focus = focus.await?;
-        let excluded = self.note_focus(&focus);
+        self.note_focus(&focus);
         let before_cursor =
-            focus.state.text.as_deref().filter(|_| !excluded).map(|t| {
+            focus.state.text.as_deref().map(|t| {
                 text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
             });
         let context = PromptContext {
             app_name: focus.app.app_name,
-            window_title: focus.app.window_title.filter(|_| !excluded),
+            window_title: focus.app.window_title,
             before_cursor,
         };
         self.working("Cleaning up");
@@ -299,22 +313,18 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         )))
     }
 
-    fn note_focus(&mut self, focus: &Focus) -> bool {
+    fn note_focus(&mut self, focus: &Focus) {
         self.mark("focus_ready");
-        let excluded = self
-            .settings
-            .is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
         self.evidence.insert("app".into(), json!(focus.app));
         self.evidence.insert("field".into(), json!(focus.info));
-        if !excluded && let Some(text) = &focus.state.text {
+        if let Some(text) = &focus.state.text {
             let (before, selected, after) =
                 text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
             self.evidence.insert("field_context".into(),json!({"before":before,"selected":selected,"after":after,"selection_utf16":focus.state.selection,"field_len_utf16":text::utf16_len(text)}));
         }
-        excluded
     }
 
-    fn selection(&self, focus: &Focus, policy: CopyPolicy) -> Result<String> {
+    fn selection(&self, focus: &Focus) -> Result<String> {
         if let Some(text) = focus.state.selected_text.as_ref().filter(|s| !s.is_empty()) {
             return Ok(text.clone());
         }
@@ -339,7 +349,6 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         )
         .to_lowercase();
         if focus.state.text.is_none()
-            && matches!(policy, CopyPolicy::Allow)
             && !TERMINALS.iter().any(|t| app.contains(t))
             && let Some(text) = self.ports.copy_selection()?
         {
@@ -389,7 +398,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             Ready::Selection(text, focus) => (text, Some(focus)),
         };
         state.last = Some(output.clone());
-        match self.paste(&output, original.as_deref()) {
+        match self.paste(&output, original.as_deref(), &state.settings) {
             Ok(report) => Outcome::Completed {
                 output_text: output,
                 delivery: Delivery::Sent(report),
@@ -398,8 +407,14 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         }
     }
 
-    fn paste(&mut self, text: &str, original: Option<&Focus>) -> Result<InsertReport> {
-        let now = self.ports.focus();
+    fn paste(
+        &mut self,
+        text: &str,
+        original: Option<&Focus>,
+        settings: &Settings,
+    ) -> Result<InsertReport> {
+        let mut now = self.ports.focus();
+        let private = excluded(&mut now, settings);
         self.evidence
             .insert("focus_at_paste".into(), json!(now.app));
         if now.app.is_elevated {
@@ -414,12 +429,14 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         );
         if let Some(field) = original {
             ensure!(
-                self.ports.focused(field),
+                !private && self.ports.focused(field),
                 "The field changed before the result was ready. Press paste-last to insert it."
             );
         }
         self.mark("paste_started");
-        let report = self.ports.paste(text, Some(original.unwrap_or(&now)))?;
+        let report = self
+            .ports
+            .paste(text, (!private).then_some(original.unwrap_or(&now)))?;
         self.mark("paste_finished");
         Ok(report)
     }
