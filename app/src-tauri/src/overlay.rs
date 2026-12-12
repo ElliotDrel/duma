@@ -144,6 +144,9 @@ fn hide_after(app: &AppHandle, delay: Duration) {
         }
         let inner = handle.clone();
         let _ = handle.run_on_main_thread(move || {
+            if GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
             #[cfg(target_os = "macos")]
             {
                 use tauri_nspanel::ManagerExt;
@@ -164,7 +167,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
-        UiEvent::ShowSettings => (),
+        UiEvent::ShowSettings | UiEvent::Level { .. } => (),
         UiEvent::Listening | UiEvent::Working { .. } => show(app),
         UiEvent::Done { .. } => hide_after(app, Duration::from_millis(900)),
         UiEvent::Message { .. } => {

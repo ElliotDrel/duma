@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{self, Backend, Http, Session};
 use anyhow::{Context, Result};
-use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
+use duma_platform::hotkeys::HotkeyEvent;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{
@@ -102,6 +102,9 @@ impl Event {
 pub enum UiEvent {
     ShowSettings,
     Listening,
+    Level {
+        peak: f32,
+    },
     Working {
         label: &'static str,
     },
@@ -207,24 +210,11 @@ impl Engine {
     pub fn start(paths: Paths, ui: UiSink, startup: Startup) -> Result<Self> {
         duma_openai::install_crypto_provider();
         Self::spawn(paths, ui, startup, |events, ui| {
+            #[cfg(not(feature = "audio"))]
+            let _ = ui;
             let client = Http::new(crate::config::URL, crate::config::KEY)
                 .context("creating HTTP client")?;
-            if startup == Startup::Smoke {
-                return Ok(Native {
-                    hotkeys: None,
-                    client,
-                });
-            }
             let (tx, rx) = mpsc::channel();
-            let hotkeys = Hotkeys::start(tx)
-                .inspect_err(|e| {
-                    log::error!("starting shortcuts: {e}");
-                    ui(UiEvent::message(
-                        Level::Error,
-                        "Shortcuts are off. Restart Duma from Settings.",
-                    ));
-                })
-                .ok();
             let weak = events.downgrade();
             std::thread::Builder::new()
                 .name("duma-keys".into())
@@ -236,7 +226,14 @@ impl Engine {
                         }
                     }
                 })?;
-            Ok(Native { hotkeys, client })
+            Ok(Native {
+                hotkeys: None,
+                key_error: None,
+                events: tx,
+                client,
+                #[cfg(feature = "audio")]
+                ui: Arc::clone(ui),
+            })
         })
     }
 
@@ -340,10 +337,30 @@ impl Engine {
         self.request(|reply| Event::Configure(settings, reply))?
     }
     /// The verifier and one-time code stay in Rust.
-    pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    pub async fn sign_in(
+        &self,
+        open: impl FnOnce(&str) -> Result<()>,
+        on_return: impl FnOnce(),
+    ) -> Result<()> {
         let _activity = self.settings_activity()?;
-        if let Some(credentials) = self.sign_in.google("127.0.0.1:53682", open).await? {
-            self.account(Some(credentials)).await?;
+        if let Some((code, verifier, mut stream)) =
+            self.sign_in.google("127.0.0.1:53682", open).await?
+        {
+            let result = match code {
+                Some(code) => self.account(Some((code, verifier))).await,
+                None => Err(anyhow::anyhow!("Google sign-in didn’t finish. Try again.")),
+            };
+            backend::finish_browser(
+                &mut stream,
+                if result.is_ok() {
+                    backend::LoginResult::SignedIn
+                } else {
+                    backend::LoginResult::Failed
+                },
+            )
+            .await;
+            on_return();
+            return result;
         }
         Ok(())
     }
@@ -493,14 +510,11 @@ impl State {
         }
     }
 
-    async fn run(
-        mut self,
-        mut rx: UnboundedReceiver<Event>,
-        ports: impl Ports,
-        startup: Startup,
-        activity: Arc<RwLock<()>>,
-    ) {
-        self.bind(&ports, Mode::Idle);
+    fn initialize(&mut self, ports: &mut impl Ports, startup: Startup) {
+        if startup == Startup::Normal && ports.trusted() {
+            ports.connect_keys();
+        }
+        self.bind(ports, Mode::Idle);
         let signed_in = self.session.account().signed_in;
         if signed_in {
             self.session.prefetch(ports.backend());
@@ -513,11 +527,53 @@ impl State {
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             }),
         );
+    }
+
+    async fn next_event(
+        &mut self,
+        rx: &mut UnboundedReceiver<Event>,
+        ports: &mut impl Ports,
+        startup: Startup,
+        check_keys: &mut tokio::time::Interval,
+    ) -> Option<Event> {
+        loop {
+            tokio::select! {
+                event = rx.recv() => return event,
+                _ = check_keys.tick(), if startup == Startup::Normal => {
+                    let trusted = ports.trusted();
+                    if trusted && !ports.running() {
+                        ports.connect_keys();
+                        if ports.running() {
+                            self.bind(ports, Mode::Idle);
+                            self.log.event("shortcuts_connected", json!({}));
+                        }
+                    } else if !trusted && ports.running() {
+                        ports.disconnect_keys();
+                        (self.ui)(UiEvent::message(Level::Error, "Accessibility is off. Allow Duma in System Settings to use shortcuts."));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run(
+        mut self,
+        mut rx: UnboundedReceiver<Event>,
+        mut ports: impl Ports,
+        startup: Startup,
+        activity: Arc<RwLock<()>>,
+    ) {
+        self.initialize(&mut ports, startup);
         let mut quiet_since = Instant::now();
         let mut idle_since = None;
         let mut last: Option<String> = None;
         let mut last_run = None;
-        while let Some(event) = rx.recv().await {
+        let mut check_keys = tokio::time::interval(Duration::from_secs(1));
+        check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while let Some(event) = self
+            .next_event(&mut rx, &mut ports, startup, &mut check_keys)
+            .await
+        {
             // Only this loop can reserve a restart, so the check covers the entire job.
             // Settings writes already hold a read guard from before they were queued.
             if startup == Startup::Smoke || activity.try_read().is_err() {
@@ -562,6 +618,7 @@ impl State {
             {
                 continue;
             }
+            self.log.event("shortcut_pressed", json!({"action":action}));
             self.bind(&ports, Mode::Active);
             let mut job = Job::new(at, &self, ports.clone());
             if matches!(action, Action::Dictate | Action::SpellCheck) {
@@ -577,6 +634,7 @@ impl State {
                         biased;
                         event = rx.recv() => match event {
                             Some(Event::Press(Action::Cancel, _)) => {
+                                self.log.event("shortcut_pressed", json!({"action":Action::Cancel}));
                                 if let Some(tx) = stop.take() {
                                     // Recording cancellation still stops the device and keeps the WAV.
                                     let _ = tx.send(None);

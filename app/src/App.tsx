@@ -1,8 +1,9 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type Settings, type Status } from "./api";
-import { labels, Shortcut } from "./Shortcut";
+import { listen } from "@tauri-apps/api/event";
+import { api, onUiEvent, type Settings, type Status } from "./api";
+import { display, labels, Shortcut } from "./Shortcut";
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
   const [value, setValue] = useState<T | null>(null);
@@ -29,6 +30,9 @@ export function App() {
   const { value: status, load: refresh, retry: statusRetry, failed: statusFailed } = useLoad("status", api.status);
   const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
+  const [heard, setHeard] = useState("");
+  const [level, setLevel] = useState(0);
+  const [activity, setActivity] = useState("");
   const [testing, setTesting] = useState(false);
   const [micError, setMicError] = useState("");
   const [folderError, setFolderError] = useState("");
@@ -37,7 +41,16 @@ export function App() {
   const writes = useRef(Promise.resolve());
 
   useEffect(() => {
-    const onFocus = () => { void refresh(); void list(); };
+    const events = onUiEvent(event => {
+      if (event.type === "listening") setActivity("Listening… Release to paste.");
+      if (event.type === "working") setActivity(event.label);
+      if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
+    });
+    return () => { void events.then(stop => stop()); };
+  }, []);
+
+  useEffect(() => {
+    const onFocus = () => { void refresh(); void list(); setMicError(""); };
     const timer = window.setInterval(() => {
       if (!document.hasFocus()) return;
       if (!statusFailed) void refresh();
@@ -85,55 +98,74 @@ export function App() {
   const retry = (statusRetry || settingsRetry) && <>{statusRetry}{settingsRetry}</>;
   if (!status || !settings) return <main>{retry || "Loading…"}</main>;
 
-  const { microphone, tested_microphone, capture, hotkeys } = settings;
-  const [devices, denied] = inputs ?? [[], false];
+  const { microphone, capture, hotkeys } = settings;
+  const [devices, permission] = inputs ?? [[], "unknown"];
   const selected = devices.find((d) => microphone ? d.id === microphone : d.is_default);
-  const micReady = !testing && !inputRetry && !denied && !!selected && selected.id === tested_microphone && !micError;
-  const shortcutsReady = status.listener_running && !status.shortcut_errors.length;
-  const setup = !status.signed_in || !micReady || !status.accessibility_trusted || !shortcutsReady;
+  const denied = permission === "denied";
+  const prompt = permission === "prompt";
+  const micReady = !inputRetry && !denied && !prompt && !!selected && !micError;
+  const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.length && !!hotkeys.dictate;
+  const setup = !status.signed_in || !micReady || !shortcutsReady;
 
   const mic = (
     <div>
       <div className="row">
-        <select aria-label="Microphone" value={microphone ?? ""} onFocus={list}
+        <select aria-label="Microphone" disabled={testing} value={microphone ?? ""} onFocus={list}
           onChange={(event) => {
             setMicError("");
-            save({ ...settings, microphone: event.target.value || null, tested_microphone: null });
+            setHeard("");
+            save({ ...settings, microphone: event.target.value || null });
           }}>
           <option value="">System default</option>
           {microphone && !selected && <option value={microphone}>Unavailable</option>}
           {devices.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>
-        <button disabled={testing || status.busy} onClick={async () => {
+        {denied || prompt ? <button onClick={() => void api.requestMicrophone().then(list).catch(e => setMicError(String(e)))}>
+          {prompt ? "Allow microphone" : "Open privacy settings"}
+        </button> : <button disabled={testing || status.busy || !selected} onClick={async () => {
           setTesting(true);
+          setLevel(0);
+          setHeard("");
           setMicError("");
+          let stopMeter: (() => void) | undefined;
           try {
+            stopMeter = await listen<number>("duma-level", e => setLevel(e.payload));
             const device = await api.testMicrophone(microphone);
-            save({ ...settings, tested_microphone: device.id });
-            void list();
+            setHeard(device.id);
           } catch (error) {
             setMicError(String(error));
           } finally {
+            stopMeter?.();
             setTesting(false);
+            void list();
           }
-        }}>{testing ? "Testing…" : "Test microphone"}</button>
+        }}>{testing ? "Speak now…" : "Check sound"}</button>}
       </div>
       {inputRetry}
-      {micReady && <small role="status">Microphone works · {selected.name}</small>}
-      {(micError || denied) && <small className="error" role="alert">{micError || "Allow microphone access in system privacy settings."}</small>}
+      {testing && <meter aria-label="Sound level" value={level} max="100" />}
+      {!testing && micReady && <small role="status">{heard === selected.id ? "Sound detected" : permission === "granted" ? "Access granted" : "Selected"} · {selected.name}</small>}
+      {prompt && <small>Duma needs your microphone to hear dictation. The optional sound check stays on this device.</small>}
+      {(micError || denied || (inputs && !prompt && !selected)) && <small className="error" role="alert">{micError || (denied ? "Turn on Duma in Microphone settings." : "Connect a microphone or choose another input.")}</small>}
     </div>
   );
 
   return (
     <main>
       <header className="row">
-        <h1>Settings{status.channel === "dev" && <span className="badge">dev</span>}</h1>
+        <h1>{setup ? "Set up Duma" : "Duma"}{status.channel === "dev" && <span className="badge">dev</span>}</h1>
         <small className={notice && notice !== "Saved" ? "error" : ""} role="status">{notice}</small>
       </header>
       {retry}
       {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
+      <section className="guide" role="status">
+        <strong>{activity || (setup ? "Get ready to dictate" : "Ready to dictate")}</strong>
+        <p>{!status.signed_in ? "Sign in with Google. Duma will bring you back here." :
+          !micReady ? "Choose a microphone and allow access." :
+          !status.accessibility_trusted ? "Enable Duma in System Settings → Privacy & Security → Accessibility. Shortcuts connect automatically." :
+          !shortcutsReady ? "Check the shortcut settings below." :
+          <>Place your cursor in a text field. Hold <kbd>{display(hotkeys.dictate)}</kbd> while you speak, then release to paste.</>}</p>
+      </section>
       <fieldset disabled={testing}>
-        {setup && <h2>Finish setting up</h2>}
         <section className={setup ? "card setup" : "card"}>
           <Step title="Sign in" done={setup ? status.signed_in : undefined}>
             <Account status={status} refresh={refresh} />
@@ -143,14 +175,14 @@ export function App() {
             <Step title="Accessibility" done={status.accessibility_trusted}>
               {!status.accessibility_trusted && <>
                 <small>Allow Duma to read the selected text and paste at your cursor.</small>
-                <button onClick={api.requestAccessibility}>Open Accessibility settings</button>
+                <button onClick={() => void api.requestAccessibility().catch(e => setActivity(String(e)))}>Open Accessibility settings</button>
               </>}
             </Step>
             <Step title="Shortcuts" done={shortcutsReady}>
-              {!status.listener_running && <>
-                <small>Shortcuts are off. Restart after granting Accessibility access.</small>
-                <button disabled={status.busy} onClick={api.restart}>Restart Duma</button>
-              </>}
+              {!status.accessibility_trusted ? <small>Waiting for Accessibility access</small> :
+                !status.listener_running ? <small role="alert" className="error">Shortcuts are offline. Retrying automatically…</small> :
+                !hotkeys.dictate ? <small role="alert" className="error">Set a dictation shortcut below.</small> :
+                <small>Connected · Hold {display(hotkeys.dictate)} to dictate</small>}
               {status.shortcut_errors.map(([name, reason]) =>
                 <small className="error" key={name}>{labels[name]} · {reason}</small>)}
             </Step>

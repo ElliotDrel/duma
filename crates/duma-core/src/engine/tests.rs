@@ -12,6 +12,8 @@ use uuid::Uuid;
 struct Listener {
     errors: Vec<(String, String)>,
     stopped: bool,
+    denied: bool,
+    recoverable: bool,
 }
 
 #[derive(Default)]
@@ -183,8 +185,17 @@ impl Ports for Fake {
     fn running(&self) -> bool {
         !self.world().listener.stopped
     }
+    fn connect_keys(&mut self) {
+        let mut w = self.world();
+        if w.listener.recoverable {
+            w.listener.stopped = false;
+        }
+    }
+    fn disconnect_keys(&mut self) {
+        self.world().listener.stopped = true;
+    }
     fn trusted(&self) -> bool {
-        true
+        !self.world().listener.denied
     }
     fn focus(&self) -> Focus {
         let w = self.world();
@@ -854,7 +865,10 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
     assert!(engine.sign_out().await.is_err());
     assert!(
         engine
-            .sign_in(|_| panic!("unexpected browser launch"))
+            .sign_in(
+                |_| panic!("unexpected browser launch"),
+                || panic!("unexpected focus")
+            )
             .await
             .is_err()
     );
@@ -1140,6 +1154,8 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
 fn a11_headless_build_only_disables_the_native_microphone() {
     let native = Native {
         hotkeys: None,
+        events: mpsc::channel().0,
+        key_error: None,
         client: Http::new("http://127.0.0.1", "fake").unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
@@ -1294,4 +1310,37 @@ fn accepted_command_reports_a_lost_reply() {
             .contains("before replying")
     );
     worker.join().unwrap();
+}
+
+#[test]
+fn granting_accessibility_after_launch_reconnects_saved_shortcuts() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.listener.denied = true;
+        w.listener.stopped = true;
+        w.listener.recoverable = true;
+    });
+    assert!(!rig.engine.status().unwrap().listener_running);
+    {
+        let mut w = rig.fake.world();
+        w.bindings.clear();
+        w.listener.denied = false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig.engine.status().unwrap().listener_running {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let expected = rig.engine.settings().unwrap().hotkeys.bindings(Mode::Idle);
+    assert_eq!(rig.fake.world().bindings, expected);
+}
+
+#[test]
+fn revoking_accessibility_disconnects_shortcuts_and_warns() {
+    let rig = Rig::new();
+    assert!(rig.engine.status().unwrap().listener_running);
+    rig.fake.world().listener.denied = true;
+    assert!(
+        matches!(rig.next(), UiEvent::Message { level: Level::Error, text } if text.contains("Accessibility"))
+    );
+    assert!(!rig.engine.status().unwrap().listener_running);
 }

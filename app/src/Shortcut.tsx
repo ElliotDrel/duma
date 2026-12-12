@@ -17,7 +17,7 @@ const aliases: Record<string, string> = {
   NumpadAdd: "KeypadPlus", NumpadSubtract: "KeypadMinus", NumpadEqual: "KeypadEquals",
 };
 
-function display(binding: string) {
+export function display(binding: string) {
   return mac ? binding.split("+").map((part) => symbols[part] ?? part).join("") : binding;
 }
 

@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Duma uses the microphone for a one-second setup test and while you hold the dictation shortcut.</string>
+  <string>Duma uses the microphone for an optional local sound check and while you hold the dictation shortcut.</string>
 </dict>
 </plist>

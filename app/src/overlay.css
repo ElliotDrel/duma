@@ -36,7 +36,22 @@
   background: var(--muted);
 }
 
-.listen .dot { background: var(--accent); animation: pulse 1.1s ease-in-out infinite; }
+.listen, .work { border: 1px solid #ffffff38; border-radius: 40px; background: #101012; padding: 8px 16px; align-items: center; min-height: 26px; }
+.wave { height: 26px; display: flex; align-items: center; gap: 3px; }
+.bar { width: 3px; border-radius: 3px; background: #fff; height: 3px; transition: height 50ms linear; }
+.work .dot { margin: 0; }
+@media (prefers-reduced-motion: reduce) { .bar { transition: none; } }
+.b1 { height: 5px; }
+.b2 { height: 7px; }
+.b3 { height: 9px; }
+.b4 { height: 11px; }
+.b5 { height: 13px; }
+.b6 { height: 15px; }
+.b7 { height: 17px; }
+.b8 { height: 19px; }
+.b9 { height: 21px; }
+.b10 { height: 23px; }
+
 .work .dot { background: var(--cream); animation: pulse 0.7s ease-in-out infinite; }
 .done .dot { background: var(--ok); }
 .error .dot { background: var(--err); }
