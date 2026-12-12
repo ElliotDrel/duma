@@ -20,14 +20,14 @@ fn err(error: impl std::fmt::Display) -> String {
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn status(engine: State<'_, Engine>) -> Status {
-    engine.status()
+fn status(engine: State<'_, Engine>) -> CommandResult<Status> {
+    engine.status().map_err(err)
 }
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn get_settings(engine: State<'_, Engine>) -> Settings {
-    engine.settings()
+fn get_settings(engine: State<'_, Engine>) -> CommandResult<Settings> {
+    engine.settings().map_err(err)
 }
 
 #[tauri::command]
@@ -110,7 +110,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     });
     let engine = Engine::start(Paths::for_channel(Channel::current()), ui)
         .map_err(|error| format!("starting engine: {error:#}"))?;
-    let status = engine.status();
+    let status = engine.status()?;
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app

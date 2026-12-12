@@ -335,10 +335,16 @@ fn backup_failure_explains_why_nothing_was_pasted() {
 #[test]
 fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings() {
     let rig = Rig::new();
-    assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…tial"));
+    assert_eq!(
+        rig.engine.status().unwrap().api_key.as_deref(),
+        Some("fak…tial")
+    );
     rig.engine.set_api_key("  fake-replacement  ").unwrap();
     assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement"));
-    assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…ment"));
+    assert_eq!(
+        rig.engine.status().unwrap().api_key.as_deref(),
+        Some("fak…ment")
+    );
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     rig.engine.log.flush();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
@@ -355,7 +361,7 @@ fn old_settings_json_is_applied_by_engine() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("settings.json"),r#"{"hotkeys":{"dictate":"Alt+D","edit":"Alt+E"},"presets":[],"capture":{"save_audio":false}}"#).unwrap();
     let rig = Rig::start(dir);
-    assert_eq!(rig.engine.settings().hotkeys.dictate, "Alt+D");
+    assert_eq!(rig.engine.settings().unwrap().hotkeys.dictate, "Alt+D");
     assert!(
         rig.fake
             .world()
@@ -401,13 +407,13 @@ fn g20_both_requests_use_luna_with_no_reasoning() {
 #[test]
 fn status_reports_busy_only_while_a_run_is_active() {
     let rig = Rig::new();
-    assert!(!rig.engine.status().busy);
+    assert!(!rig.engine.status().unwrap().busy);
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
-    assert!(rig.engine.status().busy);
+    assert!(rig.engine.status().unwrap().busy);
     rig.release();
     rig.finish();
-    assert!(!rig.engine.status().busy);
+    assert!(!rig.engine.status().unwrap().busy);
 }
 
 #[test]
@@ -559,7 +565,9 @@ fn a8_save_while_recording_keeps_cancel_and_cancel_saves_wav() {
     let rig = Rig::new();
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
-    rig.engine.set_settings(rig.engine.settings()).unwrap();
+    rig.engine
+        .set_settings(rig.engine.settings().unwrap())
+        .unwrap();
     assert!(rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
     cancel(&rig);
     assert_eq!(
@@ -603,7 +611,7 @@ fn a8_cancel_polishing() {
 #[test]
 fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     let rig = blocked(Block::Model, Action::SpellCheck);
-    let mut settings = rig.engine.settings();
+    let mut settings = rig.engine.settings().unwrap();
     settings.hotkeys.cancel = "Ctrl+K".into();
     rig.engine.set_settings(settings).unwrap();
     assert!(
@@ -632,7 +640,7 @@ fn a9_failed_audio_write_is_recorded_and_never_reported_saved() {
 #[test]
 fn a9_disabled_audio_is_not_reported_saved() {
     let rig = Rig::new();
-    let mut settings = rig.engine.settings();
+    let mut settings = rig.engine.settings().unwrap();
     settings.capture.save_audio = false;
     rig.engine.set_settings(settings).unwrap();
     rig.fake.world().live.error = Some("offline".into());
@@ -672,17 +680,17 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     let bad = b"{broken";
     std::fs::write(&path, bad).unwrap();
     let rig = Rig::start(dir);
-    let status = json!(rig.engine.status());
+    let status = json!(rig.engine.status().unwrap());
     assert!(
         status["settings_warning"]
             .as_str()
             .is_some_and(|s| s.contains("settings.invalid.json"))
     );
     assert_eq!(std::fs::read(&path).unwrap(), bad);
-    let mut edited = rig.engine.settings();
+    let mut edited = rig.engine.settings().unwrap();
     edited.hotkeys.dictate = "Ctrl+T".into();
     rig.engine.set_settings(edited).unwrap();
-    assert!(json!(rig.engine.status())["settings_warning"].is_null());
+    assert!(json!(rig.engine.status().unwrap())["settings_warning"].is_null());
     assert_eq!(
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
@@ -723,4 +731,38 @@ fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
     ));
     assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(rig.runs()[0]["run"]["outcome"], "unchanged");
+}
+
+#[test]
+fn commands_report_a_disconnected_engine() {
+    let rig = Rig::new();
+    let (events, rx) = unbounded_channel();
+    drop(rx);
+    let engine = Engine {
+        events,
+        log: rig.engine.log,
+    };
+    assert!(engine.status().is_err());
+    assert!(engine.settings().is_err());
+    assert!(engine.set_settings(Settings::default()).is_err());
+    assert!(engine.set_api_key("fake").is_err());
+}
+
+#[test]
+fn accepted_command_reports_a_lost_reply() {
+    let rig = Rig::new();
+    let (events, mut rx) = unbounded_channel();
+    let engine = Engine {
+        events,
+        log: rig.engine.log,
+    };
+    let worker = std::thread::spawn(move || drop(rx.blocking_recv().unwrap()));
+    assert!(
+        engine
+            .status()
+            .unwrap_err()
+            .to_string()
+            .contains("before replying")
+    );
+    worker.join().unwrap();
 }

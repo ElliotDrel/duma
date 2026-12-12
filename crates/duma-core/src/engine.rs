@@ -7,7 +7,7 @@ mod tests;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -156,9 +156,6 @@ struct State {
 
 impl Engine {
     /// Starts hotkeys and the engine on its own runtime.
-    ///
-    /// # Errors
-    /// Returns an error if storage, runtime or thread creation fails.
     pub fn start(paths: Paths, ui: UiSink) -> Result<Self> {
         duma_openai::install_crypto_provider();
         Self::spawn(paths, ui, |events, ui| {
@@ -222,34 +219,28 @@ impl Engine {
         Ok(Self { events, log })
     }
 
-    fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> T {
+    fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> Result<T> {
         let (tx, rx) = mpsc::channel();
         self.events
             .send(event(tx))
-            .expect("engine must be running while its handle is live");
-        rx.recv().expect("engine must reply to each command")
+            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        rx.recv().context("Duma engine stopped before replying")
     }
 
     /// Current saved preferences.
-    pub fn settings(&self) -> Settings {
+    pub fn settings(&self) -> Result<Settings> {
         self.request(Event::Settings)
     }
     /// Saves and applies preferences.
-    ///
-    /// # Errors
-    /// Returns storage failures.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
-        self.request(|reply| Event::Configure(settings, reply))
+        self.request(|reply| Event::Configure(settings, reply))?
     }
     /// Updates the system keychain.
-    ///
-    /// # Errors
-    /// Returns keychain failures.
     pub fn set_api_key(&self, key: &str) -> Result<()> {
-        self.request(|reply| Event::Key(key.trim().to_owned(), reply))
+        self.request(|reply| Event::Key(key.trim().to_owned(), reply))?
     }
     /// Reports readiness to the shell.
-    pub fn status(&self) -> Status {
+    pub fn status(&self) -> Result<Status> {
         self.request(Event::Status)
     }
     /// Records a shell event alongside runs.
