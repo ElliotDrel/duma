@@ -10,6 +10,7 @@ export type Settings = {
 
 export type Status = {
   api_key: string | null;
+  settings_warning: string | null;
   accessibility_trusted: boolean;
   data_dir: string;
   logs_dir: string;

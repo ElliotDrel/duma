@@ -99,6 +99,7 @@ pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub api_key: Option<String>,
+    pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
     pub data_dir: String,
     pub logs_dir: String,
@@ -116,6 +117,7 @@ pub struct Engine {
 struct State {
     paths: Paths,
     settings: Settings,
+    settings_warning: Option<String>,
     key: Option<String>,
     ui: UiSink,
     log: EventLog,
@@ -171,15 +173,19 @@ impl Engine {
     ) -> Result<Self> {
         paths.ensure()?;
         let log = EventLog::open(paths.logs(), Channel::current());
-        let settings = Settings::load(&paths.settings());
-        if !paths.settings().exists() {
-            settings.save(&paths.settings())?;
-        }
+        let (settings, settings_warning) = match Settings::load(&paths.settings()) {
+            Ok(settings) => (settings, None),
+            Err(error) => (
+                Settings::default(),
+                Some(format!("Using temporary defaults. {error}")),
+            ),
+        };
         let (events, rx) = unbounded_channel();
         let ports = connect(&events, &ui)?;
         let state = State {
             paths,
             settings,
+            settings_warning,
             key,
             ui,
             log: log.clone(),
@@ -255,6 +261,7 @@ impl State {
             }
             Event::Status(reply) => {
                 let _ = reply.send(Status {
+                    settings_warning: self.settings_warning.clone(),
                     api_key: self.key.as_deref().map(crate::secrets::masked),
                     accessibility_trusted: ports.trusted(),
                     data_dir: self.paths.root.display().to_string(),
@@ -266,6 +273,7 @@ impl State {
             Event::Configure(settings, reply) => {
                 let result = settings.save(&self.paths.settings()).map(|()| {
                     self.settings = settings;
+                    self.settings_warning = None;
                     self.log
                         .event("settings_changed", json!({"settings":self.settings}));
                     self.bind(ports, mode);

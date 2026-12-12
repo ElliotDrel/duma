@@ -622,3 +622,29 @@ fn a11_headless_build_only_disables_the_native_microphone() {
     assert!(native.record(None, tx).is_err());
     assert!(matches!(Rig::new().dictate(), UiEvent::Done { .. }));
 }
+
+#[test]
+fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let bad = b"{broken";
+    std::fs::write(&path, bad).unwrap();
+    let rig = Rig::start(dir);
+    let status = json!(rig.engine.status());
+    assert!(
+        status["settings_warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("settings.invalid.json"))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bad);
+    assert!(rig.engine.set_settings(Settings::default()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bad);
+    let mut edited = rig.engine.settings();
+    edited.hotkeys.dictate = "Ctrl+T".into();
+    rig.engine.set_settings(edited).unwrap();
+    assert!(json!(rig.engine.status())["settings_warning"].is_null());
+    assert_eq!(
+        std::fs::read(path.with_extension("invalid.json")).unwrap(),
+        bad
+    );
+}

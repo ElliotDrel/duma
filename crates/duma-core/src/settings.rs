@@ -86,15 +86,52 @@ impl Hotkeys {
 }
 
 impl Settings {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// Reads older formats, preserving malformed files before offering temporary defaults.
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let defaults = Self::default();
+                defaults.save(path)?;
+                return Ok(defaults);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Ok(settings) = serde_json::from_slice(&bytes) {
+            return Ok(settings);
+        }
+        let backup = Self::preserve(path, &bytes)?;
+        anyhow::bail!(
+            "Invalid settings.json. The original is unchanged and a copy is in {}.",
+            backup.display()
+        )
+    }
+
+    fn preserve(path: &Path, bytes: &[u8]) -> Result<std::path::PathBuf> {
+        use std::io::Write;
+        let mut backup = path.with_extension("invalid.json");
+        if backup.try_exists()? {
+            if std::fs::read(&backup)? == bytes {
+                return Ok(backup);
+            }
+            backup = path.with_extension(format!("invalid-{}.json", uuid::Uuid::now_v7()));
+        }
+        std::fs::File::create_new(&backup)?.write_all(bytes)?;
+        Ok(backup)
     }
 
     /// Atomic write: a crash mid-save never leaves a truncated file.
     pub fn save(&self, path: &Path) -> Result<()> {
+        if path.try_exists()? {
+            let bytes = std::fs::read(path)?;
+            if serde_json::from_slice::<Self>(&bytes).is_err() {
+                anyhow::ensure!(
+                    self != &Self::default(),
+                    "Refusing to replace invalid settings with defaults."
+                );
+                Self::preserve(path, &bytes)?;
+            }
+        }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, path)?;
