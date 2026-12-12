@@ -175,7 +175,9 @@ impl Rig {
         }
         let (tx, ui) = mpsc::channel();
         let engine = Engine::spawn(
-            Paths::at(dir.path()),
+            Paths {
+                root: dir.path().to_owned(),
+            },
             Arc::new(move |event| tx.send(event).unwrap()),
             |_, _| Ok(fake.clone()),
         )

@@ -133,7 +133,7 @@ pub struct Status {
     pub busy: bool,
     pub data_dir: String,
     pub logs_dir: String,
-    pub channel: &'static str,
+    pub channel: Channel,
     pub version: &'static str,
 }
 
@@ -275,7 +275,7 @@ impl State {
                     busy: mode == Mode::Active,
                     data_dir: self.paths.root.display().to_string(),
                     logs_dir: self.paths.logs().display().to_string(),
-                    channel: Channel::current().as_str(),
+                    channel: Channel::current(),
                     version: crate::APP_VERSION,
                 });
             }

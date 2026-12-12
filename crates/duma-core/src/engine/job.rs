@@ -200,7 +200,7 @@ impl<P: Ports> Job<P> {
         ensure!(!focus.info.is_secure, "Cannot check a password field.");
         self.ports.read(&mut focus);
         self.note_focus(&focus);
-        let source = self.selection(&focus)?;
+        let source = self.selection(&mut focus)?;
         self.stage = Stage::SpellCheck;
         self.working("Spell check");
         let output = self
@@ -222,7 +222,7 @@ impl<P: Ports> Job<P> {
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = self
             .ports
-            .record(self.snapshot.settings.microphone.clone(), tx)
+            .record(self.snapshot.settings.microphone.take(), tx)
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let desktop = self.ports.clone();
@@ -320,15 +320,15 @@ impl<P: Ports> Job<P> {
                 "field_context".into(),
                 json!({
                     "before":before, "selected":selected, "after":after,
-                    "selection_utf16":focus.state.selection,"field_len_utf16":text::utf16_len(text),
+                    "selection_utf16":focus.state.selection,"field_len_utf16":duma_platform::utf16_len(text),
                 }),
             );
         }
     }
 
-    fn selection(&self, focus: &Focus) -> Result<String> {
-        if let Some(text) = focus.state.selected_text.as_ref().filter(|s| !s.is_empty()) {
-            return Ok(text.clone());
+    fn selection(&self, focus: &mut Focus) -> Result<String> {
+        if let Some(text) = focus.state.selected_text.take().filter(|s| !s.is_empty()) {
+            return Ok(text);
         }
         if focus.state.text.is_none()
             && !text::is_terminal(&focus.app)

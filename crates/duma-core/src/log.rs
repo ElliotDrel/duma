@@ -64,7 +64,7 @@ impl EventLog {
                 }
             })?;
         let log = Self { tx };
-        log.event("log_opened", json!({ "channel_name": channel.as_str() }));
+        log.event("log_opened", json!({ "channel_name": channel }));
         Ok(log)
     }
 
@@ -84,7 +84,7 @@ impl EventLog {
         line.insert("ts".into(), json!(now_rfc3339()));
         line.insert("event".into(), json!(event));
         line.insert("schema".into(), json!(SCHEMA_VERSION));
-        line.insert("channel".into(), json!(Channel::current().as_str()));
+        line.insert("channel".into(), json!(Channel::current()));
         line.insert("app_version".into(), json!(crate::APP_VERSION));
         line.insert("pid".into(), json!(std::process::id()));
         if let Value::Object(fields) = data {
@@ -118,6 +118,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["event"], "test");
         assert_eq!(lines[1]["a"], 1);
+        assert_eq!(lines[0]["channel_name"], "dev");
         assert_eq!(lines[1]["schema"], SCHEMA_VERSION);
     }
 }

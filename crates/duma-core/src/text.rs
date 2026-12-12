@@ -106,32 +106,28 @@ pub(crate) fn join_with_before(before_cursor: Option<&str>, output: &str) -> Str
     }
 }
 
-/// Byte offset of a UTF-16 offset, clamped.
-pub(crate) fn utf16_to_byte(s: &str, offset: usize) -> usize {
-    duma_platform::utf16_to_byte(s, offset)
-}
-
-pub(crate) fn utf16_len(s: &str) -> usize {
-    duma_platform::utf16_len(s)
-}
-
 /// Text before the selection, the selection and the text after, each side bounded to `chars` characters.
 pub(crate) fn context_around(
     text: &str,
     selection: Option<(usize, usize)>,
     chars: usize,
 ) -> (String, String, String) {
-    let (start, len) = selection.unwrap_or((utf16_len(text), 0));
-    let a = utf16_to_byte(text, start);
-    let b = utf16_to_byte(text, start + len).max(a);
-    let before: String = {
-        let chars_before: Vec<char> = text[..a].chars().collect();
-        chars_before[chars_before.len().saturating_sub(chars)..]
-            .iter()
-            .collect()
+    use duma_platform::utf16_to_byte;
+
+    let (a, b) = match selection {
+        Some((start, len)) => (
+            utf16_to_byte(text, start),
+            utf16_to_byte(text, start.saturating_add(len)),
+        ),
+        None => (text.len(), text.len()),
     };
-    let after: String = text[b..].chars().take(chars).collect();
-    (before, text[a..b].to_string(), after)
+    let start = text[..a]
+        .char_indices()
+        .rev()
+        .nth(chars)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let after = text[b..].chars().take(chars).collect();
+    (text[start..a].to_owned(), text[a..b].to_owned(), after)
 }
 
 #[cfg(test)]
@@ -198,6 +194,27 @@ mod tests {
         assert_eq!(join_with_before(Some("("), "world"), "world");
         assert_eq!(join_with_before(None, "world"), "world");
         assert_eq!(join_with_before(Some("Hi"), ", there"), ", there");
+    }
+
+    #[test]
+    fn selection_end_clamps_even_when_the_reported_length_overflows() {
+        let (before, selected, after) = context_around("a😀b", Some((1, usize::MAX)), 1);
+        assert_eq!(
+            (before.as_str(), selected.as_str(), after.as_str()),
+            ("a", "😀b", "")
+        );
+    }
+
+    #[test]
+    fn context_counts_characters_around_utf16_offsets() {
+        assert_eq!(
+            context_around("x😀b🌿c", Some((3, 1)), 1),
+            ("😀".into(), "b".into(), "🌿".into())
+        );
+        assert_eq!(
+            context_around("x😀", None, 0),
+            (String::new(), String::new(), String::new())
+        );
     }
 
     #[test]
