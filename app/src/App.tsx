@@ -3,45 +3,49 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState } from "react";
 import { api, type Settings, type Status } from "./api";
 
+function useLoad<T>(name: string, request: () => Promise<T>) {
+  const [value, setValue] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    try {
+      setValue(await request());
+      setError("");
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }, [request]);
+  useEffect(() => { void load(); }, [load]);
+  const retry = error && (
+    <div className="row error" role="alert">
+      Couldn’t load {name}. {error}
+      <button onClick={load}>Retry</button>
+    </div>
+  );
+  return { value, setValue, load, retry };
+}
+
 export function App() {
-  const [status, setStatus] = useState<Status | null>(null);
-  const [settings, setSettings] = useState<Settings | null>(null);
+  const { value: status, load: refresh, retry: statusRetry } = useLoad("status", api.status);
+  const { value: settings, setValue: setSettings, retry: settingsRetry } = useLoad("settings", api.settings);
   const [keyMessage, setKeyMessage] = useState("");
   const [toast, setToast] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-
-  const refresh = useCallback(async (scope: "all" | "status" = "all") => {
-    setLoadError(null);
-    try {
-      if (scope === "status") {
-        setStatus(await api.status());
-        return;
-      }
-      const [status, settings] = await Promise.all([api.status(), api.settings()]);
-      setStatus(status);
-      setSettings(settings);
-    } catch (error) {
-      setLoadError(String(error));
-    }
-  }, []);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const loaded = status !== null && settings !== null;
-  useEffect(() => {
-    if (!loaded) return;
-    const onFocus = () => void refresh("status");
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [loaded, refresh]);
+    const timer = window.setInterval(() => {
+      if (document.hasFocus() && !statusRetry) void refresh();
+    }, 2000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [refresh, statusRetry]);
 
   const save = async (next: Settings) => {
     try {
       await api.saveSettings(next);
       setSettings(next);
-      void refresh("status");
+      void refresh();
       setToast("Saved");
     } catch (error) {
       setToast(String(error));
@@ -49,16 +53,11 @@ export function App() {
     setTimeout(() => setToast(null), 2200);
   };
 
-  const retry = loadError !== null && (
-    <div className="setup" role="alert">
-      <p>Couldn’t load {loaded ? "Duma’s status" : "Duma’s settings"}. {loadError}</p>
-      <button onClick={() => void refresh(loaded ? "status" : "all")}>Retry</button>
-    </div>
-  );
-  if (!loaded) return retry || <div className="loading">Loading…</div>;
+  const retry = (statusRetry || settingsRetry) && <>{statusRetry}{settingsRetry}</>;
+  if (!status || !settings) return <main>{retry || "Loading…"}</main>;
   function keySaved(message: string) {
     setKeyMessage(message);
-    void refresh("status");
+    void refresh();
   }
   const needsSetup = !status.api_key || !status.accessibility_trusted || !status.listener_running || status.shortcut_errors.length > 0;
 
