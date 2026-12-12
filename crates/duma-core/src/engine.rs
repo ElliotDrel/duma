@@ -378,7 +378,7 @@ impl Engine {
 
     /// Wait up to one second before installer exit. Log delivery is best effort.
     pub fn flush_log(&self) {
-        self.log.flush();
+        let _ = self.log.flush().recv_timeout(Duration::from_secs(1));
     }
 }
 

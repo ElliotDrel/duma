@@ -67,12 +67,11 @@ impl EventLog {
         Ok(log)
     }
 
-    /// Waits up to one second for prior write attempts. Returning does not guarantee completion or success.
-    pub(crate) fn flush(&self) {
+    /// The worker acknowledges after all earlier write attempts, including failed ones.
+    pub(crate) fn flush(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(WriteRequest::Flush(tx)).is_ok() {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
-        }
+        let _ = self.tx.send(WriteRequest::Flush(tx));
+        rx
     }
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
@@ -122,7 +121,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
         log.event("test", json!({ "a": 1 }));
-        log.flush();
+        log.flush().recv().unwrap();
         let mut lines = Vec::new();
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
@@ -151,7 +150,7 @@ mod tests {
                 .args(format_args!("microphone failed"))
                 .build(),
         );
-        log.flush();
+        log.flush().recv().unwrap();
         let entry = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
         let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();

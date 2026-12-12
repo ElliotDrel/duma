@@ -533,7 +533,7 @@ fn credentials_stay_out_of_logs_settings_and_status() {
         rig.engine.status().unwrap().email.as_deref(),
         Some("duma@example.com")
     );
-    rig.engine.log.flush();
+    rig.engine.log.flush().recv().unwrap();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
     let status = json!(rig.engine.status().unwrap()).to_string();
     for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
@@ -932,7 +932,7 @@ fn failed_polish_still_delivers_the_spoken_words() {
 
 impl Rig {
     fn runs(&self) -> Vec<Value> {
-        self.engine.log.flush();
+        self.engine.log.flush().recv().unwrap();
         let mut rows = Vec::new();
         for entry in std::fs::read_dir(self.dir.path().join("logs")).unwrap() {
             let data = std::fs::read_to_string(entry.unwrap().path()).unwrap();
