@@ -5,17 +5,12 @@ import "./overlay.css";
 
 type View = { tone: "listen" | "work" | "done" | "info" | "error"; label: string; text: string };
 
-const ACTION_LABELS: Record<string, string> = {
-  dictate: "Listening",
-  edit: "Listening for an edit",
-};
-
 function reduce(view: View | null, event: UiEvent): View | null {
   switch (event.type) {
     case "listening":
       return {
         tone: "listen",
-        label: (ACTION_LABELS[event.action] ?? "Listening") + (event.hands_free ? " · hands-free" : ""),
+        label: "Listening",
         text: "",
       };
     case "partial":

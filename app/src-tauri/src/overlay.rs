@@ -160,7 +160,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 pub fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
         UiEvent::Listening { .. } | UiEvent::Working { .. } => show(app),
-        UiEvent::Partial { .. } | UiEvent::ThreadsChanged => {}
+        UiEvent::Partial { .. } => {}
         UiEvent::Done { .. } => hide_after(app, Duration::from_millis(900)),
         UiEvent::Message { .. } => {
             show(app);

@@ -1,6 +1,6 @@
 # Duma v1 architecture
 
-> **Not built yet (checked 2026-12-10).** This is the target design. The code on `main` is still the earlier prototype: no Supabase, no sign-in, and everything under "To remove" below is still there. See [findings-2026-12-10.md](findings-2026-12-10.md).
+> **Partly built (checked 2026-12-10).** The code has the v1 features (dictate, spell check, paste last, cancel) and nothing else; the cuts under "Removed from the prototype" below are done. Not built: Supabase, sign-in, the `token` and `polish` functions and the `runs` table. The app still uses the user's own OpenAI key from the OS keychain, and paste last uses this PC's last result in memory. See [findings-2026-12-10.md](findings-2026-12-10.md).
 
 Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
 
@@ -58,6 +58,8 @@ Measured with `crates/duma-core/examples/bench.rs` on a pre-recorded clip, not l
 - No secret in the app, the repo, or the logs.
 - Release-to-text latency does not regress beyond the bench budget.
 
-## To remove from the current code (not done yet)
+## Removed from the prototype
 
-Threads and versions, voice edit, presets (except spell check), undo, edit watch, vocabulary, selection modes, local SQLite store, user-supplied API key in the keychain, most of the Settings page.
+Done 2026-12-10: threads and versions, voice edit, presets (spell check is now one built-in action with its own hotkey), undo, edit watch, vocabulary, selection modes, hands-free tap-to-toggle recording, the local SQLite store, the Threads and Presets screens, and most of the Settings page. Settings are now the four hotkeys, the microphone, audio saving and excluded apps; models, prompts and timeouts are constants in `crates/duma-core/src/config.rs` and `prompts.rs`.
+
+Still to remove: the user-supplied API key in the keychain, once the backend exists to replace it.
