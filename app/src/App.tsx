@@ -149,6 +149,27 @@ function ApiKeyField({ onSaved }: { onSaved: (message: string) => void }) {
 
 // ---------------------------------------------------------------------------------------------
 
+function Microphone({ value, save }: { value: string | null; save: (id: string | null) => void }) {
+  const { value: devices, load, retry } = useLoad("microphones", api.inputDevices);
+  useEffect(() => {
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
+  }, [load]);
+  return (
+    <div>
+      <label className="row">
+        Microphone
+        <select value={value ?? ""} onFocus={load} onChange={(event) => save(event.target.value || null)}>
+          <option value="">System default</option>
+          {value && !devices?.some((device) => device.id === value) && <option value={value}>Unavailable</option>}
+          {devices?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      </label>
+      {retry}
+    </div>
+  );
+}
+
 function LoginToggle() {
   const [enabled, setEnabled] = useState<boolean>();
   const [error, setError] = useState(false);
@@ -223,6 +244,7 @@ function SettingsPage({
         {changing && <ApiKeyField onSaved={(message) => { setChanging(false); onKeySaved(message); }} />}
       </div>}
 
+      <Microphone value={settings.microphone} save={(microphone) => void onSave({ ...settings, microphone })} />
       <h2>Shortcuts</h2>
       <div className="card grid2">
         {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((k) => (

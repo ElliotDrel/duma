@@ -2,6 +2,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export type InputDevice = { id: string; name: string; is_default: boolean };
+
 export type Settings = {
   hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
   microphone: string | null;
@@ -29,6 +31,7 @@ export type UiEvent =
   | { type: "idle" };
 
 export const api = {
+  inputDevices: () => invoke<InputDevice[]>("input_devices"),
   status: () => invoke<Status>("status"),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),

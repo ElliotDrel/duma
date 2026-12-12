@@ -62,6 +62,14 @@ fn restart(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn input_devices() -> CommandResult<Vec<duma_core::platform::audio::InputDevice>> {
+    tauri::async_runtime::spawn_blocking(duma_core::platform::audio::input_devices)
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
 fn request_accessibility() {
     duma_core::platform::request_accessibility();
 }
@@ -238,6 +246,7 @@ pub fn run() -> tauri::Result<()> {
             save_settings,
             set_api_key,
             request_accessibility,
+            input_devices,
             restart,
             set_shortcut_mode,
         ])

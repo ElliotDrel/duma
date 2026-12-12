@@ -10,6 +10,26 @@ use serde::Serialize;
 /// 50 ms chunks: small enough that little audio is pending when the user releases the key.
 const CHUNK_MS: u32 = 50;
 
+/// The recorder opens a device by ID, even when two inputs share a name.
+#[derive(Debug, Serialize)]
+pub struct InputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Lists selectable inputs without starting a recording.
+pub fn input_devices() -> Result<Vec<InputDevice>> {
+    Ok(handy_recorder::list_input_devices()?
+        .into_iter()
+        .map(|device| InputDevice {
+            id: device.id,
+            name: device.name,
+            is_default: device.is_default,
+        })
+        .collect())
+}
+
 /// Receives each chunk of mono samples on the capture thread.
 pub type ChunkHandler = Box<dyn FnMut(&[f32]) + Send>;
 
