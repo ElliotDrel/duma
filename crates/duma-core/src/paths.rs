@@ -57,9 +57,6 @@ impl Paths {
     pub fn settings(&self) -> PathBuf {
         self.root.join("settings.json")
     }
-    pub fn database(&self) -> PathBuf {
-        self.root.join("duma.sqlite")
-    }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
