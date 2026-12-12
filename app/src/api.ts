@@ -30,7 +30,7 @@ export const api = {
   status: () => invoke<Status>("status"),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  setApiKey: (key: string) => invoke<void>("set_api_key", { key }),
+  setApiKey: (key: string) => invoke<string>("set_api_key", { key }),
   requestAccessibility: () => invoke<void>("request_accessibility"),
 };
 

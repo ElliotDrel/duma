@@ -6,6 +6,7 @@ import { api, type Settings, type Status } from "./api";
 export function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [keyMessage, setKeyMessage] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -55,6 +56,10 @@ export function App() {
     </div>
   );
   if (!loaded) return retry || <div className="loading">Loading…</div>;
+  function keySaved(message: string) {
+    setKeyMessage(message);
+    void refresh("status");
+  }
   const needsSetup = !status.api_key || !status.accessibility_trusted;
 
   return (
@@ -67,15 +72,16 @@ export function App() {
       </aside>
       <main>
         {retry}
-        {needsSetup && <Setup status={status} onChange={refresh} />}
-        <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={refresh} />
+        {needsSetup && <Setup status={status} onChange={keySaved} />}
+        <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={keySaved} />
+        <p role="status">{keyMessage}</p>
       </main>
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }
 
-function Setup({ status, onChange }: { status: Status; onChange: () => void }) {
+function Setup({ status, onChange }: { status: Status; onChange: (message: string) => void }) {
   return (
     <section className="setup">
       <h2>Finish setting up</h2>
@@ -98,13 +104,16 @@ function Setup({ status, onChange }: { status: Status; onChange: () => void }) {
   );
 }
 
-function ApiKeyField({ onSaved }: { onSaved: () => void }) {
+function ApiKeyField({ onSaved }: { onSaved: (message: string) => void }) {
+  const [checking, setChecking] = useState(false);
   const [key, setKey] = useState("");
   const [error, setError] = useState<string | null>(null);
   return (
     <div className="row">
       <input
         type="password"
+        aria-label="OpenAI API key"
+        disabled={checking}
         placeholder="sk-…"
         value={key}
         onChange={(e) => setKey(e.target.value)}
@@ -112,19 +121,22 @@ function ApiKeyField({ onSaved }: { onSaved: () => void }) {
         spellCheck={false}
       />
       <button
-        disabled={!key.trim()}
+        disabled={!key.trim() || checking}
         onClick={async () => {
           try {
-            await api.setApiKey(key);
+            setChecking(true);
+            const message = await api.setApiKey(key);
             setKey("");
             setError(null);
-            onSaved();
+            onSaved(message);
           } catch (e) {
             setError(String(e));
+          } finally {
+            setChecking(false);
           }
         }}
       >
-        Save key
+        {checking ? "Checking…" : "Save key"}
       </button>
       {error && <span className="error">{error}</span>}
     </div>
@@ -179,8 +191,9 @@ function SettingsPage({
   settings: Settings;
   status: Status;
   onSave: (s: Settings) => Promise<void>;
-  onKeySaved: () => void;
+  onKeySaved: (message: string) => void;
 }) {
+  const [changing, setChanging] = useState(false);
   const [draft, setDraft] = useState<Settings>(settings);
   const [excluded, setExcluded] = useState(lines(settings.capture.excluded_apps));
   useEffect(() => {
@@ -200,11 +213,13 @@ function SettingsPage({
       <h1>Settings</h1>
       {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
 
-      <h2>OpenAI</h2>
-      <div className="card">
-        <p className="muted">Key: {status.api_key ?? "not set"}</p>
-        <ApiKeyField onSaved={onKeySaved} />
-      </div>
+      {status.api_key && <div className="card">
+        <div className="row">
+          OpenAI key · {status.api_key}
+          <button onClick={() => setChanging(!changing)}>{changing ? "Cancel" : "Change"}</button>
+        </div>
+        {changing && <ApiKeyField onSaved={(message) => { setChanging(false); onKeySaved(message); }} />}
+      </div>}
 
       <h2>Shortcuts</h2>
       <div className="card grid2">

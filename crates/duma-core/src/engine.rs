@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use duma_openai::responses::KeyCheck;
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -62,6 +63,7 @@ enum Event {
     Release(Action, Instant),
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
+    CheckKey(String, mpsc::Sender<KeyCheck>),
     Key(String, mpsc::Sender<Result<()>>),
     Status(mpsc::Sender<Status>),
 }
@@ -253,9 +255,20 @@ impl Engine {
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         self.request(|reply| Event::Configure(settings, reply))?
     }
-    /// Updates the system keychain.
-    pub fn set_api_key(&self, key: &str) -> Result<()> {
-        self.request(|reply| Event::Key(key.trim().to_owned(), reply))?
+    /// Verifies a replacement before overwriting the stored key. Empty clears it.
+    pub fn set_api_key(&self, key: &str) -> Result<&'static str> {
+        let key = key.trim();
+        let message = if key.is_empty() {
+            "Key removed"
+        } else {
+            match self.request(|reply| Event::CheckKey(key.to_owned(), reply))? {
+                KeyCheck::Accepted => "Key works",
+                KeyCheck::Rejected => anyhow::bail!("OpenAI rejected this key"),
+                KeyCheck::Unavailable => "Key saved, but Duma couldn’t check it with OpenAI.",
+            }
+        };
+        self.request(|reply| Event::Key(key.to_owned(), reply))??;
+        Ok(message)
     }
     /// Reports readiness to the shell.
     pub fn status(&self) -> Result<Status> {
@@ -305,6 +318,12 @@ impl State {
                     self.bind(ports, mode);
                 });
                 let _ = reply.send(result);
+            }
+            Event::CheckKey(key, reply) => {
+                let client = ports.clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(client.check_key(&key).await);
+                });
             }
             Event::Key(key, reply) => {
                 let result = ports.store_key(&key).map(|()| {

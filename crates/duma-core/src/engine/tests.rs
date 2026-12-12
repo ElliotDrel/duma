@@ -12,6 +12,8 @@ use tempfile::TempDir;
 struct World {
     bindings: Vec<(String, String)>,
     keychain: Option<String>,
+    check: Option<KeyCheck>,
+    checked: Vec<String>,
     reads: usize,
     observed: usize,
     unverified: bool,
@@ -73,6 +75,11 @@ impl Ports for Fake {
             error: w.model_failure.then(|| "model failed".into()),
             ..Default::default()
         }
+    }
+    async fn check_key(&self, key: &str) -> KeyCheck {
+        let mut w = self.world();
+        w.checked.push(key.to_owned());
+        w.check.unwrap_or(KeyCheck::Accepted)
     }
     fn key(&self) -> Option<String> {
         self.world().keychain.clone()
@@ -357,6 +364,29 @@ fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings()
             assert!(!settings.contains(key) && !lines.contains(key));
         }
     }
+}
+
+#[test]
+fn check_each_replacement_once_and_preserve_the_old_key_on_rejection() {
+    let rig = Rig::new();
+    rig.fake.world().check = Some(KeyCheck::Rejected);
+    assert_eq!(
+        rig.engine.set_api_key(" bad ").unwrap_err().to_string(),
+        "OpenAI rejected this key"
+    );
+    assert_eq!(rig.fake.key().as_deref(), Some("fake-credential"));
+    rig.fake.world().check = Some(KeyCheck::Unavailable);
+    assert!(
+        rig.engine
+            .set_api_key("offline")
+            .unwrap()
+            .contains("couldn’t check")
+    );
+    assert_eq!(rig.fake.key().as_deref(), Some("offline"));
+    rig.fake.world().check = Some(KeyCheck::Accepted);
+    assert_eq!(rig.engine.set_api_key(" good ").unwrap(), "Key works");
+    assert_eq!(rig.fake.key().as_deref(), Some("good"));
+    assert_eq!(rig.fake.world().checked, ["bad", "offline", "good"]);
 }
 
 #[test]

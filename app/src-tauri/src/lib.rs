@@ -38,9 +38,12 @@ fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult
 }
 
 #[tauri::command]
-#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn set_api_key(engine: State<'_, Engine>, key: &str) -> CommandResult<()> {
-    engine.set_api_key(key).map_err(err)
+async fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<&'static str> {
+    let engine = engine.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.set_api_key(&key))
+        .await
+        .map_err(err)?
+        .map_err(err)
 }
 
 #[tauri::command]

@@ -45,6 +45,9 @@ pub fn set_api_key(key: &str) -> Result<()> {
 
 /// For display: `sk-…abcd`.
 pub fn masked(key: &str) -> String {
+    if key.chars().count() <= 7 {
+        return "••••".into();
+    }
     let tail: String = key
         .chars()
         .rev()
