@@ -31,6 +31,7 @@ export function App() {
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
   const [testing, setTesting] = useState(false);
   const [micError, setMicError] = useState("");
+  const [folderError, setFolderError] = useState("");
   const [notice, setNotice] = useState("");
   const timeout = useRef<number>(undefined);
   const writes = useRef(Promise.resolve());
@@ -75,9 +76,9 @@ export function App() {
   async function revealFolder(path: string) {
     try {
       await revealItemInDir(path);
+      setFolderError("");
     } catch (error) {
-      clearTimeout(timeout.current);
-      setNotice(`Couldn’t show folder. ${error}`);
+      setFolderError(`Couldn’t show folder. ${error}`);
     }
   }
 
@@ -190,6 +191,7 @@ export function App() {
         <button onClick={() => void revealFolder(status.data_dir)}>Show data folder</button>
         <small>Duma v{status.version}</small>
       </footer>
+      {folderError && <small className="error" role="alert">{folderError}</small>}
     </main>
   );
 }
