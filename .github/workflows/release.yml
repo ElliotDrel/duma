@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: write
     strategy:
-      # Both builds merge their entries into the same draft latest.json.
+      # Let the first build create the draft before the second looks it up.
       max-parallel: 1
       fail-fast: false
       matrix:
@@ -37,6 +37,14 @@ jobs:
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
 
       # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
+      - name: Refuse to overwrite a published version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name' > published.txt
+          if grep -Fxq "$GITHUB_REF_NAME" published.txt; then exit 1; fi
+
       - name: Install pinned Rust tools
         shell: bash
         run: |
@@ -87,6 +95,8 @@ jobs:
           releaseName: Duma ${{ github.ref_name }}
           releaseBody: See the commits since the last release.
           releaseDraft: true
+          # Generate the feed once from the final signatures, including on reruns.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
 
   publish:
@@ -102,13 +112,26 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" --json isDraft,assets > release.json
           jq -e '.isDraft and any(.assets[]; .name | endswith(".dmg"))' release.json
-          gh release download "$GITHUB_REF_NAME" --pattern latest.json
-          jq -e --arg tag "$GITHUB_REF_NAME" --slurpfile release release.json '
-            ("v" + .version == $tag) and
-            (.platforms as $p | all(["darwin-aarch64", "darwin-x86_64", "windows-x86_64"][];
-              $p[.] as $entry |
-              ($entry.signature | length > 0) and
-              ($entry.url | contains("/download/" + $tag + "/")) and
-              any($release[0].assets[]; .name as $name | $entry.url | endswith("/" + $name))
-            ))' latest.json
+          gh release download "$GITHUB_REF_NAME" --pattern '*.sig'
+          python3 - <<'PY' > latest.json
+          import base64, json, os, pathlib
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag[1:]
+          assets = {a["name"] for a in json.loads(pathlib.Path("release.json").read_text())["assets"]}
+
+          def package(suffix):
+              name, = [n for n in assets if n.endswith(suffix)]
+              signature = pathlib.Path(name + ".sig").read_text().strip()
+              comment = base64.b64decode(signature, validate=True).decode().splitlines()[2]
+              if "version:" + version not in comment.split("\t"):
+                  raise SystemExit(f"Missing or mismatched signed version for {name}")
+              return {"url": f"https://github.com/{os.environ['GH_REPO']}/releases/download/{tag}/{name}",
+                      "signature": signature}
+
+          mac = package(".app.tar.gz")
+          print(json.dumps({"version": version, "platforms": {
+              "darwin-aarch64": mac, "darwin-x86_64": mac, "windows-x86_64": package(".exe")
+          }}))
+          PY
+          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false
