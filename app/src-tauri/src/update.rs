@@ -12,12 +12,12 @@ const CHECK_INTERVAL: Duration = Duration::from_hours(4);
 // A stalled download must not prevent future checks.
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Blocks until the engine reports no dictation, spell check or paste in progress.
-fn wait_for_idle(engine: &Engine) -> std::io::Result<()> {
-    while engine.status().map_err(std::io::Error::other)?.busy {
+/// Blocks while a dictation, spell check or paste is in progress. An engine that no longer
+/// answers has nothing in progress, and an update is the way out of that state.
+fn wait_for_idle(engine: &Engine) {
+    while engine.status().is_ok_and(|status| status.busy) {
         thread::sleep(Duration::from_millis(500));
     }
-    Ok(())
 }
 
 pub(super) fn start(app: AppHandle) -> std::io::Result<()> {
@@ -45,11 +45,7 @@ fn check(app: &AppHandle) -> tauri_plugin_updater::Result<()> {
         let app = app.clone();
         builder.on_before_exit(move || {
             let engine = app.state::<Engine>();
-            // Returning from this callback launches the installer, even after an error.
-            while let Err(error) = wait_for_idle(&engine) {
-                engine.log_event("update_failed", json!({ "error": error.to_string() }));
-                thread::sleep(CHECK_INTERVAL);
-            }
+            wait_for_idle(&engine);
             engine.log_event("update_handoff", json!({}));
             app.cleanup_before_exit();
         })
@@ -62,10 +58,10 @@ fn check(app: &AppHandle) -> tauri_plugin_updater::Result<()> {
     engine.log_event("update_downloading", version.clone());
     let bytes = async_runtime::block_on(update.download(|_, _| {}, || {}))?;
     engine.log_event("update_downloaded", version.clone());
-    wait_for_idle(&engine)?;
+    wait_for_idle(&engine);
     engine.log_event("update_installing", version.clone());
     update.install(bytes)?;
     engine.log_event("update_installed", version);
-    wait_for_idle(&engine)?;
+    wait_for_idle(&engine);
     app.restart()
 }
