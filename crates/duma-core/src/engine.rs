@@ -74,6 +74,7 @@ enum Event {
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
     Account(Option<(String, String)>, oneshot::Sender<Result<()>>),
+    SettingsBlurred,
     ReserveRestart(Duration, mpsc::Sender<Option<OwnedRwLockWriteGuard<()>>>),
     Status(mpsc::Sender<Status>),
 }
@@ -306,13 +307,24 @@ impl Engine {
         rx.recv().context("Duma engine stopped before replying")
     }
 
-    /// Only the idle engine loop can grant this. Keep the guard through install and exit.
+    /// Give the webview time to send edits saved on blur, even between updater polls.
+    pub fn settings_blurred(&self) {
+        let _ = self.events.send(Event::SettingsBlurred);
+    }
+
+    /// Keep the guard through install and exit.
     /// Dropping it (including on installer failure) immediately allows work again.
     pub fn try_reserve_restart(
         &self,
         quiet: Duration,
     ) -> Result<Option<OwnedRwLockWriteGuard<()>>> {
-        self.request(|reply| Event::ReserveRestart(quiet, reply))
+        match self.request(|reply| Event::ReserveRestart(quiet, reply)) {
+            // A stopped engine cannot start jobs. Still protect independent Settings work.
+            Err(_) if self.events.is_closed() => {
+                Ok(Arc::clone(&self.activity).try_write_owned().ok())
+            }
+            result => result,
+        }
     }
 
     /// Settings operations can extend outside the event loop, e.g. waiting for the browser.
@@ -366,6 +378,11 @@ impl Engine {
     /// Records a shell event alongside runs.
     pub fn log_event(&self, event: &str, data: Value) {
         self.log.event(event, data);
+    }
+
+    /// Give the background writer a bounded chance to finish before installer exit.
+    pub fn flush_log(&self) {
+        self.log.flush();
     }
 }
 
@@ -440,7 +457,7 @@ impl State {
                 // During a job or account change we service commands but cannot exit.
                 let _ = reply.send(None);
             }
-            Event::Press(..) | Event::Release(..) => {}
+            Event::Press(..) | Event::Release(..) | Event::SettingsBlurred => {}
         }
     }
 
@@ -531,7 +548,10 @@ impl State {
                 continue;
             }
             let Event::Press(action, at) = event else {
-                let editing = matches!(event, Event::Configure(..) | Event::RecordShortcut(..));
+                let editing = matches!(
+                    event,
+                    Event::Configure(..) | Event::RecordShortcut(..) | Event::SettingsBlurred
+                );
                 self.command(event, &ports, Mode::Idle);
                 if editing {
                     quiet_since = Instant::now();

@@ -825,7 +825,7 @@ fn status_reports_busy_only_while_a_run_is_active() {
 #[test]
 fn restart_waits_for_a_quiet_engine_and_never_interrupts_work() {
     let rig = Rig::new();
-    let quiet = Duration::MAX;
+    let quiet = Duration::from_secs(10);
     assert!(rig.engine.try_reserve_restart(quiet).unwrap().is_none());
     rig.press(Action::Dictate);
     assert!(rig.reserve_restart().is_none());
@@ -873,6 +873,12 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
 fn restart_defers_to_settings_even_when_no_job_is_running() {
     let rig = Rig::new();
     let engine = &rig.engine;
+    engine.status().unwrap();
+    let quiet = Duration::from_millis(200);
+    std::thread::sleep(quiet);
+    assert!(engine.try_reserve_restart(quiet).unwrap().is_some());
+    engine.settings_blurred();
+    assert!(engine.try_reserve_restart(quiet).unwrap().is_none());
     let operation = engine.settings_activity().unwrap();
     assert!(rig.reserve_restart().is_none());
     drop(operation);
@@ -1249,7 +1255,7 @@ fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
 }
 
 #[test]
-fn commands_report_a_disconnected_engine() {
+fn disconnected_engine_refuses_commands_but_allows_restart_after_settings_finish() {
     let rig = Rig::new();
     let (events, rx) = unbounded_channel();
     drop(rx);
@@ -1258,7 +1264,20 @@ fn commands_report_a_disconnected_engine() {
         ..rig.engine
     };
     assert!(engine.status().is_err());
-    assert!(engine.try_reserve_restart(Duration::ZERO).is_err());
+    let operation = engine.settings_activity().unwrap();
+    assert!(
+        engine
+            .try_reserve_restart(Duration::ZERO)
+            .unwrap()
+            .is_none()
+    );
+    drop(operation);
+    assert!(
+        engine
+            .try_reserve_restart(Duration::ZERO)
+            .unwrap()
+            .is_some()
+    );
     assert!(engine.settings().is_err());
     assert!(engine.set_settings(Settings::default()).is_err());
 }

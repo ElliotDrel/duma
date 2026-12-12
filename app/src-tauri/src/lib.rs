@@ -267,6 +267,9 @@ pub fn run() -> tauri::Result<()> {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
+                window.state::<Engine>().settings_blurred();
+            }
             // Closing the main window keeps Duma running in the tray.
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"

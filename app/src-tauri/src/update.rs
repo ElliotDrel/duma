@@ -33,7 +33,8 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Box<dyn std::error:
     let engine = app.state::<Engine>();
     engine.log_event("update_checking", json!({}));
     // Updater 2.14.1 runs the default Windows cleanup *before* ShellExecuteW can fail.
-    // Keep the tray and windows intact on failure. On success the plugin exits directly.
+    // Keep the tray and windows intact on failure. On success the plugin exits directly,
+    // so Windows may briefly show a stale tray icon.
     let builder = app
         .updater_builder()
         .timeout(REQUEST_TIMEOUT)
@@ -57,13 +58,16 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Box<dyn std::error:
         // Some edits are only saved on blur. The engine also protects work outside the window.
         if !main.is_focused()?
             && let Some(reservation) = engine.try_reserve_restart(QUIET_PERIOD)?
+            && !main.is_focused()?
         {
             break reservation;
         }
         thread::sleep(Duration::from_secs(1));
     };
     engine.log_event("update_installing", version.clone());
+    engine.flush_log();
     update.install(bytes)?;
     engine.log_event("update_installed", version);
+    engine.flush_log();
     app.restart()
 }

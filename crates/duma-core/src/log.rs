@@ -17,7 +17,6 @@ pub const SCHEMA_VERSION: u32 = 3;
 
 enum WriteRequest {
     Line(Value),
-    #[cfg(test)]
     Flush(Sender<()>),
 }
 
@@ -41,7 +40,6 @@ impl EventLog {
             .spawn(move || {
                 for request in rx {
                     match request {
-                        #[cfg(test)]
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -70,13 +68,11 @@ impl EventLog {
     }
 
     /// Waits for preceding write attempts to finish. Each line closes its file.
-    #[cfg(test)]
     pub(crate) fn flush(&self) {
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(WriteRequest::Flush(tx))
-            .expect("log worker must live as long as the sender");
-        rx.recv().expect("log worker must acknowledge a flush");
+        if self.tx.send(WriteRequest::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+        }
     }
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.

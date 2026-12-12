@@ -79,6 +79,7 @@ jobs:
           image="$RUNNER_TEMP/Duma.dmg"
           mv ../target/release/bundle/dmg/*.dmg "$image"
           volume="$RUNNER_TEMP/duma-volume"
+          mkdir -p "$volume"
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
           trap 'hdiutil detach "$volume"' EXIT
           test "$(readlink "$volume/Applications")" = /Applications
