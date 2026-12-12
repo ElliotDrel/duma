@@ -43,7 +43,7 @@ fn request_accessibility() {
     duma_core::platform::request_accessibility();
 }
 
-pub fn show_main(app: &AppHandle) {
+fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();

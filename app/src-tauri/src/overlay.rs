@@ -8,7 +8,7 @@ use duma_core::engine::UiEvent;
 use duma_core::paths::Channel;
 use tauri::{AppHandle, Manager, WebviewUrl};
 
-pub const LABEL: &str = "overlay";
+const LABEL: &str = "overlay";
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
 const BOTTOM_MARGIN: f64 = 72.0;
@@ -158,7 +158,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 }
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
-pub fn on_event(app: &AppHandle, event: &UiEvent) {
+pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
         UiEvent::Listening { .. } | UiEvent::Working { .. } => show(app),
         UiEvent::Partial { .. } => {}
