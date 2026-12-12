@@ -1,0 +1,22 @@
+project_id = "duma"
+
+[remotes.production]
+project_id = "lppvkjxiuixbljckwyfg"
+
+[auth]
+additional_redirect_urls = ["http://127.0.0.1:53682/callback"]
+
+[auth.email]
+enabled = false
+
+[auth.external.google]
+enabled = true
+client_id = "env(GOOGLE_CLIENT_ID)"
+secret = "env(GOOGLE_CLIENT_SECRET)"
+
+# Check the bearer token with Auth in each handler so even 401s use Duma's JSON.
+[functions.token]
+verify_jwt = false
+
+[functions.polish]
+verify_jwt = false

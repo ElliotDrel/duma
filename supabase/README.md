@@ -1,0 +1,38 @@
+# Duma backend
+
+Google sign-in is configured for PKCE with `http://127.0.0.1:53682/callback`.
+A signed-in user can read their own `runs`, which is what paste last needs.
+`token` issues a transcription secret. `polish` saves the input before calling
+OpenAI, then saves the result or error. That second save is best effort: if it
+fails the user still gets the text and the row keeps no result.
+
+Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
+using the default publishable key. This happens in the handler so a failed
+check returns Duma's JSON error. Only database writes use the
+[default secret key](https://supabase.com/docs/guides/functions/secrets).
+
+## Offline checks
+
+Run from the repository root with Deno 2. Tests stub every HTTP request.
+
+```sh
+deno fmt --check supabase/functions
+deno lint supabase/functions
+deno test supabase/functions
+```
+
+## Deploy
+
+Register `https://lppvkjxiuixbljckwyfg.supabase.co/auth/v1/callback` on the
+[Google OAuth client](https://supabase.com/docs/guides/auth/social-sign-in/auth-google).
+Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the shell. Use a private
+file outside the repository containing only `OPENAI_API_KEY` for the secrets
+command. With [Supabase CLI v3](https://supabase.com/docs/reference/cli/supabase-db-push), run
+
+```sh
+supabase link lppvkjxiuixbljckwyfg
+supabase db push --remote
+supabase config push
+supabase secrets set --env-file "<path-to-private-file>"
+supabase functions deploy token polish --use-api
+```
