@@ -116,6 +116,7 @@ impl Desktop for Native {
             None => Vec::new(),
             Some(_) => bindings
                 .iter()
+                .filter(|(_, binding)| !binding.trim().is_empty())
                 .map(|(name, _)| (name.clone(), "the shortcut listener stopped".into()))
                 .collect(),
         }
