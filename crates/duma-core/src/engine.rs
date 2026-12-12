@@ -439,6 +439,7 @@ impl State {
         );
         let mut idle_since = None;
         let mut last: Option<String> = None;
+        let mut last_run = None;
         while let Some(event) = rx.recv().await {
             if startup == Startup::Smoke {
                 self.command(event, &ports, Mode::Idle);
@@ -446,6 +447,7 @@ impl State {
             }
             if let Event::Account(credentials, reply) = event {
                 last = None;
+                last_run = None;
                 retry_restore = false;
                 self.change_account(&ports, &mut rx, credentials, reply)
                     .await;
@@ -475,10 +477,13 @@ impl State {
             }
             self.bind(&ports, Mode::Active);
             let mut job = Job::new(at, &self, ports.clone());
+            if matches!(action, Action::Dictate | Action::SpellCheck) {
+                last_run = Some(job.id);
+            }
             let (stop, release) = oneshot::channel();
             let mut stop = (action == Action::Dictate).then_some(stop);
             let result = {
-                let work = job.prepare(action, release, last.as_deref());
+                let work = job.prepare(action, release, last.as_deref(), last_run);
                 tokio::pin!(work);
                 loop {
                     tokio::select! {

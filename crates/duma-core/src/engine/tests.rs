@@ -6,6 +6,7 @@ use duma_platform::{FieldState, Focus, InsertReport, PasteOutcome};
 use std::sync::Mutex;
 use std::time::Duration;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 #[derive(Default)]
 struct Listener {
@@ -26,7 +27,7 @@ struct World {
     refresh_error: Option<Error>,
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
-    newest: Option<Result<String, Error>>,
+    newest: Option<Result<(Uuid, String), Error>>,
     reads: usize,
     observed: usize,
     unverified: bool,
@@ -114,10 +115,13 @@ impl Backend for Fake {
                 }
                 Ok(json!({"text":w.answer, "model":"server-model"}))
             }
-            "/rest/v1/runs?select=output&output=not.is.null&order=created_at.desc&limit=1" => {
+            "/rest/v1/runs?select=id,output&output=not.is.null&order=created_at.desc&limit=1" => {
                 assert!(body.is_none());
                 match w.newest.clone() {
-                    Some(result) => Ok(json!([{"output":result?}])),
+                    Some(result) => {
+                        let (id, output) = result?;
+                        Ok(json!([{"id":id, "output":output}]))
+                    }
                     None => Ok(json!([])),
                 }
             }
@@ -330,6 +334,21 @@ fn spell_check_replaces_selection() {
     assert_eq!(w.selection.len(), 0);
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.requests[0]["mode"], "spellcheck");
+    assert_eq!(w.requests[0]["context"], json!({"app_name":"Editor"}));
+}
+
+#[test]
+fn spell_check_rejects_only_selections_over_the_character_limit() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "é".repeat(20_001);
+    rig.press(Action::SpellCheck);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text == "That selection is too long to spell check.")
+    );
+    assert!(rig.fake.world().requests.is_empty());
+    rig.fake.world().selection.pop();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
 }
 
 #[test]
@@ -610,17 +629,62 @@ async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
 }
 
 #[test]
-fn paste_last_prefers_cloud_and_recovers_offline() {
+fn paste_last_keeps_local_cleanup_after_failed_polish_and_offline() {
     let rig = Rig::new();
+    rig.fake.world().model_error = Some(Error::Other);
+    let older = Uuid::now_v7();
     rig.dictate();
-    for (response, expected) in [
-        (Err(Error::Offline), "Hello, world!"),
-        (Ok("cloud".into()), "cloud"),
-    ] {
+    let pasted = rig.fake.world().pastes[0].1.clone();
+    for response in [Ok((older, "old".into())), Err(Error::Offline)] {
         rig.fake.world().newest = Some(response);
         rig.press(Action::PasteLast);
-        assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == expected));
+        assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == pasted));
     }
+}
+
+#[test]
+fn paste_last_ignores_same_run_after_unchanged_spell_check() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().selection = "unchanged".into();
+    rig.fake.world().answer = "unchanged".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Message {
+            level: Level::Info,
+            ..
+        }
+    ));
+    let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
+    rig.fake.world().newest = Some(Ok((id, "unchanged".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "Hello, world!"));
+}
+
+#[test]
+fn paste_last_uses_newer_cloud_run() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "cloud".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "cloud"));
+}
+
+#[test]
+fn paste_last_uses_cloud_after_restart() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "previous session".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "previous session"));
+}
+
+#[test]
+fn paste_last_strips_cloud_wrapper() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "<text>clean</text>".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "clean"));
 }
 
 #[test]

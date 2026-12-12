@@ -80,7 +80,7 @@ pub(super) enum Ready {
 pub(super) struct Job<P> {
     ports: P,
     snapshot: State,
-    id: Uuid,
+    pub(super) id: Uuid,
     at: Instant,
     started_at: String,
     timings: BTreeMap<&'static str, u128>,
@@ -187,6 +187,7 @@ impl<P: Ports> Job<P> {
         action: Action,
         release: oneshot::Receiver<Option<Instant>>,
         last: Option<&str>,
+        last_run: Option<Uuid>,
     ) -> Result<Ready> {
         if self.snapshot.session.email().is_none() {
             (self.snapshot.ui)(UiEvent::ShowSettings);
@@ -196,10 +197,12 @@ impl<P: Ports> Job<P> {
             self.stage = Stage::LastResult;
             let newest = self.snapshot.session.newest(self.ports.backend()).await;
             let text = match newest {
-                Ok(Some(text)) => return Ok(Ready::Paste(text, None)),
+                Ok(Some((id, text))) if last.is_none() || Some(id) > last_run => {
+                    return Ok(Ready::Paste(text, None));
+                }
                 _ if let Some(text) = last => text,
                 Err(error) => bail!(error.message("Nothing to paste yet.")),
-                Ok(None) => bail!("Nothing to paste yet."),
+                Ok(_) => bail!("Nothing to paste yet."),
             };
             return Ok(Ready::Paste(text.to_owned(), None));
         }
@@ -214,6 +217,10 @@ impl<P: Ports> Job<P> {
         self.ports.read(&mut focus);
         self.note_focus(&focus);
         let source = self.selection(&mut focus)?;
+        ensure!(
+            source.chars().count() <= 20_000,
+            "That selection is too long to spell check."
+        );
         self.stage = Stage::SpellCheck;
         self.working("Spell check");
         let output = self.polish("spellcheck", &source, &focus, None).await?;
@@ -343,13 +350,17 @@ impl<P: Ports> Job<P> {
                 .as_ref()
                 .map(|text| text.chars().take(max).collect::<String>())
         };
-        let mut context = json!({
-            "app_name": clip(&focus.app.app_name, config::APP_NAME_CHARS),
-            "window_title": clip(&focus.app.window_title, config::WINDOW_TITLE_CHARS),
-            "before_cursor": before,
-        });
-        if let Some(fields) = context.as_object_mut() {
-            fields.retain(|_, value| !value.is_null());
+        let mut context = json!({});
+        if let Some(name) = clip(&focus.app.app_name, config::APP_NAME_CHARS) {
+            context["app_name"] = json!(name);
+        }
+        if mode == "dictate" {
+            if let Some(title) = clip(&focus.app.window_title, config::WINDOW_TITLE_CHARS) {
+                context["window_title"] = json!(title);
+            }
+            if let Some(before) = before {
+                context["before_cursor"] = json!(before);
+            }
         }
         self.mark("polish_sent");
         let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});

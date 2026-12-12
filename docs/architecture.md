@@ -8,7 +8,7 @@ Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the c
 
 1. **Dictate:** hold the hotkey, speak, release. Duma records, transcribes, polishes, and pastes the text at the cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
-3. **Paste last:** press the hotkey to paste your most recent result, from any PC signed into your account.
+3. **Paste last** repeats exactly what Duma last pasted here unless another signed-in computer has a newer result.
 
 Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit watch.
 
@@ -32,9 +32,9 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
 5. Duma checks the result and pastes it at the cursor. If polish fails or the guard rejects the output, it applies simple local cleanup to the spoken words and pastes those.
 
-**Spell check.** Duma sends the selection to `polish` with mode `spellcheck`. It replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
+**Spell check.** Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
 
-**Paste last.** Duma requests the newest non-null output from the signed-in user’s runs. On failure or an empty result, it uses this computer’s last result in memory. Changing accounts clears that copy.
+**Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags and uses that output if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
 There is no local database and no sync. The app reads the cloud on demand.
 

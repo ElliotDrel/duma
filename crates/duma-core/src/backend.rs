@@ -23,7 +23,8 @@ const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const LOGOUT: &str = "/auth/v1/logout";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
-const NEWEST: &str = "/rest/v1/runs?select=output&output=not.is.null&order=created_at.desc&limit=1";
+const NEWEST: &str =
+    "/rest/v1/runs?select=id,output&output=not.is.null&order=created_at.desc&limit=1";
 const MARGIN: i64 = 60;
 
 fn challenge(verifier: &str) -> String {
@@ -155,7 +156,7 @@ impl Http {
         Ok(Self {
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(35))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             url: url.trim_end_matches('/').into(),
@@ -389,13 +390,16 @@ impl Session {
     pub(crate) async fn newest(
         self: &Arc<Self>,
         backend: &impl Backend,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<(uuid::Uuid, String)>, Error> {
         let access = self.credential(backend, Credential::Access).await?;
         let rows = backend.send(NEWEST, Some(&access), None).await?;
-        Ok(rows[0]["output"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned))
+        let Some(output) = rows[0]["output"].as_str() else {
+            return Ok(None);
+        };
+        let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
+            .map_err(|_| Error::Other)?;
+        let text = crate::text::strip_wrapping(output);
+        Ok((!text.trim().is_empty()).then_some((id, text)))
     }
 }
 
