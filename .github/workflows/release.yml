@@ -1,20 +1,23 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching `version` in the root Cargo.toml) to build installers for macOS and
-# Windows, publish them as a GitHub Release, and update `latest.json`, which installed apps poll to
-# auto-update. Updater artifacts are always signed with TAURI_SIGNING_PRIVATE_KEY. OS code signing
-# switches on by itself once the matching secrets exist; until then builds are unsigned.
-
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
+    permissions:
+      contents: write
     strategy:
+      # Both builds merge their entries into the same draft latest.json.
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -30,6 +33,7 @@ jobs:
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
 
       # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
@@ -72,7 +76,7 @@ jobs:
           fi
       # Windows signing (Azure Artifact Signing) is added here once Elliot's account exists.
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -82,5 +86,29 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Duma ${{ github.ref_name }}
           releaseBody: See the commits since the last release.
-          releaseDraft: false
+          releaseDraft: true
           args: ${{ matrix.args }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish only a complete update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json isDraft,assets > release.json
+          jq -e '.isDraft and any(.assets[]; .name | endswith(".dmg"))' release.json
+          gh release download "$GITHUB_REF_NAME" --pattern latest.json
+          jq -e --arg tag "$GITHUB_REF_NAME" --slurpfile release release.json '
+            ("v" + .version == $tag) and
+            (.platforms as $p | all(["darwin-aarch64", "darwin-x86_64", "windows-x86_64"][];
+              $p[.] as $entry |
+              ($entry.signature | length > 0) and
+              ($entry.url | contains("/download/" + $tag + "/")) and
+              any($release[0].assets[]; .name as $name | $entry.url | endswith("/" + $name))
+            ))' latest.json
+          gh release edit "$GITHUB_REF_NAME" --draft=false

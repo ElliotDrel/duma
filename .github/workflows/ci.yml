@@ -4,9 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -66,3 +67,23 @@ jobs:
         env:
           DUMA_DATA_DIR: ${{ runner.temp }}/duma-startup-smoke
         run: ./target/debug/duma --startup-smoke
+
+      - name: Package and smoke-test the Mac app
+        if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
+        working-directory: app
+        timeout-minutes: 30
+        env:
+          DUMA_DATA_DIR: ${{ runner.temp }}/duma-bundle-smoke
+        run: |
+          pnpm tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+          cd ../target/release/bundle/macos
+          codesign --verify --strict Duma.app
+          ./Duma.app/Contents/MacOS/duma --startup-smoke
+          ditto -c -k --keepParent Duma.app "$RUNNER_TEMP/Duma.zip"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
+        with:
+          name: Duma-mac-${{ github.sha }}
+          path: ${{ runner.temp }}/Duma.zip
+          if-no-files-found: error
+          retention-days: 7
