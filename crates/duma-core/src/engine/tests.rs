@@ -44,6 +44,7 @@ struct World {
     pastes: Vec<(String, String)>,
     answer: String,
     microphone_error: Option<String>,
+    samples: Option<Vec<f32>>,
     model_error: Option<Error>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
@@ -163,15 +164,20 @@ impl Ports for Fake {
         if let Some(error) = self.world().microphone_error.clone() {
             anyhow::bail!(error);
         }
+        let samples = self
+            .world()
+            .samples
+            .take()
+            .unwrap_or_else(|| vec![0.2, 0.4]);
         Ok(Box::new(move || {
-            let _ = chunks.send(vec![1, 2]);
-            Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
+            let _ = chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
+            Ok((samples, json!({"device_name":"fake"})))
         }))
     }
 
     async fn live(&self, secret: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
-        assert_eq!(audio.recv().await, Some(vec![1, 2]));
+        audio.recv().await.expect("recorded chunk");
         self.pause(Block::Live).await;
         self.world().live.clone()
     }
@@ -510,6 +516,53 @@ fn service_errors_give_recovery_steps() {
         rig.fake.world().model_error = Some(error);
         rig.press(Action::SpellCheck);
         assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice)));
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn only_stream_after_signal_and_preserve_pauses() {
+    for signal in [false, true] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(vec![0; 160_256]).unwrap();
+        if signal {
+            tx.send(vec![-1, 0]).unwrap();
+            tx.send(vec![0; 1200]).unwrap();
+        }
+        drop(tx);
+        let mut sent = Vec::new();
+        assert_eq!(
+            ports::stream_audio(rx, |chunk| {
+                sent.extend_from_slice(chunk);
+                true
+            })
+            .await,
+            signal
+        );
+        if signal {
+            assert_eq!(sent, [vec![0; 2400], vec![-1, 0], vec![0; 1200]].concat());
+        } else {
+            assert_eq!(sent.len(), 0);
+        }
+    }
+}
+
+#[test]
+fn missing_or_silent_audio_fails_before_polish_even_with_a_fake_transcript() {
+    for (samples, advice) in [
+        (vec![], "No audio arrived"),
+        (vec![0.0; 67_840], "Check mute"),
+        (vec![0.000_001; 1200], "Check mute"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().samples = Some(samples);
+        assert!(
+            matches!(rig.dictate(), UiEvent::Message { level: Level::Error, text } if text.contains(advice))
+        );
+        let runs = rig.runs();
+        assert_eq!(runs[0]["run"]["outcome"]["stage"], "microphone");
+        assert!(runs[0]["evidence"]["transcript"].is_null());
+        assert_eq!(rig.fake.world().requests.len(), 0);
         assert_eq!(rig.fake.world().pastes.len(), 0);
     }
 }

@@ -275,6 +275,12 @@ impl<P: Ports> Job<P> {
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
         self.timings
             .insert("key_released", at.duration_since(self.at).as_millis());
+        ensure!(!samples.is_empty(), "no input received");
+        ensure!(
+            transcribe::pcm16(&samples).any(|s| s != 0),
+            "microphone silent ({} zero PCM16 samples)",
+            samples.len()
+        );
         self.stage = Stage::Transcription;
         self.working("Transcribing");
         let failure = "Transcription failed, so try again.";
@@ -440,7 +446,7 @@ fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
     };
     let mut cursor = std::io::Cursor::new(Vec::new());
     let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
-    for sample in transcribe::to_pcm16(samples) {
+    for sample in transcribe::pcm16(samples) {
         writer.write_sample(sample)?;
     }
     writer.finalize()?;
