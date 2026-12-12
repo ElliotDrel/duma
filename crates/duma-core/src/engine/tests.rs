@@ -1170,7 +1170,7 @@ fn commands_report_a_disconnected_engine() {
     drop(rx);
     let engine = Engine {
         events,
-        log: rig.engine.log,
+        ..rig.engine
     };
     assert!(engine.status().is_err());
     assert!(engine.settings().is_err());
@@ -1183,7 +1183,7 @@ fn accepted_command_reports_a_lost_reply() {
     let (events, mut rx) = unbounded_channel();
     let engine = Engine {
         events,
-        log: rig.engine.log,
+        ..rig.engine
     };
     let worker = std::thread::spawn(move || drop(rx.blocking_recv().unwrap()));
     assert!(

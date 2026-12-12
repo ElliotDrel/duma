@@ -219,27 +219,31 @@ function LoginToggle({ onSaved }: { onSaved: () => void }) {
 
 function Account({ status, refresh }: { status: Status; refresh: () => Promise<void> }) {
   const { signed_in, email, busy } = status;
+  const attempt = useRef(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
   async function changeAccount() {
+    const current = ++attempt.current;
     setPending(true);
     setError("");
     try {
       await (signed_in ? api.signOut() : api.signIn());
     } catch (reason) {
-      setError(String(reason));
+      if (current === attempt.current) setError(String(reason));
     } finally {
-      await refresh();
-      setPending(false);
+      if (current === attempt.current) {
+        await refresh();
+        if (current === attempt.current) setPending(false);
+      }
     }
   }
 
   return (
     <div className="row">
       {email && <span>{email}</span>}
-      <button disabled={busy || pending} onClick={changeAccount}>
-        {signed_in ? "Sign out" : "Sign in with Google"}
+      <button disabled={busy || (signed_in && pending)} onClick={changeAccount}>
+        {signed_in ? "Sign out" : pending ? "Try again" : "Sign in with Google"}
       </button>
       {pending && <small role="status">{signed_in ? "Signing out…" : "Finish signing in in your browser."}</small>}
       {error && <small className="error" role="alert">{error}</small>}

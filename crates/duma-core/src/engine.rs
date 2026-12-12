@@ -182,6 +182,7 @@ pub fn microphone_message(error: &str) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct Engine {
     events: UnboundedSender<Event>,
+    sign_in: Arc<backend::SignIn>,
     log: EventLog,
 }
 
@@ -284,7 +285,11 @@ impl Engine {
         std::thread::Builder::new()
             .name("duma-engine".into())
             .spawn(move || rt.block_on(state.run(rx, ports, startup)))?;
-        Ok(Self { events, log })
+        Ok(Self {
+            events,
+            log,
+            sign_in: Arc::default(),
+        })
     }
 
     fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> Result<T> {
@@ -305,7 +310,10 @@ impl Engine {
     }
     /// The verifier and one-time code stay in Rust.
     pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
-        self.account(Some(backend::google(open).await?)).await
+        if let Some(credentials) = self.sign_in.google("127.0.0.1:53682", open).await? {
+            self.account(Some(credentials)).await?;
+        }
+        Ok(())
     }
 
     pub async fn sign_out(&self) -> Result<()> {

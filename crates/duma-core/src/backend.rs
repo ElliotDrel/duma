@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::{config, secrets};
 
@@ -31,7 +31,32 @@ fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()))
 }
 
-pub(crate) async fn google(
+#[derive(Debug, Default)]
+pub(crate) struct SignIn {
+    cancel: Mutex<Option<oneshot::Sender<()>>>,
+    port: Mutex<()>,
+}
+
+impl SignIn {
+    pub(crate) async fn google(
+        &self,
+        address: &str,
+        open: impl FnOnce(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let (cancel, cancelled) = oneshot::channel();
+        // Dropping the previous sender cancels its wait. Let its listener drop before binding.
+        *self.cancel.lock().await = Some(cancel);
+        let _port = self.port.lock().await;
+        tokio::select! {
+            biased;
+            _ = cancelled => Ok(None),
+            result = authorize(address, open) => result.map(Some),
+        }
+    }
+}
+
+async fn authorize(
+    address: &str,
     open: impl FnOnce(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<(String, String)> {
     let mut bytes = [0; 32];
@@ -40,11 +65,11 @@ pub(crate) async fn google(
         .map_err(|_| anyhow::anyhow!("Couldn’t start sign-in."))?;
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
     let url = format!(
-        "{}/auth/v1/authorize?provider=google&redirect_to=http://127.0.0.1:53682/callback&code_challenge={}&code_challenge_method=s256",
+        "{}/auth/v1/authorize?provider=google&redirect_to=http://{address}/callback&code_challenge={}&code_challenge_method=s256",
         config::URL,
         challenge(&verifier)
     );
-    let listener = bind("127.0.0.1:53682").await?;
+    let listener = bind(address).await?;
     open(&url).context("Couldn’t open your browser. Try signing in again.")?;
     Ok((receive(listener, Duration::from_mins(5)).await?, verifier))
 }
@@ -450,6 +475,45 @@ mod tests {
             challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[tokio::test]
+    async fn retry_sign_in_rebinds_while_the_first_attempt_is_waiting() {
+        let address = bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let sign_in = SignIn::default();
+        let (opened, waiting) = oneshot::channel();
+        let first = sign_in.google(&address, |_| {
+            opened.send(()).unwrap();
+            Ok(())
+        });
+        let retry = async {
+            waiting.await.unwrap();
+            let (opened, waiting) = oneshot::channel();
+            let second = sign_in.google(&address, |_| {
+                opened.send(()).unwrap();
+                Ok(())
+            });
+            let browser = async {
+                waiting.await.unwrap();
+                let mut socket = TcpStream::connect(&address).await.unwrap();
+                socket
+                    .write_all(b"GET /callback?code=retry HTTP/1.1\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(second, browser).0
+        };
+        let (first, second) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(first, retry) })
+                .await
+                .unwrap();
+        assert!(first.unwrap().is_none());
+        assert_eq!(second.unwrap().unwrap().0, "retry");
     }
 
     #[tokio::test]
