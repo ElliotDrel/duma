@@ -145,6 +145,5 @@ impl Recording {
 /// Lists available input device names.
 pub fn input_devices() -> Vec<String> {
     handy_recorder::list_input_devices()
-        .map(|devices| devices.into_iter().map(|d| d.name).collect())
-        .unwrap_or_default()
+        .map_or_default(|devices| devices.into_iter().map(|d| d.name).collect())
 }

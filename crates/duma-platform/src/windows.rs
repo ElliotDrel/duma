@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
@@ -119,9 +119,6 @@ pub(crate) fn focus() -> Focus {
     };
     let local = LocalField(element);
     focus.info = local.info();
-    if !focus.info.is_secure {
-        focus.state = local.read().unwrap_or_default();
-    }
     if let (Ok(element), Ok(automation)) = (
         AgileReference::new(&local.0),
         AgileReference::new(&automation),
@@ -482,7 +479,7 @@ pub(crate) fn send_shortcut(letter: char) -> Result<()> {
 /// Formats whose ownership contract cannot safely be reproduced from copied bytes.
 fn is_handle_format(format: u32) -> bool {
     matches!(format, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E)
-        || (0x200..=0x2FF).contains(&format)
+        || (0x200..=0x3FF).contains(&format)
 }
 
 // Use a window owned by this thread for writes. OpenClipboard(NULL) makes EmptyClipboard
@@ -566,7 +563,6 @@ impl ClipboardSnapshot {
         let started = Instant::now();
         let mut total = 0usize;
         let mut formats = Vec::new();
-        let mut needs_dib = false;
         let mut format = 0;
         loop {
             if started.elapsed() > CAPTURE_TIME_BUDGET || total > CAPTURE_BYTE_BUDGET {
@@ -584,27 +580,26 @@ impl ClipboardSnapshot {
                     .context("enumerating clipboard formats")?;
                 break;
             }
+            // A format that cannot be copied as bytes (metafiles from Office, bitmaps Windows
+            // re-creates from the DIB, private formats) is left out of the backup. Refusing to
+            // paste whenever one is present would break dictation after any copy from Excel.
             if is_handle_format(format) {
-                if matches!(format, 2 | 9) {
-                    // Windows can synthesize CF_BITMAP and CF_PALETTE from CF_DIB/CF_DIBV5.
-                    needs_dib = true;
-                    continue;
-                }
-                bail!("clipboard format {format} cannot be backed up safely");
+                continue;
             }
             // SAFETY: The clipboard is open and format was returned by EnumClipboardFormats.
-            let handle = unsafe { GetClipboardData(format) }.context("reading clipboard data")?;
+            let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+                continue;
+            };
             // SAFETY: Handle formats were excluded and the clipboard stays open during the read.
-            let bytes = unsafe { global_bytes(handle, CAPTURE_BYTE_BUDGET - total) }
-                .ok_or_else(|| anyhow!("clipboard format {format} could not be backed up"))?;
+            let copied = unsafe { global_bytes(handle, CAPTURE_BYTE_BUDGET - total) }?;
+            let Some(bytes) = copied else {
+                continue;
+            };
             if started.elapsed() > CAPTURE_TIME_BUDGET {
                 bail!("clipboard took too long to back up");
             }
             total += bytes.len();
             formats.push((format, bytes));
-        }
-        if needs_dib && !formats.iter().any(|(format, _)| matches!(format, 8 | 17)) {
-            bail!("clipboard bitmap or palette has no device-independent backup");
         }
         Ok(Self {
             formats,
@@ -669,23 +664,23 @@ fn publish_formats(formats: Vec<(u32, ClipboardMemory)>) -> Result<()> {
 }
 
 /// The handle must be a clipboard HGLOBAL and the clipboard must stay open for the read.
-unsafe fn global_bytes(handle: HANDLE, limit: usize) -> Option<Vec<u8>> {
+unsafe fn global_bytes(handle: HANDLE, limit: usize) -> Result<Option<Vec<u8>>> {
     let global = HGLOBAL(handle.0);
     // SAFETY: The caller guarantees a live HGLOBAL while the clipboard is open.
     let size = unsafe { GlobalSize(global) };
     if size > limit || size > isize::MAX.unsigned_abs() {
-        return None;
+        bail!("clipboard too large to back up");
     }
     // SAFETY: global is the same live HGLOBAL and the clipboard still owns it.
     let pointer = unsafe { GlobalLock(global) };
     if pointer.is_null() {
-        return None;
+        return Ok(None);
     }
     // SAFETY: The locked allocation is readable for size bytes and size fits isize.
     let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec();
     // SAFETY: This balances the successful lock after copying the bytes.
     let _ = unsafe { GlobalUnlock(global) };
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 struct ClipboardMemory(HGLOBAL);
@@ -733,7 +728,7 @@ pub(crate) fn clipboard_text() -> Option<String> {
     // SAFETY: The guard keeps the clipboard open and CF_UNICODETEXT uses an HGLOBAL.
     let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
     // SAFETY: handle is the CF_UNICODETEXT HGLOBAL and the open guard is still held.
-    let bytes = unsafe { global_bytes(handle, usize::MAX) }?;
+    let bytes = unsafe { global_bytes(handle, usize::MAX) }.ok()??;
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
         .0

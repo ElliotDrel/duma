@@ -39,6 +39,7 @@ export function App() {
     try {
       await api.saveSettings(next);
       setSettings(next);
+      setStatus((current) => current && { ...current, settings_warning: null });
       setToast("Saved");
     } catch (error) {
       setToast(String(error));
@@ -171,6 +172,7 @@ function SettingsPage({
   return (
     <section className="page">
       <h1>Settings</h1>
+      {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
 
       <h2>OpenAI</h2>
       <div className="card">

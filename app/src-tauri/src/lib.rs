@@ -91,11 +91,8 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
         }
         log::error!("creating the overlay failed: {error}");
     }
-    let activity = Arc::new(update::Activity::default());
-    let ui_activity = Arc::clone(&activity);
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
-        ui_activity.on_event(&event);
         if !smoke {
             overlay::on_event(&ui_handle, &event);
             let _ = ui_handle.emit("duma://ui", &event);
@@ -120,11 +117,14 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
     if smoke {
         return Ok(());
     }
-    if status.api_key.is_none() || !status.accessibility_trusted {
+    if status.api_key.is_none()
+        || !status.accessibility_trusted
+        || status.settings_warning.is_some()
+    {
         show_main(&handle);
     }
     if Channel::current() == Channel::Prod {
-        update::start(handle, activity)?;
+        update::start(handle)?;
     }
     Ok(())
 }

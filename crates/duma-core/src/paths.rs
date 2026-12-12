@@ -132,7 +132,7 @@ mod tests {
                 hotkeys: channel.hotkeys(),
                 ..Settings::default()
             };
-            for (_, shortcut) in settings.bindings(true) {
+            for (_, shortcut) in settings.hotkeys.bindings(crate::engine::Mode::Active) {
                 assert!(
                     shortcuts.insert(shortcut.clone()),
                     "duplicate shortcut {shortcut}"

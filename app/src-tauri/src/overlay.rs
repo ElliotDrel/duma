@@ -160,8 +160,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
-        UiEvent::Listening { .. } | UiEvent::Working { .. } => show(app),
-        UiEvent::Partial { .. } => {}
+        UiEvent::Listening | UiEvent::Working { .. } => show(app),
         UiEvent::Done { .. } => hide_after(app, Duration::from_millis(900)),
         UiEvent::Message { .. } => {
             show(app);
