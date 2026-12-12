@@ -18,11 +18,10 @@ export type Status = {
 };
 
 export type UiEvent =
-  | { type: "listening"; action: string }
-  | { type: "partial"; text: string }
+  | { type: "listening" }
   | { type: "working"; label: string }
-  | { type: "done"; action: string; text: string; ms: number }
-  | { type: "message"; level: string; text: string }
+  | { type: "done"; text: string; ms: number }
+  | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
 export const api = {

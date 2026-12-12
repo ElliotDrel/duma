@@ -13,10 +13,8 @@ function reduce(view: View | null, event: UiEvent): View | null {
         label: "Listening",
         text: "",
       };
-    case "partial":
-      return view ? { ...view, text: event.text } : view;
     case "working":
-      return { tone: "work", label: event.label, text: view?.text ?? "" };
+      return { tone: "work", label: event.label, text: "" };
     case "done":
       return { tone: "done", label: `Done · ${(event.ms / 1000).toFixed(1)} s`, text: event.text };
     case "message":

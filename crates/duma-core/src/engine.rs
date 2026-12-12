@@ -52,25 +52,20 @@ const TERMINALS: &[&str] = &[
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
-    Listening {
-        action: String,
-    },
-    Partial {
-        text: String,
-    },
-    Working {
-        label: String,
-    },
-    Done {
-        action: String,
-        text: String,
-        ms: u64,
-    },
-    Message {
-        level: String,
-        text: String,
-    },
+    Listening,
+    Working { label: String },
+    Done { text: String, ms: u64 },
+    Message { level: Level, text: String },
     Idle,
+}
+
+/// Severity of a user-facing message.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
 }
 
 pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
@@ -221,7 +216,7 @@ impl Engine {
                     .log
                     .event("hotkeys_unavailable", json!({ "error": error.to_string() }));
                 inner.message(
-                    "error",
+                    Level::Error,
                     &format!("Global shortcuts are unavailable: {error}"),
                 );
             }
@@ -251,7 +246,7 @@ impl Engine {
                     .event("hotkeys_failed", json!({ "failed": failed }));
                 let names: Vec<String> = failed.iter().map(|(n, e)| format!("{n} ({e})")).collect();
                 self.inner.message(
-                    "warning",
+                    Level::Warning,
                     &format!(
                         "Some shortcuts could not be registered: {}",
                         names.join(", ")
@@ -323,7 +318,10 @@ impl Engine {
         let action = "dictate";
         let mut run = Run::new(action, &event.name, event.at);
         let Some(api_key) = inner.api_key.read().unwrap().clone() else {
-            inner.message("error", "Add your OpenAI API key in Duma's settings first.");
+            inner.message(
+                Level::Error,
+                "Add your OpenAI API key in Duma's settings first.",
+            );
             inner.log.event(
                 "run_blocked",
                 json!({ "reason": "no_api_key", "action": action }),
@@ -343,7 +341,10 @@ impl Engine {
         ) {
             Ok(mic) => mic,
             Err(error) => {
-                inner.message("error", &format!("Couldn't open the microphone: {error}"));
+                inner.message(
+                    Level::Error,
+                    &format!("Couldn't open the microphone: {error}"),
+                );
                 inner.log.event("run_failed", json!({ "run_id": run.run_id, "stage": "microphone", "error": error.to_string() }));
                 return State::Idle;
             }
@@ -355,19 +356,13 @@ impl Engine {
 
         // Open the socket while the user talks; audio queues until it is ready.
         let config = TranscribeConfig::default();
-        let ui = inner.ui.clone();
         let key = api_key.clone();
         let transcript = inner.rt.spawn(async move {
             let connection = match Connection::open(&key, &config).await {
                 Ok(connection) => connection,
                 Err(record) => return record,
             };
-            let partial = Arc::new(Mutex::new(String::new()));
-            let session = connection.start(Box::new(move |delta| {
-                let mut text = partial.lock().unwrap();
-                text.push_str(delta);
-                ui(UiEvent::Partial { text: text.clone() });
-            }));
+            let session = connection.start();
             while let Some(chunk) = audio_rx.recv().await {
                 if !session.send_audio(&chunk) {
                     break;
@@ -381,9 +376,7 @@ impl Engine {
             .spawn(async move { client.warm(&api_key, config::POLISH.model).await });
 
         self.rebind(true);
-        inner.ui(UiEvent::Listening {
-            action: action.into(),
-        });
+        inner.ui(UiEvent::Listening);
         State::Recording(Box::new(Recording {
             key: event.name,
             pressed_at: event.at,
@@ -421,7 +414,7 @@ impl Engine {
                 run.error = Some(format!("microphone: {error}"));
                 self.inner.log_run(&run);
                 self.inner
-                    .message("error", &format!("Recording failed: {error}"));
+                    .message(Level::Error, &format!("Recording failed: {error}"));
                 self.rebind(false);
                 return State::Idle;
             }
@@ -451,7 +444,7 @@ impl Engine {
     /// Runs a job, reports failures, and always returns the engine to idle.
     fn run_job(&self, job: impl FnOnce(&Engine) -> Result<()>) {
         if let Err(error) = job(self) {
-            self.inner.message("error", &error.to_string());
+            self.inner.message(Level::Error, &error.to_string());
         }
         let _ = self.events.send(HotkeyEvent {
             name: JOB_DONE.into(),
@@ -537,7 +530,7 @@ impl Engine {
             } else {
                 "Didn't catch anything."
             };
-            inner.message("info", message);
+            inner.message(Level::Info, message);
             return Ok(());
         }
         run.spoken_text = Some(spoken.clone());
@@ -560,7 +553,6 @@ impl Engine {
         self.inner.log_run(&run);
         if result.is_ok() && run.inserted {
             self.inner.ui(UiEvent::Done {
-                action: run.action.clone(),
                 text: run.output_text.clone().unwrap_or_default(),
                 ms: run.elapsed_ms(),
             });
@@ -735,7 +727,7 @@ impl Engine {
         run.output_text = Some(output.clone());
         if output == source {
             self.inner
-                .message("info", "Spell check: no changes needed.");
+                .message(Level::Info, "Spell check: no changes needed.");
             return Ok(());
         }
         self.deliver(run, focus, &target, &output)?;
@@ -834,9 +826,9 @@ impl Inner {
         (self.ui)(event);
     }
 
-    fn message(&self, level: &str, text: &str) {
+    fn message(&self, level: Level, text: &str) {
         self.ui(UiEvent::Message {
-            level: level.into(),
+            level,
             text: text.into(),
         });
     }

@@ -41,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|t| anyhow::anyhow!("open failed: {:?}", t.error))?;
         let open_ms = t.elapsed().as_millis();
 
-        let session = connection.start(Box::new(|_| {}));
+        let session = connection.start();
         let chunk = SAMPLE_RATE as usize * CHUNK_MS / 1000;
         for part in samples.chunks(chunk) {
             session.send_audio(part);

@@ -122,13 +122,13 @@ impl Connection {
         }
     }
 
-    /// Starts streaming. `on_delta` receives partial text as it arrives.
-    pub fn start(self, on_delta: Box<dyn Fn(&str) + Send>) -> LiveSession {
+    /// Starts streaming. Deltas remain local to the session log.
+    pub fn start(self) -> LiveSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
             let mut record = self.record;
-            if let Err(error) = run(self.ws, rx, on_delta, &mut record, self.started).await {
+            if let Err(error) = run(self.ws, rx, &mut record, self.started).await {
                 record.error.get_or_insert(error.to_string());
             }
             if record.text.is_empty() && record.error.is_some() {
@@ -304,7 +304,6 @@ async fn send(
 async fn run(
     ws: Ws,
     mut rx: mpsc::UnboundedReceiver<Command>,
-    on_delta: Box<dyn Fn(&str) + Send>,
     out: &mut Transcript,
     started: Instant,
 ) -> Result<()> {
@@ -355,7 +354,6 @@ async fn run(
                         let delta = event["delta"].as_str().unwrap_or_default();
                         out.first_delta_ms.get_or_insert(ms(started));
                         out.deltas.push((ms(started), delta.to_string()));
-                        on_delta(delta);
                         continue;
                     }
                     "input_audio_buffer.committed" => {
