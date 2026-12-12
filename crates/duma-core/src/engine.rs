@@ -165,6 +165,8 @@ pub fn microphone_message(error: &str) -> &'static str {
         "Microphone access is off, so allow Duma in system privacy settings."
     } else if error.contains("no input received") || error.contains("never delivered audio") {
         "No audio arrived, so check your microphone and try again."
+    } else if error.contains("silent") {
+        "The microphone was silent, so unmute it or speak during the test."
     } else if error.contains("in use") {
         "The microphone is busy, so close other recording apps and retry."
     } else {
@@ -237,6 +239,10 @@ impl Engine {
     ) -> Result<Self> {
         paths.ensure()?;
         let log = EventLog::open(paths.logs(), Channel::current()).context("starting event log")?;
+        // Warnings and errors from every crate go to the same file as the run records.
+        if log::set_boxed_logger(Box::new(log.clone())).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
         let (settings, settings_warning) = match Settings::load(&paths.settings()) {
             Ok(settings) => (settings, None),
             Err(error) => (

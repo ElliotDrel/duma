@@ -22,13 +22,13 @@ function useLoad<T>(name: string, request: () => Promise<T>) {
       <button onClick={load}>Retry</button>
     </div>
   );
-  return { value, setValue, load, retry };
+  return { value, setValue, load, retry, failed: !!error };
 }
 
 export function App() {
-  const { value: status, load: refresh, retry: statusRetry } = useLoad("status", api.status);
+  const { value: status, load: refresh, retry: statusRetry, failed: statusFailed } = useLoad("status", api.status);
   const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
-  const { value: inputs, load: list, retry: inputRetry } = useLoad("microphones", api.inputDevices);
+  const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
   const [changing, setChanging] = useState(false);
   const [keyMessage, setKeyMessage] = useState("");
   const [testing, setTesting] = useState(false);
@@ -41,15 +41,15 @@ export function App() {
     const onFocus = () => { void refresh(); void list(); };
     const timer = window.setInterval(() => {
       if (!document.hasFocus()) return;
-      if (!statusRetry) void refresh();
-      if (!inputRetry && !testing) void list();
+      if (!statusFailed) void refresh();
+      if (!inputFailed && !testing) void list();
     }, 2000);
     window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [refresh, list, statusRetry, inputRetry, testing]);
+  }, [refresh, list, statusFailed, inputFailed, testing]);
 
   function saved() {
     clearTimeout(timeout.current);

@@ -42,7 +42,7 @@ small { display: block; line-height: 1.45; }
   vertical-align: middle;
 }
 
-button, input, textarea, select {
+button, input:not([type=checkbox]), textarea, select {
   font: inherit;
   color: inherit;
   min-width: 0;

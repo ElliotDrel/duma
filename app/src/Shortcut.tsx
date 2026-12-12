@@ -77,6 +77,11 @@ export function Shortcut({ action, value, error, save }: {
               setHint("Try a different key.");
               return;
             }
+            // A bare or Shift-only key would be swallowed in every app while Duma runs.
+            if (!(event.ctrlKey || event.altKey || event.metaKey) && !/(^|\+)(F\d+|Escape)$/.test(next)) {
+              setHint(`Add ${mac ? "⌃, ⌥ or ⌘" : "Ctrl, Alt or Win"}.`);
+              return;
+            }
             setHint("");
             setRecording(false);
             save(next);

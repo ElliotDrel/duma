@@ -55,6 +55,11 @@ pub fn test_microphone(device: Option<String>) -> Result<InputDevice> {
         "microphone permission denied"
     );
     anyhow::ensure!(!stopped.sink.samples.is_empty(), "no input received");
+    // A muted or disconnected input still delivers frames, all of them zero.
+    anyhow::ensure!(
+        stopped.sink.samples.iter().any(|sample| sample.abs() > 0.0),
+        "microphone silent"
+    );
     Ok(recording.recorder.info().device.clone().into())
 }
 

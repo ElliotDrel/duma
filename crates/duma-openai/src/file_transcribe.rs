@@ -89,6 +89,7 @@ impl ResponsesClient {
                 }
                 Err(error) => {
                     out.http_status = None;
+                    out.response = Value::Null;
                     out.error = Some(crate::request_error(&error));
                 }
             }

@@ -148,8 +148,12 @@ impl<P: Ports> Job<P> {
                     Stage::Microphone => super::microphone_message(&error).to_owned(),
                     _ => error,
                 };
-                if matches!(audio, Audio::Failed(_)) {
-                    message.push_str(" The audio could not be saved.");
+                match (audio, stage) {
+                    (Audio::Failed(_), _) => message.push_str(" The audio could not be saved."),
+                    (Audio::Saved(_), Stage::Transcription | Stage::Fallback) => {
+                        message.push_str(" The audio was saved.");
+                    }
+                    _ => {}
                 }
                 UiEvent::message(Level::Error, message)
             }

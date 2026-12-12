@@ -45,7 +45,8 @@ pub fn set_api_key(key: &str) -> Result<()> {
 
 /// For display: `sk-…abcd`.
 pub fn masked(key: &str) -> String {
-    if key.chars().count() <= 7 {
+    // Real keys are far longer. Anything short would be mostly revealed by head and tail.
+    if key.chars().count() < 20 {
         return "••••".into();
     }
     let tail: String = key
@@ -58,4 +59,19 @@ pub fn masked(key: &str) -> String {
         .collect();
     let head: String = key.chars().take(3).collect();
     format!("{head}…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::masked;
+
+    #[test]
+    fn masked_shows_only_the_ends_of_a_long_key() {
+        assert_eq!(masked("sk-0123456789abcdefg"), "sk-…defg");
+    }
+
+    #[test]
+    fn masked_hides_a_short_key_entirely() {
+        assert_eq!(masked("sk-0123456789abcdef"), "••••");
+    }
 }

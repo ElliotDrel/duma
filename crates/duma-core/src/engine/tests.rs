@@ -424,13 +424,13 @@ fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings()
     let rig = Rig::new();
     assert_eq!(
         rig.engine.status().unwrap().api_key.as_deref(),
-        Some("fak…tial")
+        Some("••••")
     );
     rig.engine.set_api_key("  fake-replacement  ").unwrap();
     assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement"));
     assert_eq!(
         rig.engine.status().unwrap().api_key.as_deref(),
-        Some("fak…ment")
+        Some("••••")
     );
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     rig.engine.log.flush();
@@ -596,10 +596,7 @@ fn a6_live_partial_and_failed_fallback_end_without_polish_or_paste() {
     rig.fake.world().fallback.error = Some("offline".into());
     assert!(matches!(
         rig.dictate(),
-        UiEvent::Message {
-            level: Level::Error,
-            ..
-        }
+        UiEvent::Message { level: Level::Error, text } if text.ends_with("The audio was saved.")
     ));
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_eq!(rig.fake.world().pastes.len(), 0);
