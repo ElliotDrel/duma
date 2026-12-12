@@ -36,6 +36,8 @@ pub(super) struct Native {
     pub hotkeys: Option<Hotkeys>,
     pub client: Http,
     pub events: std::sync::mpsc::Sender<duma_platform::hotkeys::HotkeyEvent>,
+    pub key_error: Option<String>,
+    #[cfg(feature = "audio")]
     pub ui: super::UiSink,
 }
 
@@ -87,7 +89,19 @@ impl Ports for Native {
             .map_or_default(|keys| keys.set_bindings(bindings))
     }
     fn connect_keys(&mut self) {
-        self.hotkeys = Hotkeys::start(self.events.clone()).ok();
+        match Hotkeys::start(self.events.clone()) {
+            Ok(keys) => {
+                self.key_error = None;
+                self.hotkeys = Some(keys);
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if self.key_error.as_ref() != Some(&message) {
+                    log::error!("starting shortcuts: {message}");
+                    self.key_error = Some(message);
+                }
+            }
+        }
     }
     fn disconnect_keys(&mut self) {
         self.hotkeys = None;

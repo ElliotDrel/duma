@@ -41,12 +41,13 @@ fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult
 
 #[tauri::command]
 async fn sign_in(app: AppHandle, engine: State<'_, Engine>) -> CommandResult<()> {
-    let result = engine
-        .sign_in(|url| app.opener().open_url(url, None::<&str>).map_err(Into::into))
+    engine
+        .sign_in(
+            |url| app.opener().open_url(url, None::<&str>).map_err(Into::into),
+            || show_main(&app),
+        )
         .await
-        .map_err(err);
-    show_main(&app);
-    result
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -195,7 +196,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let status = engine
         .status()
         .map_err(|error| format!("reading engine status: {error:#}"))?;
-    let needs_mic = audio::permission() == "prompt";
+    let needs_mic = matches!(audio::permission(), "denied" | "prompt");
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app
@@ -213,7 +214,6 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         return Ok(());
     }
     if needs_mic
-        || audio::access_denied()
         || !status.signed_in
         || !status.accessibility_trusted
         || !status.listener_running

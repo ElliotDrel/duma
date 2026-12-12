@@ -42,7 +42,7 @@ impl SignIn {
         &self,
         address: &str,
         open: impl FnOnce(&str) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Option<(String, String, TcpStream)>> {
+    ) -> anyhow::Result<Option<(Option<String>, String, TcpStream)>> {
         let (cancel, cancelled) = oneshot::channel();
         // Dropping the previous sender cancels its wait. Let its listener drop before binding.
         *self.cancel.lock().await = Some(cancel);
@@ -58,7 +58,7 @@ impl SignIn {
 async fn authorize(
     address: &str,
     open: impl FnOnce(&str) -> anyhow::Result<()>,
-) -> anyhow::Result<(String, String, TcpStream)> {
+) -> anyhow::Result<(Option<String>, String, TcpStream)> {
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -75,7 +75,10 @@ async fn authorize(
     Ok((code, verifier, stream))
 }
 
-async fn receive(listener: TcpListener, timeout: Duration) -> anyhow::Result<(String, TcpStream)> {
+async fn receive(
+    listener: TcpListener,
+    timeout: Duration,
+) -> anyhow::Result<(Option<String>, TcpStream)> {
     tokio::time::timeout(timeout, callback(listener))
         .await
         .context("Sign-in timed out. Try again.")?
@@ -92,15 +95,15 @@ async fn bind(address: &str) -> anyhow::Result<TcpListener> {
         })
 }
 
-async fn callback(listener: TcpListener) -> anyhow::Result<(String, TcpStream)> {
+async fn callback(listener: TcpListener) -> anyhow::Result<(Option<String>, TcpStream)> {
     // A speculative browser connection may never send a request.
-    let (mut stream, request) = loop {
+    let (stream, request) = loop {
         let (mut stream, _) = listener.accept().await?;
         let mut request = String::new();
         let mut reader = BufReader::new((&mut stream).take(8192));
         if let Ok(Ok(_)) =
             tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut request)).await
-            && request.starts_with("GET /callback?")
+            && (request.starts_with("GET /callback?") || request.starts_with("GET /callback "))
         {
             break (stream, request);
         }
@@ -115,11 +118,7 @@ async fn callback(listener: TcpListener) -> anyhow::Result<(String, TcpStream)> 
                 .map(|(_, v)| v.into_owned())
         })
         .filter(|s| !s.is_empty());
-    if let Some(code) = code {
-        return Ok((code, stream));
-    }
-    finish_browser(&mut stream, LoginResult::Failed).await;
-    anyhow::bail!("Google sign-in didn’t finish. Try again.")
+    Ok((code, stream))
 }
 
 pub(crate) enum LoginResult {
@@ -549,18 +548,22 @@ mod tests {
                 .await
                 .unwrap();
         assert!(first.unwrap().is_none());
-        assert_eq!(second.unwrap().unwrap().0, "retry");
+        assert_eq!(second.unwrap().unwrap().0.as_deref(), Some("retry"));
     }
 
     #[tokio::test]
     async fn callback_accepts_one_code_and_handles_denial() {
-        for (query, success) in [("code=a%2Bb", true), ("error=access_denied", false)] {
+        for (query, success) in [
+            ("?code=a%2Bb", true),
+            ("?error=access_denied", false),
+            ("", false),
+        ] {
             let listener = bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let browser = async {
                 drop(TcpStream::connect(address).await.unwrap());
                 let mut socket = TcpStream::connect(address).await.unwrap();
-                let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+                let request = format!("GET /callback{query} HTTP/1.1\r\nHost: {address}\r\n\r\n");
                 socket.write_all(request.as_bytes()).await.unwrap();
                 let mut page = String::new();
                 socket.read_to_string(&mut page).await.unwrap();
@@ -568,13 +571,22 @@ mod tests {
             };
             let callback = async {
                 let (code, mut stream) = receive(listener, Duration::from_secs(2)).await.ok()?;
-                finish_browser(&mut stream, LoginResult::SignedIn).await;
-                Some(code)
+                finish_browser(
+                    &mut stream,
+                    if code.is_some() {
+                        LoginResult::SignedIn
+                    } else {
+                        LoginResult::Failed
+                    },
+                )
+                .await;
+                code
             };
             let (code, page) = tokio::join!(callback, browser);
             assert_eq!(page.contains("You’re signed in"), success);
             assert_eq!(code.as_deref(), success.then_some("a+b"));
-            assert!(!page.contains(query));
+            assert_eq!(page.contains("Sign-in didn’t finish"), !success);
+            assert!(query.is_empty() || !page.contains(query));
         }
     }
 

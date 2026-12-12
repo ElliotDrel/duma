@@ -28,11 +28,6 @@ impl From<handy_recorder::InputDevice> for InputDevice {
     }
 }
 
-/// Permission queries never prompt. Some systems report denial only when opening.
-pub fn access_denied() -> bool {
-    matches!(handy_recorder::permission_status(), Permission::Denied)
-}
-
 /// Permission and device readiness are separate. Unknown platforms can still test capture.
 pub fn permission() -> &'static str {
     match handy_recorder::permission_status() {

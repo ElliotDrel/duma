@@ -44,8 +44,7 @@ export function App() {
     const events = onUiEvent(event => {
       if (event.type === "listening") setActivity("Listening… Release to paste.");
       if (event.type === "working") setActivity(event.label);
-      if (event.type === "message") setActivity(event.text);
-      if (event.type === "idle" || event.type === "done") setActivity("");
+      if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
     });
     const levels = listen<number>("duma-level", e => setLevel(e.payload));
     return () => { void events.then(stop => stop()); void levels.then(stop => stop()); };

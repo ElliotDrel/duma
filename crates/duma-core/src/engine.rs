@@ -210,6 +210,8 @@ impl Engine {
     pub fn start(paths: Paths, ui: UiSink, startup: Startup) -> Result<Self> {
         duma_openai::install_crypto_provider();
         Self::spawn(paths, ui, startup, |events, ui| {
+            #[cfg(not(feature = "audio"))]
+            let _ = ui;
             let client = Http::new(crate::config::URL, crate::config::KEY)
                 .context("creating HTTP client")?;
             let (tx, rx) = mpsc::channel();
@@ -226,8 +228,10 @@ impl Engine {
                 })?;
             Ok(Native {
                 hotkeys: None,
+                key_error: None,
                 events: tx,
                 client,
+                #[cfg(feature = "audio")]
                 ui: Arc::clone(ui),
             })
         })
@@ -333,12 +337,19 @@ impl Engine {
         self.request(|reply| Event::Configure(settings, reply))?
     }
     /// The verifier and one-time code stay in Rust.
-    pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    pub async fn sign_in(
+        &self,
+        open: impl FnOnce(&str) -> Result<()>,
+        on_return: impl FnOnce(),
+    ) -> Result<()> {
         let _activity = self.settings_activity()?;
         if let Some((code, verifier, mut stream)) =
             self.sign_in.google("127.0.0.1:53682", open).await?
         {
-            let result = self.account(Some((code, verifier))).await;
+            let result = match code {
+                Some(code) => self.account(Some((code, verifier))).await,
+                None => Err(anyhow::anyhow!("Google sign-in didn’t finish. Try again.")),
+            };
             backend::finish_browser(
                 &mut stream,
                 if result.is_ok() {
@@ -348,6 +359,7 @@ impl Engine {
                 },
             )
             .await;
+            on_return();
             return result;
         }
         Ok(())

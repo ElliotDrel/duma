@@ -865,7 +865,10 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
     assert!(engine.sign_out().await.is_err());
     assert!(
         engine
-            .sign_in(|_| panic!("unexpected browser launch"))
+            .sign_in(
+                |_| panic!("unexpected browser launch"),
+                || panic!("unexpected focus")
+            )
             .await
             .is_err()
     );
@@ -1151,6 +1154,8 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
 fn a11_headless_build_only_disables_the_native_microphone() {
     let native = Native {
         hotkeys: None,
+        events: mpsc::channel().0,
+        key_error: None,
         client: Http::new("http://127.0.0.1", "fake").unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
@@ -1327,4 +1332,15 @@ fn granting_accessibility_after_launch_reconnects_saved_shortcuts() {
     }
     let expected = rig.engine.settings().unwrap().hotkeys.bindings(Mode::Idle);
     assert_eq!(rig.fake.world().bindings, expected);
+}
+
+#[test]
+fn revoking_accessibility_disconnects_shortcuts_and_warns() {
+    let rig = Rig::new();
+    assert!(rig.engine.status().unwrap().listener_running);
+    rig.fake.world().listener.denied = true;
+    assert!(
+        matches!(rig.next(), UiEvent::Message { level: Level::Error, text } if text.contains("Accessibility"))
+    );
+    assert!(!rig.engine.status().unwrap().listener_running);
 }
