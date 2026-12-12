@@ -616,15 +616,16 @@ impl ClipboardSnapshot {
                     let mut entries = Vec::new();
                     for kind in &*item.types() {
                         let name = kind.to_string();
+                        // A file promise has no bytes to copy, so it is left out of the backup.
                         if name.contains("promise") {
-                            bail!("clipboard contains a file promise that cannot be backed up");
+                            continue;
                         }
                         if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
                             bail!("clipboard too large to back up ({total} bytes)");
                         }
-                        let data = item.dataForType(&kind).ok_or_else(|| {
-                            anyhow!("clipboard format {name} could not be backed up")
-                        })?;
+                        let Some(data) = item.dataForType(&kind) else {
+                            continue;
+                        };
                         if started.elapsed().as_millis() > 250
                             || data.len() > 64 * 1024 * 1024 - total
                         {
