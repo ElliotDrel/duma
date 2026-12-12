@@ -274,7 +274,7 @@ impl<P: Ports> Job<P> {
                 bail!(request_message(
                     fallback.http_status,
                     &error,
-                    "Transcription failed, please try again."
+                    "Transcription failed, so try again."
                 ));
             }
             fallback.text
@@ -361,7 +361,7 @@ impl<P: Ports> Job<P> {
             json!({"prompt_hash":prompts::hash(&request.instructions),"outcome":outcome}),
         );
         let output = text::strip_wrapping(&outcome.text);
-        let failure = "Spell check failed, please try again.";
+        let failure = "Spell check failed, so try again.";
         if let Some(error) = outcome.error {
             let status = outcome.attempts.last().and_then(|a| a.http_status);
             bail!(request_message(status, &error, failure));
@@ -412,12 +412,12 @@ fn request_message(status: Option<u16>, error: &str, fallback: &'static str) -> 
     match status {
         Some(401) => "OpenAI rejected your key, so change it in Settings.",
         Some(429) => "OpenAI hit a usage limit, so check your credit or try again later.",
-        Some(408 | 504) => "OpenAI timed out, please try again.",
+        Some(408 | 504) => "OpenAI timed out, so try again.",
         None if error.contains("timeout") || error.contains("timed out") => {
-            "OpenAI timed out, please try again."
+            "OpenAI timed out, so try again."
         }
         None if error.contains("connect") || error.contains("offline") || error.contains("dns") => {
-            "Can’t reach OpenAI, please check your internet connection."
+            "Check your internet connection and try OpenAI again."
         }
         _ => fallback,
     }

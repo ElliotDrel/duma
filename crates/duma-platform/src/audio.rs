@@ -1,10 +1,10 @@
 //! Microphone capture via `handy-recorder` (WASAPI / `CoreAudio`), delivered as mono f32 at the requested rate.
 
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use handy_recorder::{AudioChunk, Channels, Recorder, RecorderConfig, Sink};
+use handy_recorder::{AudioChunk, Channels, EndReason, Permission, Recorder, RecorderConfig, Sink};
 use serde::Serialize;
 
 /// 50 ms chunks: small enough that little audio is pending when the user releases the key.
@@ -18,38 +18,51 @@ pub struct InputDevice {
     pub is_default: bool,
 }
 
+impl From<handy_recorder::InputDevice> for InputDevice {
+    fn from(device: handy_recorder::InputDevice) -> Self {
+        Self {
+            id: device.id,
+            name: device.name,
+            is_default: device.is_default,
+        }
+    }
+}
+
 /// Permission queries never prompt. Some systems report denial only when opening.
 pub fn access_denied() -> bool {
-    matches!(
-        handy_recorder::permission_status(),
-        handy_recorder::Permission::Denied
-    )
+    matches!(handy_recorder::permission_status(), Permission::Denied)
 }
 
 /// Record locally just long enough to verify that the device delivers audio.
 pub fn test_microphone(device: Option<String>) -> Result<InputDevice> {
     let recording = start(device, 24_000, Box::new(|_| {}))?;
-    let info = recording.recorder.info().device.clone();
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let (samples, _) = recording.stop()?;
-    anyhow::ensure!(!access_denied(), "microphone permission denied");
-    anyhow::ensure!(!samples.is_empty(), "no input received");
-    Ok(InputDevice {
-        id: info.id,
-        name: info.name,
-        is_default: info.is_default,
-    })
+    // macOS can deliver silent buffers while the permission sheet is still open.
+    while handy_recorder::permission_status() == Permission::NotDetermined
+        && recording.started.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let stopped = recording.recorder.stop()?;
+    if let EndReason::RecorderFailed(error) = stopped.end_reason {
+        return Err(error.into());
+    }
+    anyhow::ensure!(
+        !matches!(
+            handy_recorder::permission_status(),
+            Permission::Denied | Permission::NotDetermined
+        ),
+        "microphone permission denied"
+    );
+    anyhow::ensure!(!stopped.sink.samples.is_empty(), "no input received");
+    Ok(recording.recorder.info().device.clone().into())
 }
 
 /// Lists selectable inputs without starting a recording.
 pub fn input_devices() -> Result<Vec<InputDevice>> {
     Ok(handy_recorder::list_input_devices()?
         .into_iter()
-        .map(|device| InputDevice {
-            id: device.id,
-            name: device.name,
-            is_default: device.is_default,
-        })
+        .map(InputDevice::from)
         .collect())
 }
 
