@@ -364,3 +364,19 @@ fn g20_both_requests_use_luna_with_no_reasoning() {
         assert_eq!(request.body()["reasoning"]["effort"], "none");
     }
 }
+
+#[test]
+fn failed_polish_never_pastes_raw_speech_over_a_selection() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "keep me".into();
+    rig.fake.world().model_failure = true;
+    assert!(matches!(
+        rig.dictate(),
+        UiEvent::Message {
+            level: Level::Error,
+            ..
+        }
+    ));
+    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().selection, "keep me");
+}

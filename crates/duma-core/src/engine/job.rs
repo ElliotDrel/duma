@@ -280,18 +280,14 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         let polished = self
             .model(&key, config::POLISH, prompts::dictation(&spoken, &context))
             .await;
-        let output = match polished {
-            Some(output) => {
-                let cleaned = text::strip_wrapping(&output);
-                match text::dictation_guard(&spoken, &cleaned) {
-                    Ok(()) => cleaned,
-                    Err(reason) => {
-                        self.evidence.insert("guard_rejected".into(), json!(reason));
-                        text::rules_cleanup(&spoken)
-                    }
-                }
+        let polished = polished.ok_or_else(|| anyhow!("Polish failed. Nothing was pasted."))?;
+        let cleaned = text::strip_wrapping(&polished);
+        let output = match text::dictation_guard(&spoken, &cleaned) {
+            Ok(()) => cleaned,
+            Err(reason) => {
+                self.evidence.insert("guard_rejected".into(), json!(reason));
+                text::rules_cleanup(&spoken)
             }
-            None => text::rules_cleanup(&spoken),
         };
         Ok(Ready::Cursor(text::join_with_before(
             context.before_cursor.as_deref(),
@@ -372,7 +368,8 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             "model".into(),
             json!({"prompt_hash":prompts::hash(&request.instructions),"outcome":outcome}),
         );
-        outcome.error.is_none().then_some(outcome.text)
+        (outcome.error.is_none() && !text::strip_wrapping(&outcome.text).trim().is_empty())
+            .then_some(outcome.text)
     }
 
     pub fn deliver(&mut self, ready: Ready, state: &mut State) -> Outcome {
