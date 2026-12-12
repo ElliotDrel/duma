@@ -114,7 +114,7 @@ fn connection_error(error: &SocketError) -> anyhow::Error {
         SocketError::Http(response) => {
             anyhow!("realtime connection failed: HTTP {}", response.status())
         }
-        _ => anyhow!("realtime connection failed"),
+        _ => anyhow!("realtime connection failed: {error}"),
     }
 }
 
@@ -340,6 +340,16 @@ mod tests {
         assert_eq!(input["transcription"]["delay"], "low");
         assert!(input["turn_detection"].is_null());
         assert!(input["transcription"].get("prompt").is_none());
+    }
+
+    #[test]
+    fn connection_failure_preserves_the_transport_cause() {
+        let error = SocketError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "test connection refused",
+        ));
+        let message = connection_error(&error).to_string();
+        assert!(message.contains("test connection refused"));
     }
 
     #[test]
