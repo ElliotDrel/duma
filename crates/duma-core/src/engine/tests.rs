@@ -610,3 +610,15 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
         assert_eq!(ui["paste_outcome"], expected);
     }
 }
+
+#[cfg(not(feature = "audio"))]
+#[test]
+fn a11_headless_build_only_disables_the_native_microphone() {
+    let native = Native {
+        hotkeys: None,
+        client: Default::default(),
+    };
+    let (tx, _rx) = unbounded_channel();
+    assert!(native.record(None, tx).is_err());
+    assert!(matches!(Rig::new().dictate(), UiEvent::Done { .. }));
+}

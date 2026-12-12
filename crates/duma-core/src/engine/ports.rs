@@ -2,7 +2,9 @@
 use anyhow::Result;
 use duma_openai::file_transcribe::FileTranscript;
 use duma_openai::responses::{ResponseOutcome, ResponseRequest, ResponsesClient};
-use duma_openai::transcribe::{self, Connection, TranscribeConfig, Transcript};
+#[cfg(feature = "audio")]
+use duma_openai::transcribe;
+use duma_openai::transcribe::{Connection, TranscribeConfig, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -44,6 +46,14 @@ pub(super) struct Native {
     pub client: ResponsesClient,
 }
 
+#[cfg(not(feature = "audio"))]
+impl Microphone for Native {
+    fn record(&self, _device: Option<String>, _chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
+        anyhow::bail!("microphone capture is disabled in this build")
+    }
+}
+
+#[cfg(feature = "audio")]
 impl Microphone for Native {
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
         let recording = duma_platform::audio::start(
