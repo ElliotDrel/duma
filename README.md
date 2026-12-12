@@ -2,13 +2,13 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. Google sign-in and synthetic dictation have passed on Windows. See [backend setup](supabase/README.md).
+**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. See [backend setup](supabase/README.md).
 
 Duma streams microphone audio to OpenAI for live transcription using a short-lived client secret. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. **Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
 
 ## Install
 
-There are no published installers yet. Run from source below or use the Mac test build from a trusted [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain). The artifact contains `Duma.zip`. Transfer that zip over SSH, quit Duma, extract with `ditto -x -k` into a temporary folder and replace the app in Applications. The test build uses production data and shortcuts. It is ad-hoc signed for testing, so macOS may ask for permissions again. It is not a notarized installer.
+There are no published installers yet. Run from source below or use the Mac test build from a trusted [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain). The artifact is available for seven days and contains `Duma.zip`. Transfer that zip over SSH, quit Duma, extract with `ditto -x -k` into a temporary folder and replace the app in Applications. The test build uses production data and shortcuts. It is ad-hoc signed for testing, so macOS may ask for permissions again. It is not a notarized installer.
 
 ## First run
 
@@ -37,9 +37,9 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
-Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for a quiet moment to install and restart. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
+Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for the engine to be idle before installing and restarting. A shortcut pressed between the idle check and shutdown can still be interrupted. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
 
-To publish, bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI rebuilds the feed from the final package signatures. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
+To publish, bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
 
 Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Initial installer trust and macOS permission continuity require separate OS signing setup. Verify microphone and Accessibility access after an actual Mac upgrade.
 

@@ -101,37 +101,20 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+      - name: Install the Minisign verifier
+        run: sudo apt-get update && sudo apt-get install -y minisign
       - name: Publish only a complete update
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" --json isDraft,assets > release.json
-          jq -e '.isDraft and any(.assets[]; .name | endswith(".dmg"))' release.json
-          gh release download "$GITHUB_REF_NAME" --pattern '*.sig'
-          python3 - <<'PY' > latest.json
-          import base64, json, os, pathlib
-          tag = os.environ["GITHUB_REF_NAME"]
-          version = tag[1:]
-          assets = {a["name"] for a in json.loads(pathlib.Path("release.json").read_text())["assets"]}
-
-          def package(suffix):
-              name, = [n for n in assets if n.endswith(suffix)]
-              signature = pathlib.Path(name + ".sig").read_text().strip()
-              comment = base64.b64decode(signature, validate=True).decode().splitlines()[2]
-              if "version:" + version not in comment.split("\t"):
-                  raise SystemExit(f"Missing or mismatched signed version for {name}")
-              return {"url": f"https://github.com/{os.environ['GH_REPO']}/releases/download/{tag}/{name}",
-                      "signature": signature}
-
-          mac = package(".app.tar.gz")
-          print(json.dumps({"version": version, "platforms": {
-              "darwin-aarch64": mac, "darwin-x86_64": mac, "windows-x86_64": package(".exe")
-          }}))
-          PY
+          id=$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > release.json
+          python3 .github/update-feed.py
           gh release upload "$GITHUB_REF_NAME" latest.json --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false
