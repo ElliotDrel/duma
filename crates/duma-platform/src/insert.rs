@@ -159,11 +159,12 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
     let mut copied = None;
     let mut copied_sequence = None;
     while started.elapsed() < COPY_TIMEOUT {
-        let sequence = clipboard_sequence();
-        if sequence != before {
-            copied_sequence = Some(sequence);
+        if clipboard_sequence() != before {
             sleep(Duration::from_millis(10));
             copied = clipboard_text();
+            // An app that renders its copy lazily advances the sequence again when the text is
+            // read, so the number that identifies the copied data is the one after the read.
+            copied_sequence = Some(clipboard_sequence());
             break;
         }
         sleep(Duration::from_millis(5));
