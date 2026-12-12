@@ -1,7 +1,7 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type Settings } from "./api";
+import { api, type Settings, type Status } from "./api";
 import { labels, Shortcut } from "./Shortcut";
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
@@ -80,7 +80,7 @@ export function App() {
   const selected = devices.find((d) => microphone ? d.id === microphone : d.is_default);
   const micReady = !testing && !inputRetry && !denied && !!selected && selected.id === tested_microphone && !micError;
   const shortcutsReady = status.listener_running && !status.shortcut_errors.length;
-  const setup = !status.email || !micReady || !status.accessibility_trusted || !shortcutsReady;
+  const setup = !status.signed_in || !micReady || !status.accessibility_trusted || !shortcutsReady;
 
   const mic = (
     <div>
@@ -125,8 +125,8 @@ export function App() {
       <fieldset disabled={testing}>
         {setup && <h2>Finish setting up</h2>}
         <section className={setup ? "card setup" : "card"}>
-          <Step title="Sign in" done={setup ? !!status.email : undefined}>
-            <Account email={status.email} busy={status.busy} refresh={refresh} />
+          <Step title="Sign in" done={setup ? status.signed_in : undefined}>
+            <Account status={status} refresh={refresh} />
           </Step>
           <Step title="Microphone" done={setup ? micReady : undefined}>{mic}</Step>
           {setup && <>
@@ -217,7 +217,8 @@ function LoginToggle({ onSaved }: { onSaved: () => void }) {
   );
 }
 
-function Account({ email, busy, refresh }: { email: string | null; busy: boolean; refresh: () => Promise<void> }) {
+function Account({ status, refresh }: { status: Status; refresh: () => Promise<void> }) {
+  const { signed_in, email, busy } = status;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -225,7 +226,7 @@ function Account({ email, busy, refresh }: { email: string | null; busy: boolean
     setPending(true);
     setError("");
     try {
-      await (email ? api.signOut() : api.signIn());
+      await (signed_in ? api.signOut() : api.signIn());
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -238,9 +239,9 @@ function Account({ email, busy, refresh }: { email: string | null; busy: boolean
     <div className="row">
       {email && <span>{email}</span>}
       <button disabled={busy || pending} onClick={changeAccount}>
-        {email ? "Sign out" : "Sign in with Google"}
+        {signed_in ? "Sign out" : "Sign in with Google"}
       </button>
-      {pending && <small role="status">{email ? "Signing out…" : "Finish signing in in your browser."}</small>}
+      {pending && <small role="status">{signed_in ? "Signing out…" : "Finish signing in in your browser."}</small>}
       {error && <small className="error" role="alert">{error}</small>}
     </div>
   );

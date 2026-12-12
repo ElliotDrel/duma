@@ -189,7 +189,7 @@ impl<P: Ports> Job<P> {
         last: Option<&str>,
         last_run: Option<Uuid>,
     ) -> Result<Ready> {
-        if self.snapshot.session.email().is_none() {
+        if !self.snapshot.session.account().signed_in {
             (self.snapshot.ui)(UiEvent::ShowSettings);
             bail!(backend::SIGN_IN);
         }
@@ -246,7 +246,11 @@ impl<P: Ports> Job<P> {
         let mut live = JoinSet::new();
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
-            Ok::<_, backend::Error>(speech.live(&secret, rx).await)
+            let record = speech.live(&secret, rx).await;
+            if record.error.is_some() && record.session_ready_ms.is_none() {
+                session.forget_secret().await;
+            }
+            Ok::<_, backend::Error>(record)
         });
         (self.snapshot.ui)(UiEvent::Listening);
         let released = release.await?;

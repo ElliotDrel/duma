@@ -26,7 +26,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 **Dictate**
 
-1. After sign-in and on startup with a saved session, Duma prefetches a short-lived client secret from `token`. It reuses the secret until 60 seconds before expiry.
+1. A stored refresh token counts as signed in, even offline. After binding shortcuts at startup, Duma refreshes in the background to learn the email and prefetch a short-lived client secret from `token`. Duma also prefetches after sign-in. It reuses the secret until 60 seconds before expiry or until a connection fails before the session is ready.
 2. Key down starts recording immediately. Audio queues while the app obtains a fresh secret if needed and opens the realtime transcription WebSocket with that secret as its bearer token.
 3. While the key is held, audio streams to OpenAI. On release Duma commits the audio and waits for the final transcript. If transcription fails, the run ends. There is no file upload.
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.

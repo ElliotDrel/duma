@@ -7,7 +7,7 @@ mod tests;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use crate::backend::{self, Http, Session};
+use crate::backend::{self, Backend, Http, Session};
 use anyhow::{Context, Result};
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use serde::Serialize;
@@ -136,7 +136,12 @@ pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
 /// Public readiness information.
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent readiness flags for Settings"
+)]
 pub struct Status {
+    pub signed_in: bool,
     pub email: Option<String>,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
@@ -251,13 +256,23 @@ impl Engine {
         };
         let (events, rx) = unbounded_channel();
         let ports = connect(&events, &ui)?;
+        let refresh = match startup {
+            Startup::Normal => ports.backend().load().unwrap_or_else(|error| {
+                ui(UiEvent::message(
+                    Level::Error,
+                    error.message("Couldn't restore sign-in."),
+                ));
+                None
+            }),
+            Startup::Smoke => None,
+        };
         let state = State {
             paths,
             settings,
             settings_warning,
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
-            session: Session::new(),
+            session: Session::new(refresh),
             ui,
             log: log.clone(),
         };
@@ -359,9 +374,11 @@ impl State {
                 let _ = reply.send(self.settings.clone());
             }
             Event::Status(reply) => {
+                let account = self.session.account();
                 let _ = reply.send(Status {
                     settings_warning: self.settings_warning.clone(),
-                    email: self.session.email(),
+                    signed_in: account.signed_in,
+                    email: account.email,
                     accessibility_trusted: ports.trusted(),
                     listener_running: ports.running(),
                     shortcut_errors: self.shortcut_errors.clone(),
@@ -426,13 +443,15 @@ impl State {
     }
 
     async fn run(mut self, mut rx: UnboundedReceiver<Event>, ports: impl Ports, startup: Startup) {
-        let mut retry_restore =
-            startup == Startup::Normal && self.session.restore(ports.backend()).await.is_err();
         self.bind(&ports, Mode::Idle);
+        let signed_in = self.session.account().signed_in;
+        if signed_in {
+            self.session.prefetch(ports.backend());
+        }
         self.log.event(
             "engine_started",
             json!({
-                "data_dir": self.paths.root, "signed_in": self.session.email().is_some(),
+                "data_dir": self.paths.root, "signed_in": signed_in,
                 "accessibility_trusted": ports.trusted(),
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             }),
@@ -448,7 +467,6 @@ impl State {
             if let Event::Account(credentials, reply) = event {
                 last = None;
                 last_run = None;
-                retry_restore = false;
                 self.change_account(&ports, &mut rx, credentials, reply)
                     .await;
                 continue;
@@ -464,16 +482,6 @@ impl State {
                 || idle_since.is_some_and(|idle| at < idle)
             {
                 continue;
-            }
-            if retry_restore {
-                if let Err(error) = self.session.restore(ports.backend()).await {
-                    (self.ui)(UiEvent::message(
-                        Level::Error,
-                        error.message("Sign-in failed, so try again."),
-                    ));
-                    continue;
-                }
-                retry_restore = false;
             }
             self.bind(&ports, Mode::Active);
             let mut job = Job::new(at, &self, ports.clone());

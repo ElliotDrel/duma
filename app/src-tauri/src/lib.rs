@@ -193,7 +193,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     }
     if needs_mic
         || audio::access_denied()
-        || status.email.is_none()
+        || !status.signed_in
         || !status.accessibility_trusted
         || !status.listener_running
         || !status.shortcut_errors.is_empty()

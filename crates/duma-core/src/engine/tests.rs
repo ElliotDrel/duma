@@ -1,6 +1,6 @@
 //! The actual engine, driven by shortcut events. Nothing talks to a device or a service.
 use super::*;
-use crate::backend::{Backend, Error};
+use crate::backend::Error;
 use duma_openai::transcribe::Transcript;
 use duma_platform::{FieldState, Focus, InsertReport, PasteOutcome};
 use std::sync::Mutex;
@@ -25,6 +25,9 @@ struct World {
     recordings: usize,
     credential_reads: usize,
     refresh_error: Option<Error>,
+    refresh_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
+    cleared: Option<mpsc::Sender<()>>,
+    token_error: Option<Error>,
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
     newest: Option<Result<(Uuid, String), Error>>,
@@ -60,7 +63,13 @@ impl Backend for Fake {
         Ok(w.keychain.clone())
     }
     fn save(&self, token: Option<&str>) -> Result<(), Error> {
-        self.world().keychain = token.map(str::to_owned);
+        let mut w = self.world();
+        w.keychain = token.map(str::to_owned);
+        if token.is_none()
+            && let Some(done) = w.cleared.take()
+        {
+            done.send(()).unwrap();
+        }
         Ok(())
     }
     async fn send(
@@ -71,6 +80,14 @@ impl Backend for Fake {
     ) -> Result<Value, Error> {
         if path == "/functions/v1/polish" {
             self.pause(Block::Model).await;
+        }
+        if path == "/auth/v1/token?grant_type=refresh_token" {
+            let wait = self.world().refresh_wait.take();
+            if let Some((started, resume)) = wait {
+                assert_eq!(self.world().bindings.len(), 3);
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
         }
         let mut w = self.world();
         if path.starts_with("/auth/v1/token?") {
@@ -102,6 +119,9 @@ impl Backend for Fake {
                 if let Some(done) = w.prefetched.take() {
                     done.send(()).unwrap();
                 }
+                if let Some(error) = w.token_error.take() {
+                    return Err(error);
+                }
                 Ok(json!({"value": format!("fake-secret-{}",w.secrets),
                     "expires_at": time::OffsetDateTime::now_utc().unix_timestamp() + w.secret_ttl.take().unwrap_or(600)}))
             }
@@ -125,7 +145,7 @@ impl Backend for Fake {
                     None => Ok(json!([])),
                 }
             }
-            "/auth/v1/logout" => Ok(Value::Null),
+            "/auth/v1/logout?scope=local" => Ok(Value::Null),
             _ => unreachable!(),
         }
     }
@@ -345,7 +365,7 @@ fn spell_check_rejects_only_selections_over_the_character_limit() {
     assert!(
         matches!(rig.finish(), UiEvent::Message { text, .. } if text == "That selection is too long to spell check.")
     );
-    assert!(rig.fake.world().requests.is_empty());
+    assert_eq!(rig.fake.world().requests.len(), 0);
     rig.fake.world().selection.pop();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
@@ -497,11 +517,11 @@ fn backup_failure_explains_why_nothing_was_pasted() {
 #[test]
 fn credentials_stay_out_of_logs_settings_and_status() {
     let rig = Rig::new();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     assert_eq!(
         rig.engine.status().unwrap().email.as_deref(),
         Some("duma@example.com")
     );
-    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     rig.engine.log.flush();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
     let status = json!(rig.engine.status().unwrap()).to_string();
@@ -565,26 +585,44 @@ fn expired_access_rotates_the_stored_refresh_token() {
 }
 
 #[test]
-fn offline_startup_keeps_refresh_token_and_recovers_on_next_action() {
+fn startup_binds_before_refresh_and_records_while_offline() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
     let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
         w.refresh_error = Some(Error::Offline);
+        w.refresh_wait = Some((started, wait));
     });
-    assert!(rig.engine.status().unwrap().email.is_none());
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    let status = rig.engine.status().unwrap();
+    assert!(status.signed_in && status.email.is_none() && status.busy);
+    assert_eq!(rig.fake.world().recordings, 1);
+    resume.send(()).unwrap();
+    rig.release();
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Check your internet connection"))
+    );
+    assert!(rig.engine.status().unwrap().signed_in);
+    assert_eq!(rig.fake.world().credential_reads, 1);
     assert_eq!(
         rig.fake.world().keychain.as_deref(),
         Some("fake-credential")
     );
     rig.fake.world().refresh_error = None;
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
-    assert_eq!(rig.fake.world().refreshes, 2);
+    assert!(rig.engine.status().unwrap().email.is_some());
 }
 
 #[test]
 fn rejected_refresh_clears_session() {
+    let (tx, rx) = mpsc::channel();
     let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
         w.refresh_error = Some(Error::Rejected);
+        w.cleared = Some(tx);
     });
-    assert!(rig.engine.status().unwrap().email.is_none());
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(!rig.engine.status().unwrap().signed_in);
     assert!(rig.fake.world().keychain.is_none());
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::ShowSettings));
@@ -614,11 +652,13 @@ async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
     rig.dictate();
     rig.engine.sign_out().await.unwrap();
     assert!(rig.fake.world().keychain.is_none());
+    assert!(!rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_none());
     rig.engine
         .account(Some(("code".into(), "verifier".into())))
         .await
         .unwrap();
+    assert!(rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_some());
     rig.press(Action::PasteLast);
     assert!(
@@ -626,6 +666,29 @@ async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
     );
     rig.dictate();
     assert_eq!(rig.fake.world().secrets, 2);
+}
+
+#[test]
+fn unauthorized_requests_refresh_access_on_the_next_call() {
+    let (tx, rx) = mpsc::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.token_error = Some(Error::Unauthorized);
+        w.prefetched = Some(tx);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().refreshes, 2);
+    rig.fake.world().model_error = Some(Error::Unauthorized);
+    rig.fake.world().selection = "typo".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    rig.fake.world().newest = Some(Err(Error::Unauthorized));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().refreshes, 3);
+    rig.fake.world().model_error = None;
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().refreshes, 4);
 }
 
 #[test]
@@ -793,6 +856,19 @@ impl Rig {
             }
         }
         rows
+    }
+}
+
+#[test]
+fn only_live_failures_before_session_ready_replace_the_secret() {
+    for (ready, expected) in [(None, 2), (Some(10), 1)] {
+        let rig = Rig::new();
+        rig.fake.world().live.session_ready_ms = ready;
+        rig.fake.world().live.error = Some("disconnected".into());
+        assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+        rig.fake.world().live.error = None;
+        assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+        assert_eq!(rig.fake.world().secrets, expected);
     }
 }
 

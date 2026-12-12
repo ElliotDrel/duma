@@ -14,7 +14,7 @@ There are no installers yet. Run it from source (below).
 
 Open Settings from the menu bar on macOS or the system tray on Windows. Duma opens it automatically on first run.
 
-1. Once the backend is ready, choose **Sign in with Google**. Finish in your browser and return to Settings. Your email and **Sign out** appear when you’re signed in.
+1. Once the backend is ready, choose **Sign in with Google**. Finish in your browser and return to Settings. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
 2. Select an input or keep **System default**, then choose **Test microphone**. Allow microphone access if prompted. The one-second test stays on your computer and is discarded.
 3. On macOS, grant Accessibility access. Choose **Restart Duma** if shortcuts are still off.
 4. Hold the **Dictate** shortcut, speak, then release. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel.

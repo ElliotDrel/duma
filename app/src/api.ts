@@ -12,6 +12,7 @@ export type Settings = {
 };
 
 export type Status = {
+  signed_in: boolean;
   email: string | null;
   settings_warning: string | null;
   accessibility_trusted: boolean;

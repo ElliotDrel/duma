@@ -20,7 +20,7 @@ use crate::{config, secrets};
 pub(crate) const SIGN_IN: &str = "Sign in to Duma in Settings first.";
 const EXCHANGE: &str = "/auth/v1/token?grant_type=pkce";
 const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
-const LOGOUT: &str = "/auth/v1/logout";
+const LOGOUT: &str = "/auth/v1/logout?scope=local";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
 const NEWEST: &str =
@@ -238,30 +238,43 @@ fn now() -> i64 {
 
 #[derive(Default)]
 struct Cache {
+    refresh: Option<String>,
     access: Option<Token>,
     secret: Option<Token>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Account {
+    pub signed_in: bool,
+    pub email: Option<String>,
+}
+
 pub(crate) struct Session {
     // Status must stay responsive while a token request is in flight.
-    email: watch::Sender<Option<String>>,
+    account: watch::Sender<Account>,
     cache: Mutex<Cache>,
 }
 impl Session {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(refresh: Option<String>) -> Arc<Self> {
         Arc::new(Self {
-            email: watch::Sender::new(None),
-            cache: Mutex::default(),
+            account: watch::Sender::new(Account {
+                signed_in: refresh.is_some(),
+                email: None,
+            }),
+            cache: Mutex::new(Cache {
+                refresh,
+                ..Cache::default()
+            }),
         })
     }
 
-    pub(crate) fn email(&self) -> Option<String> {
-        self.email.borrow().clone()
+    pub(crate) fn account(&self) -> Account {
+        self.account.borrow().clone()
     }
 
     fn clear(&self, backend: &impl Backend, cache: &mut Cache) -> Result<(), Error> {
         *cache = Cache::default();
-        self.email.send_replace(None);
+        self.account.send_replace(Account::default());
         backend.save(None)
     }
 
@@ -273,7 +286,11 @@ impl Session {
     ) -> Result<String, Error> {
         let auth: Auth = serde_json::from_value(response).map_err(|_| Error::Other)?;
         backend.save(Some(&auth.refresh_token))?;
-        self.email.send_replace(Some(auth.user.email));
+        cache.refresh = Some(auth.refresh_token);
+        self.account.send_replace(Account {
+            signed_in: true,
+            email: Some(auth.user.email),
+        });
         cache.access = Some(Token {
             value: auth.access_token.clone(),
             expires_at: now() + auth.expires_in,
@@ -302,7 +319,7 @@ impl Session {
         {
             return Ok(token.value.clone());
         }
-        let token = backend.load()?.ok_or(Error::SignedOut)?;
+        let token = cache.refresh.as_deref().ok_or(Error::SignedOut)?;
         let body = json!({"refresh_token":token});
         match backend.send(REFRESH, None, Some(body)).await {
             Ok(auth) => self.install(backend, cache, auth),
@@ -312,16 +329,6 @@ impl Session {
             }
             Err(error) => Err(error),
         }
-    }
-
-    pub(crate) async fn restore(self: &Arc<Self>, backend: &impl Backend) -> Result<(), Error> {
-        let mut cache = self.cache.lock().await;
-        match self.access(backend, &mut cache).await {
-            Ok(_) => self.prefetch(backend),
-            Err(Error::SignedOut | Error::Unauthorized) => {}
-            Err(error) => return Err(error),
-        }
-        Ok(())
     }
 
     pub(crate) async fn sign_out(&self, backend: &impl Backend) -> Result<(), Error> {
@@ -334,7 +341,7 @@ impl Session {
         Ok(())
     }
 
-    fn prefetch(self: &Arc<Self>, backend: &impl Backend) {
+    pub(crate) fn prefetch(self: &Arc<Self>, backend: &impl Backend) {
         let session = Arc::clone(self);
         let backend = backend.clone();
         tokio::spawn(async move {
@@ -363,7 +370,14 @@ impl Session {
             if kind == Credential::Access {
                 return Ok(access);
             }
-            let response = backend.send(TOKEN, Some(&access), None).await?;
+            let response = backend
+                .send(TOKEN, Some(&access), None)
+                .await
+                .inspect_err(|error| {
+                    if *error == Error::Unauthorized {
+                        cache.access = None;
+                    }
+                })?;
             let secret: Token = serde_json::from_value(response).map_err(|_| Error::Other)?;
             let value = secret.value.clone();
             cache.secret = Some(secret);
@@ -377,13 +391,30 @@ impl Session {
         self.credential(backend, Credential::Realtime).await
     }
 
+    pub(crate) async fn forget_secret(&self) {
+        self.cache.lock().await.secret = None;
+    }
+
+    async fn request(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        let access = self.credential(backend, Credential::Access).await?;
+        let result = backend.send(path, Some(&access), body).await;
+        if matches!(result, Err(Error::Unauthorized)) {
+            self.cache.lock().await.access = None;
+        }
+        result
+    }
+
     pub(crate) async fn polish(
         self: &Arc<Self>,
         backend: &impl Backend,
         body: Value,
     ) -> Result<Polished, Error> {
-        let access = self.credential(backend, Credential::Access).await?;
-        let response = backend.send(POLISH, Some(&access), Some(body)).await?;
+        let response = self.request(backend, POLISH, Some(body)).await?;
         serde_json::from_value(response).map_err(|_| Error::Other)
     }
 
@@ -391,8 +422,7 @@ impl Session {
         self: &Arc<Self>,
         backend: &impl Backend,
     ) -> Result<Option<(uuid::Uuid, String)>, Error> {
-        let access = self.credential(backend, Credential::Access).await?;
-        let rows = backend.send(NEWEST, Some(&access), None).await?;
+        let rows = self.request(backend, NEWEST, None).await?;
         let Some(output) = rows[0]["output"].as_str() else {
             return Ok(None);
         };
