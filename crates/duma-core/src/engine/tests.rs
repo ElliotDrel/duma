@@ -309,6 +309,18 @@ fn k6_spell_check_requires_original_field_and_keeps_result_for_paste_last() {
 }
 
 #[test]
+fn changed_field_names_the_current_paste_last_shortcut() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.hotkeys.paste_last = "Ctrl+K".into();
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().selection = "helo".into();
+    rig.fake.world().switch_to = Some("Mail".into());
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Ctrl+K")));
+}
+
+#[test]
 fn k4_readable_field_supplies_prompt_context_and_smart_spacing() {
     let rig = Rig::new();
     rig.fake.world().before = "Intro".into();

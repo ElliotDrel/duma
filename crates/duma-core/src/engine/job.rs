@@ -382,7 +382,8 @@ impl<P: Ports> Job<P> {
         if let Some(field) = original {
             ensure!(
                 !private && self.ports.focused(field),
-                "The field changed before the result was ready. Press paste-last to insert it."
+                "The field changed. Press {} to insert the result.",
+                settings.hotkeys.paste_last
             );
         }
         self.mark("paste_started");
