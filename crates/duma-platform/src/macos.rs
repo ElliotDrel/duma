@@ -28,6 +28,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSString};
 
+use crate::insert::Shortcut;
 use crate::{AppContext, FieldInfo, FieldState, Focus};
 
 const HID_SYSTEM_STATE: i32 = 1;
@@ -447,15 +448,14 @@ pub(crate) fn modifiers_down() -> bool {
     flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
 }
 
-/// Sends Cmd+<letter>. Fails without Accessibility trust, where macOS would drop it silently.
-pub(crate) fn send_shortcut(letter: char) -> Result<()> {
+/// Sends Cmd+V or Cmd+C. Fails without Accessibility trust, where macOS would drop it silently.
+pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
     if !accessibility_trusted() {
         bail!("Duma needs Accessibility permission to paste");
     }
-    let key = match letter {
-        'v' => KEY_V,
-        'c' => KEY_C,
-        _ => bail!("unsupported shortcut letter {letter}"),
+    let key = match shortcut {
+        Shortcut::Paste => KEY_V,
+        Shortcut::Copy => KEY_C,
     };
     // SAFETY: HID_SYSTEM_STATE is a valid CGEventSourceStateID.
     let source = unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) };

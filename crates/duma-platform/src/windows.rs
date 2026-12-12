@@ -31,7 +31,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
@@ -39,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{AgileReference, BOOL, Interface, PWSTR, w};
 
+use crate::insert::Shortcut;
 use crate::{AppContext, FieldInfo, FieldState, Focus};
 
 /// UIA calls into a hung app block for up to 20 s by default.
@@ -365,10 +367,13 @@ fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// Sends Ctrl+<letter> as one atomic `SendInput` batch. Elevated targets drop it silently (UIPI);
+/// Sends Ctrl+V or Ctrl+C as one atomic `SendInput` batch. Elevated targets drop it silently (UIPI);
 /// check `AppContext::is_elevated` first.
-pub(crate) fn send_shortcut(letter: char) -> Result<()> {
-    let vk = VIRTUAL_KEY(u16::try_from(u32::from(letter.to_ascii_uppercase()))?);
+pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
+    let vk = match shortcut {
+        Shortcut::Paste => VK_V,
+        Shortcut::Copy => VK_C,
+    };
     let inputs = [
         key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
         key(vk, KEYBD_EVENT_FLAGS(0)),

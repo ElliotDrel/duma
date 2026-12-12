@@ -23,6 +23,13 @@ const PASTE_GRACE: Duration = Duration::from_millis(400);
 const COPY_TIMEOUT: Duration = Duration::from_millis(400);
 const MODIFIER_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The two shortcuts Duma injects. Each OS maps them to its own modifier and key code.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Shortcut {
+    Paste,
+    Copy,
+}
+
 /// What the field exposed after Duma sent the paste shortcut.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -100,7 +107,7 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
 
     let ours = native::set_clipboard_text(text, &backup)?;
     sleep(PUBLISH_SETTLE);
-    if let Err(error) = native::send_shortcut('v') {
+    if let Err(error) = native::send_shortcut(Shortcut::Paste) {
         restore_clipboard(&backup, ours, &mut report);
         return match report.restore_error {
             Some(restore_error) => Err(error.context(format!(
@@ -146,7 +153,7 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
     wait_modifiers()?;
     let backup = save_clipboard()?;
     let before = clipboard_sequence();
-    if let Err(error) = native::send_shortcut('c') {
+    if let Err(error) = native::send_shortcut(Shortcut::Copy) {
         // A shortcut that failed part way may still have copied, so put the clipboard back.
         let sequence = clipboard_sequence();
         if sequence != before {

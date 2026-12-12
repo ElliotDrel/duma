@@ -162,8 +162,14 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     }
     let engine =
         Engine::start(paths, ui, startup).map_err(|error| format!("starting engine: {error:#}"))?;
-    let status = engine.status()?;
-    let needs_mic = engine.settings()?.tested_microphone.is_none();
+    let status = engine
+        .status()
+        .map_err(|error| format!("reading engine status: {error:#}"))?;
+    let needs_mic = engine
+        .settings()
+        .map_err(|error| format!("reading settings: {error:#}"))?
+        .tested_microphone
+        .is_none();
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app
