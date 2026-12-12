@@ -12,24 +12,15 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::config;
 
 pub(super) type Stop = Box<dyn FnOnce() -> Result<(Vec<f32>, Value)>>;
-pub(super) trait Microphone {
+pub(super) trait Ports: Clone + Send + 'static {
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop>;
-}
-
-pub(super) trait Speech {
     fn live(
         &self,
         key: &str,
         audio: UnboundedReceiver<Vec<i16>>,
     ) -> impl Future<Output = Transcript> + Send;
     async fn fallback(&self, key: &str, wav: Vec<u8>) -> FileTranscript;
-}
-
-pub(super) trait Model {
     async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome;
-}
-
-pub(super) trait Desktop {
     fn key(&self) -> Option<String>;
     fn store_key(&self, key: &str) -> Result<()>;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
@@ -48,15 +39,13 @@ pub(super) struct Native {
     pub client: ResponsesClient,
 }
 
-#[cfg(not(feature = "audio"))]
-impl Microphone for Native {
+impl Ports for Native {
+    #[cfg(not(feature = "audio"))]
     fn record(&self, _device: Option<String>, _chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
         anyhow::bail!("microphone capture is disabled in this build")
     }
-}
 
-#[cfg(feature = "audio")]
-impl Microphone for Native {
+    #[cfg(feature = "audio")]
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
         let recording = duma_platform::audio::start(
             device,
@@ -70,9 +59,7 @@ impl Microphone for Native {
             Ok((samples, serde_json::to_value(stats)?))
         }))
     }
-}
 
-impl Speech for Native {
     async fn live(&self, key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         let client = self.client.clone();
         let warm_key = key.to_owned();
@@ -94,15 +81,11 @@ impl Speech for Native {
             .transcribe_wav(key, config::FALLBACK_TRANSCRIPTION_MODEL, wav, None)
             .await
     }
-}
 
-impl Model for Native {
     async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome {
         self.client.create(key, request).await
     }
-}
 
-impl Desktop for Native {
     fn key(&self) -> Option<String> {
         crate::secrets::api_key()
     }

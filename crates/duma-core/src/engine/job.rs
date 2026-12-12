@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::ports::{Desktop, Microphone, Model, Speech};
+use super::ports::Ports;
 use super::{Action, Level, State, UiEvent};
 use crate::config::{self, ModelConfig};
 use crate::log::now_rfc3339;
@@ -28,16 +28,9 @@ enum Stage {
     Fallback,
     Selection,
     Polish,
+    SpellCheck,
     Delivery,
     LastResult,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum Run<'a> {
-    Dictate { audio: &'a Audio, outcome: Outcome },
-    SpellCheck { outcome: Correction },
-    PasteLast { outcome: Outcome },
 }
 
 #[derive(Serialize)]
@@ -48,6 +41,7 @@ enum Outcome {
         text: String,
         delivery: InsertReport,
     },
+    Unchanged,
     Cancelled,
     Failed {
         stage: Stage,
@@ -55,15 +49,7 @@ enum Outcome {
     },
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Correction {
-    Unchanged,
-    #[serde(untagged)]
-    Attempt(Outcome),
-}
-
-fn excluded(focus: &mut Focus, settings: &Settings) -> bool {
+fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
     let app = &mut focus.app;
     if settings.is_excluded(app.app_name.as_deref(), app.app_id.as_deref()) {
         app.window_title = None;
@@ -72,9 +58,9 @@ fn excluded(focus: &mut Focus, settings: &Settings) -> bool {
     false
 }
 
-fn capture(desktop: &impl Desktop, settings: &Settings) -> Focus {
+fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
     let mut focus = desktop.focus();
-    if !excluded(&mut focus, settings) && !focus.info.is_secure {
+    if !redact_if_excluded(&mut focus, settings) && !focus.info.is_secure {
         desktop.read(&mut focus);
     }
     focus
@@ -105,7 +91,7 @@ pub(super) struct Job<P> {
     evidence: serde_json::Map<String, Value>,
 }
 
-impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
+impl<P: Ports> Job<P> {
     pub(super) fn new(at: Instant, state: &State, ports: P) -> Self {
         Self {
             ports,
@@ -132,22 +118,19 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         mut self,
         action: Action,
         result: Option<Result<Ready>>,
-        state: &mut State,
+        settings: &Settings,
+        last: &mut Option<String>,
     ) -> UiEvent {
         let result = match result {
             Some(Ok(Ready::Paste(text, target))) => {
-                state.last = Some(text.as_str().into());
-                self.paste(&text, target.as_deref(), &state.settings)
+                *last = Some(text.clone());
+                self.paste(&text, target.as_deref(), settings)
                     .map(|report| Outcome::Completed {
                         text,
                         delivery: report,
                     })
             }
-            Some(Ok(Ready::Unchanged)) => {
-                let outcome = Correction::Unchanged;
-                self.log(&Run::SpellCheck { outcome });
-                return UiEvent::message(Level::Info, "Spell check: no changes needed.");
-            }
+            Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
             None => Ok(Outcome::Cancelled),
         };
@@ -155,7 +138,11 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             stage: self.stage,
             error: error.to_string(),
         });
-        let event = match (&outcome, &self.audio) {
+        self.log(action, &outcome);
+        match (outcome, &self.audio) {
+            (Outcome::Unchanged, _) => {
+                UiEvent::message(Level::Info, "Spell check: no changes needed.")
+            }
             (Outcome::Failed { error, .. }, Audio::Failed(_)) => UiEvent::message(
                 Level::Error,
                 format!("{error} The audio could not be saved."),
@@ -167,47 +154,36 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             (Outcome::Cancelled, _) => UiEvent::Idle,
             (Outcome::Completed { text, delivery }, _) => UiEvent::Done {
                 paste_outcome: delivery.paste_outcome,
-                text: text.clone(),
+                text,
                 ms: self.at.elapsed().as_millis(),
             },
-        };
-        let run = match action {
-            Action::Dictate => Run::Dictate {
-                audio: &self.audio,
-                outcome,
-            },
-            Action::SpellCheck => Run::SpellCheck {
-                outcome: Correction::Attempt(outcome),
-            },
-            Action::PasteLast => Run::PasteLast { outcome },
-            Action::Cancel => unreachable!("cancel cannot start a run"),
-        };
-        self.log(&run);
-        event
+        }
     }
 
-    fn log(&self, run: &Run<'_>) {
-        self.snapshot.log.event(
-            "run_completed",
-            json!({
-                "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
-                "started_at": self.started_at, "timings": self.timings,
-                "run":run,"evidence":self.evidence,
-            }),
-        );
+    fn log(&self, action: Action, outcome: &Outcome) {
+        let mut data = json!({
+            "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
+            "started_at": self.started_at, "timings": self.timings,
+            "run": {"action": action, "outcome": outcome}, "evidence": self.evidence,
+        });
+        if action == Action::Dictate {
+            data["run"]["audio"] = json!(self.audio);
+        } else if matches!(outcome, Outcome::Unchanged) {
+            // Schema 2 stores an unchanged spell check as a string.
+            data["run"]["outcome"] = json!("unchanged");
+        }
+        self.snapshot.log.event("run_completed", data);
     }
 
     pub(super) async fn prepare(
         &mut self,
         action: Action,
         release: oneshot::Receiver<Option<Instant>>,
+        last: Option<&str>,
     ) -> Result<Ready> {
         if action == Action::PasteLast {
             self.stage = Stage::LastResult;
-            return self
-                .snapshot
-                .last
-                .take()
+            return last
                 .map(|text| Ready::Paste(text.to_string(), None))
                 .ok_or_else(|| anyhow!("Nothing to paste yet."));
         }
@@ -219,12 +195,13 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         }
         self.stage = Stage::Selection;
         let mut focus = self.ports.focus();
-        let private = excluded(&mut focus, &self.snapshot.settings);
+        let private = redact_if_excluded(&mut focus, &self.snapshot.settings);
         ensure!(!private, "Spell check is unavailable in excluded apps.");
         ensure!(!focus.info.is_secure, "Cannot check a password field.");
         self.ports.read(&mut focus);
         self.note_focus(&focus);
         let source = self.selection(&focus)?;
+        self.stage = Stage::SpellCheck;
         self.working("Spell check");
         let output = self
             .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
@@ -309,6 +286,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             window_title: focus.app.window_title,
             before_cursor,
         };
+        self.stage = Stage::Polish;
         self.working("Cleaning up");
         let polished = self
             .model(&key, config::POLISH, prompts::dictation(spoken, &context))
@@ -367,7 +345,6 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         model: ModelConfig,
         prompt: (String, String),
     ) -> Option<String> {
-        self.stage = Stage::Polish;
         let request = model.request(prompt);
         self.mark("model_sent");
         let outcome = self.ports.complete(key, &request).await;
@@ -388,7 +365,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
     ) -> Result<InsertReport> {
         self.stage = Stage::Delivery;
         let mut now = self.ports.focus();
-        let private = excluded(&mut now, settings);
+        let private = redact_if_excluded(&mut now, settings);
         self.evidence
             .insert("focus_at_paste".into(), json!(now.app));
         if now.app.is_elevated {

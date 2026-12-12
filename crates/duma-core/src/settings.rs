@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use crate::engine::Mode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -65,21 +64,6 @@ pub struct Settings {
     /// Input device name; `None` uses the system default.
     pub microphone: Option<String>,
     pub capture: Capture,
-}
-
-impl Hotkeys {
-    /// Hotkey bindings as (action name, shortcut).
-    pub(crate) fn bindings(&self, mode: Mode) -> Vec<(String, String)> {
-        let mut bindings = vec![
-            ("dictate".to_string(), self.dictate.clone()),
-            ("spell_check".to_string(), self.spell_check.clone()),
-            ("paste_last".to_string(), self.paste_last.clone()),
-        ];
-        if mode == Mode::Active {
-            bindings.push(("cancel".to_string(), self.cancel.clone()));
-        }
-        bindings
-    }
 }
 
 impl Settings {
@@ -193,6 +177,7 @@ mod tests {
 
     #[test]
     fn cancel_binding_only_on_request() {
+        use crate::engine::Mode;
         let settings = Settings::default();
         assert!(
             !settings

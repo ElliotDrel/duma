@@ -37,7 +37,7 @@ impl Fake {
     }
 }
 
-impl Microphone for Fake {
+impl Ports for Fake {
     fn record(
         &self,
         _device: Option<String>,
@@ -48,8 +48,7 @@ impl Microphone for Fake {
             Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
         }))
     }
-}
-impl Speech for Fake {
+
     async fn live(&self, _key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         assert_eq!(audio.recv().await, Some(vec![1, 2]));
         self.pause(Block::Live).await;
@@ -60,8 +59,7 @@ impl Speech for Fake {
         self.pause(Block::Fallback).await;
         self.world().fallback.clone()
     }
-}
-impl Model for Fake {
+
     async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome {
         self.pause(Block::Model).await;
         let mut w = self.world();
@@ -76,12 +74,6 @@ impl Model for Fake {
             ..Default::default()
         }
     }
-}
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unexpected clipboard access or paste targets must fail the test even if the engine handles errors"
-)]
-impl Desktop for Fake {
     fn key(&self) -> Option<String> {
         self.world().keychain.clone()
     }
@@ -118,12 +110,24 @@ impl Desktop for Fake {
     fn focused(&self, original: &Focus) -> bool {
         original.app.app_name.as_ref() == Some(&self.world().app)
     }
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unexpected clipboard access or target must fail the test"
+    )]
     fn copy_selection(&self) -> Result<Option<String>> {
         panic!("unexpected clipboard read")
     }
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unexpected clipboard access or target must fail the test"
+    )]
     fn clipboard(&self, _text: &str) -> Result<()> {
         panic!("unexpected clipboard write")
     }
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unexpected clipboard access or target must fail the test"
+    )]
     fn paste(&self, text: &str, target: Option<&Focus>) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
@@ -314,6 +318,7 @@ fn failed_spell_check_never_touches_selection() {
     ));
     let w = rig.fake.world();
     assert_eq!(w.selection, "unchanged");
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "spell_check");
     assert_eq!(w.pastes.len(), 0);
 }
 
@@ -376,15 +381,6 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
         rig.finish();
     }
     assert_eq!(rig.fake.world().before, "Hello.Hello.");
-    assert_eq!(crate::text::strip_wrapping("<text>Hi</text>"), "Hi");
-    for s in [
-        "<text>Hi",
-        "Hi</text>",
-        "a<text>Hi</text>",
-        "<text>a</text><text>b</text>",
-    ] {
-        assert_eq!(crate::text::strip_wrapping(s), s);
-    }
 }
 
 #[test]

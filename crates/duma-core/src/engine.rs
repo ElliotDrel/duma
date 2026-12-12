@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -20,12 +20,12 @@ use crate::log::EventLog;
 use crate::paths::{Channel, Paths};
 use crate::settings::Settings;
 use job::Job;
-use ports::{Desktop, Microphone, Model, Native, Speech};
+use ports::{Native, Ports};
 
 /// Logical shortcuts. Only the platform adapter deals with names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Action {
+enum Action {
     Dictate,
     SpellCheck,
     PasteLast,
@@ -36,6 +36,25 @@ pub enum Action {
 pub(crate) enum Mode {
     Idle,
     Active,
+}
+
+const DICTATE: &str = "dictate";
+const SPELL_CHECK: &str = "spell_check";
+const PASTE_LAST: &str = "paste_last";
+const CANCEL: &str = "cancel";
+
+impl crate::settings::Hotkeys {
+    pub(crate) fn bindings(&self, mode: Mode) -> Vec<(String, String)> {
+        let mut bindings = vec![
+            (DICTATE.into(), self.dictate.clone()),
+            (SPELL_CHECK.into(), self.spell_check.clone()),
+            (PASTE_LAST.into(), self.paste_last.clone()),
+        ];
+        if mode == Mode::Active {
+            bindings.push((CANCEL.into(), self.cancel.clone()));
+        }
+        bindings
+    }
 }
 
 enum Event {
@@ -49,8 +68,13 @@ enum Event {
 
 impl Event {
     fn hotkey(event: &HotkeyEvent) -> Option<Self> {
-        use serde::de::value::{Error, StrDeserializer};
-        let action = Action::deserialize(StrDeserializer::<Error>::new(&event.name)).ok()?;
+        let action = match event.name.as_str() {
+            DICTATE => Action::Dictate,
+            SPELL_CHECK => Action::SpellCheck,
+            PASTE_LAST => Action::PasteLast,
+            CANCEL => Action::Cancel,
+            _ => return None,
+        };
         Some(if event.pressed {
             Self::Press(action, event.at)
         } else {
@@ -128,7 +152,6 @@ struct State {
     key: Option<String>,
     ui: UiSink,
     log: EventLog,
-    last: Option<Arc<str>>,
 }
 
 impl Engine {
@@ -164,7 +187,7 @@ impl Engine {
         })
     }
 
-    fn spawn<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static>(
+    fn spawn<P: Ports>(
         paths: Paths,
         ui: UiSink,
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
@@ -187,7 +210,6 @@ impl Engine {
             key: ports.key(),
             ui,
             log: log.clone(),
-            last: None,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -237,7 +259,7 @@ impl Engine {
 }
 
 impl State {
-    fn bind(&self, ports: &impl Desktop, mode: Mode) {
+    fn bind(&self, ports: &impl Ports, mode: Mode) {
         let failed = ports.bind(&self.settings.hotkeys.bindings(mode));
         if !failed.is_empty() {
             self.log.event("hotkeys_failed", json!({"failed":failed}));
@@ -248,7 +270,7 @@ impl State {
         }
     }
 
-    fn command(&mut self, event: Event, ports: &impl Desktop, mode: Mode) {
+    fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
@@ -287,11 +309,7 @@ impl State {
         }
     }
 
-    async fn run(
-        mut self,
-        mut rx: UnboundedReceiver<Event>,
-        ports: impl Desktop + Microphone + Speech + Model + Clone + Send + 'static,
-    ) {
+    async fn run(mut self, mut rx: UnboundedReceiver<Event>, ports: impl Ports) {
         self.bind(&ports, Mode::Idle);
         self.log.event(
             "engine_started",
@@ -302,6 +320,7 @@ impl State {
             }),
         );
         let mut idle_since = None;
+        let mut last: Option<String> = None;
         while let Some(event) = rx.recv().await {
             let Event::Press(action, at) = event else {
                 self.command(event, &ports, Mode::Idle);
@@ -317,7 +336,7 @@ impl State {
             let (stop, release) = oneshot::channel();
             let mut stop = (action == Action::Dictate).then_some(stop);
             let result = {
-                let work = job.prepare(action, release);
+                let work = job.prepare(action, release, last.as_deref());
                 tokio::pin!(work);
                 loop {
                     tokio::select! {
@@ -342,7 +361,7 @@ impl State {
                 }
             };
             self.bind(&ports, Mode::Idle);
-            let shown = job.finish(action, result, &mut self);
+            let shown = job.finish(action, result, &self.settings, &mut last);
             idle_since = Some(Instant::now());
             (self.ui)(shown);
         }

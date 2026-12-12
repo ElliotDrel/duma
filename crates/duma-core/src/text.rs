@@ -151,8 +151,22 @@ mod tests {
     }
 
     #[test]
-    fn a13_guard_currently_accepts_lost_negation() {
-        assert!(dictation_guard("do not approve", "Approve.").is_ok());
+    fn g18_strip_only_one_complete_wrapper() {
+        assert_eq!(strip_wrapping("<text>Hi</text>"), "Hi");
+        for s in [
+            "<text>Hi",
+            "Hi</text>",
+            "a<text>Hi</text>",
+            "<text>a</text><text>b</text>",
+        ] {
+            assert_eq!(strip_wrapping(s), s);
+        }
+    }
+
+    #[test]
+    #[ignore = "A13: word counts and overlap cannot detect lost negation"]
+    fn a13_guard_rejects_lost_negation() {
+        assert!(dictation_guard("do not approve", "Approve.").is_err());
     }
 
     #[test]
