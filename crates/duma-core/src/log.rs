@@ -57,7 +57,8 @@ impl EventLog {
                                 .open(&path)
                                 .and_then(|mut file| writeln!(file, "{line}"));
                             if let Err(error) = written {
-                                log::error!("writing {}: {error}", path.display());
+                                // Not log::error!: the logger writes through this thread.
+                                eprintln!("writing {}: {error}", path.display());
                             }
                         }
                     }
@@ -96,6 +97,26 @@ impl EventLog {
     }
 }
 
+/// Backend for the `log` macros, so diagnostics from every crate reach the event log.
+impl log::Log for EventLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        self.event(
+            "diagnostic",
+            json!({
+                "level": record.level().as_str(),
+                "target": record.target(),
+                "message": record.args().to_string(),
+            }),
+        );
+    }
+
+    fn flush(&self) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +141,27 @@ mod tests {
         assert_eq!(lines[1]["a"], 1);
         assert_eq!(lines[0]["channel_name"], "dev");
         assert_eq!(lines[1]["schema"], SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_log_record_becomes_a_diagnostic_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
+        log::Log::log(
+            &log,
+            &log::Record::builder()
+                .level(log::Level::Error)
+                .target("duma_platform::audio")
+                .args(format_args!("microphone failed"))
+                .build(),
+        );
+        log.flush();
+        let entry = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(line["event"], "diagnostic");
+        assert_eq!(line["level"], "ERROR");
+        assert_eq!(line["target"], "duma_platform::audio");
+        assert_eq!(line["message"], "microphone failed");
     }
 }

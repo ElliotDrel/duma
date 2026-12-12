@@ -2,9 +2,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export type InputDevice = { id: string; name: string; is_default: boolean };
+
 export type Settings = {
   hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
   microphone: string | null;
+  tested_microphone: string | null;
   capture: { save_audio: boolean; excluded_apps: string[] };
 };
 
@@ -12,6 +15,8 @@ export type Status = {
   api_key: string | null;
   settings_warning: string | null;
   accessibility_trusted: boolean;
+  listener_running: boolean;
+  shortcut_errors: [keyof Settings["hotkeys"], string][];
   busy: boolean;
   data_dir: string;
   logs_dir: string;
@@ -27,10 +32,14 @@ export type UiEvent =
   | { type: "idle" };
 
 export const api = {
+  inputDevices: () => invoke<[InputDevice[], boolean]>("input_devices"),
+  testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: () => invoke<Status>("status"),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  setApiKey: (key: string) => invoke<void>("set_api_key", { key }),
+  setApiKey: (key: string) => invoke<string>("set_api_key", { key }),
+  setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),
+  restart: () => invoke<void>("restart"),
   requestAccessibility: () => invoke<void>("request_accessibility"),
 };
 

@@ -5,12 +5,14 @@ mod update;
 
 use std::sync::Arc;
 
-use duma_core::engine::{Engine, Status, UiEvent, UiSink};
+use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::paths::{Channel, Paths};
+use duma_core::platform::audio::{self, InputDevice};
 use duma_core::settings::Settings;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 
 type CommandResult<T> = Result<T, String>;
 
@@ -37,9 +39,48 @@ fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult
 }
 
 #[tauri::command]
+async fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<&'static str> {
+    let engine = engine.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.set_api_key(&key))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn set_api_key(engine: State<'_, Engine>, key: &str) -> CommandResult<()> {
-    engine.set_api_key(key).map_err(err)
+fn set_shortcut_mode(engine: State<'_, Engine>, mode: ShortcutMode) -> CommandResult<()> {
+    engine.set_shortcut_mode(mode).map_err(err)
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle"
+)]
+fn restart(app: AppHandle) {
+    app.request_restart();
+}
+
+#[tauri::command]
+async fn input_devices() -> CommandResult<(Vec<InputDevice>, bool)> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let devices = audio::input_devices().map_err(err)?;
+        Ok((devices, audio::access_denied()))
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn test_microphone(device: Option<String>) -> CommandResult<InputDevice> {
+    tauri::async_runtime::spawn_blocking(move || audio::test_microphone(device))
+        .await
+        .map_err(err)?
+        .map_err(|error| {
+            log::error!("testing microphone: {error:#}");
+            duma_core::engine::microphone_message(&error.to_string()).to_owned()
+        })
 }
 
 #[tauri::command]
@@ -49,6 +90,8 @@ fn request_accessibility() {
 
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -87,13 +130,9 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Startup {
-    Normal,
-    Smoke,
-}
-
 fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     let handle = app.handle().clone();
     if let Err(error) = overlay::create(&handle) {
         if startup == Startup::Smoke {
@@ -104,15 +143,33 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
+            if matches!(event, UiEvent::ShowSettings) {
+                show_main(&ui_handle);
+                return;
+            }
             overlay::on_event(&ui_handle, &event);
             let _ = ui_handle.emit("duma://ui", &event);
         }
     });
-    let engine = Engine::start(Paths::for_channel(Channel::current()), ui)
-        .map_err(|error| format!("starting engine: {error:#}"))?;
+    let paths = Paths::for_channel(Channel::current());
+    // The engine creates settings.json on first launch. Respect the OS setting thereafter.
+    if startup == Startup::Normal
+        && Channel::current() == Channel::Prod
+        && matches!(paths.settings().try_exists(), Ok(false))
+        && let Err(error) = app.autolaunch().enable()
+    {
+        log::error!("enabling launch at login failed: {error}");
+    }
+    let engine =
+        Engine::start(paths, ui, startup).map_err(|error| format!("starting engine: {error:#}"))?;
     let status = engine
         .status()
         .map_err(|error| format!("reading engine status: {error:#}"))?;
+    let needs_mic = engine
+        .settings()
+        .map_err(|error| format!("reading settings: {error:#}"))?
+        .tested_microphone
+        .is_none();
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app
@@ -129,8 +186,12 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Smoke {
         return Ok(());
     }
-    if status.api_key.is_none()
+    if needs_mic
+        || audio::access_denied()
+        || status.api_key.is_none()
         || !status.accessibility_trusted
+        || !status.listener_running
+        || !status.shortcut_errors.is_empty()
         || status.settings_warning.is_some()
     {
         show_main(&handle);
@@ -161,6 +222,9 @@ pub fn run() -> tauri::Result<()> {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }));
+        if Channel::current() == Channel::Prod {
+            builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+        }
     }
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
@@ -205,6 +269,10 @@ pub fn run() -> tauri::Result<()> {
             save_settings,
             set_api_key,
             request_accessibility,
+            input_devices,
+            test_microphone,
+            restart,
+            set_shortcut_mode,
         ])
         .run(context)
 }

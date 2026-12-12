@@ -76,6 +76,23 @@ struct Hook {
     worker: JoinHandle<()>,
 }
 
+/// Check a shortcut against earlier bindings, including when it is currently inactive.
+pub fn validate(binding: &str, earlier: &[(String, String)]) -> Result<(), &'static str> {
+    if binding.trim().is_empty() {
+        return Ok(());
+    }
+    let key = binding
+        .parse::<Hotkey>()
+        .map_err(|_| "Choose a valid shortcut.")?;
+    if earlier
+        .iter()
+        .any(|(_, other)| other.parse::<Hotkey>().ok() == Some(key))
+    {
+        return Err("Already in use. Choose another shortcut.");
+    }
+    Ok(())
+}
+
 /// Owns the hotkey hook. Bindings can be replaced at runtime.
 #[derive(Clone, Debug)]
 pub struct Hotkeys {
@@ -188,5 +205,19 @@ impl Hotkeys {
             }
         }
         failed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate;
+
+    #[test]
+    fn validate_accepts_blank_and_rejects_duplicates_and_nonsense() {
+        let earlier = [("dictate".to_owned(), "Ctrl+Alt+Space".to_owned())];
+        assert_eq!(validate("", &earlier), Ok(()));
+        assert_eq!(validate("Ctrl+Alt+V", &earlier), Ok(()));
+        assert!(validate("Ctrl+Alt+Space", &earlier).is_err());
+        assert!(validate("not a shortcut", &earlier).is_err());
     }
 }

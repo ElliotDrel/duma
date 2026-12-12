@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use duma_openai::responses::KeyCheck;
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -57,11 +58,21 @@ impl crate::settings::Hotkeys {
     }
 }
 
+/// Route key presses to global actions or to the focused shortcut field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutMode {
+    Global,
+    Record,
+}
+
 enum Event {
     Press(Action, Instant),
     Release(Action, Instant),
+    RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
+    CheckKey(String, mpsc::Sender<KeyCheck>),
     Key(String, mpsc::Sender<Result<()>>),
     Status(mpsc::Sender<Status>),
 }
@@ -87,6 +98,7 @@ impl Event {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
+    ShowSettings,
     Listening,
     Working {
         label: &'static str,
@@ -129,12 +141,37 @@ pub struct Status {
     pub api_key: Option<String>,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
+    pub listener_running: bool,
+    pub shortcut_errors: Vec<(String, String)>,
     /// A dictation, spell check or paste is in progress.
     pub busy: bool,
     pub data_dir: String,
     pub logs_dir: String,
     pub channel: Channel,
     pub version: &'static str,
+}
+
+/// Smoke checks exercise initialization without reading credentials or intercepting keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    Normal,
+    Smoke,
+}
+
+/// The same recovery advice applies to a test recording and a dictation.
+pub fn microphone_message(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("denied") || error.contains("permission") {
+        "Microphone access is off, so allow Duma in system privacy settings."
+    } else if error.contains("no input received") || error.contains("never delivered audio") {
+        "No audio arrived, so check your microphone and try again."
+    } else if error.contains("silent") {
+        "The microphone was silent, so unmute it or speak during the test."
+    } else if error.contains("in use") {
+        "The microphone is busy, so close other recording apps and retry."
+    } else {
+        "Duma couldn’t open the microphone, so connect one or choose another in Settings."
+    }
 }
 
 /// Handle to the engine thread.
@@ -150,20 +187,33 @@ struct State {
     settings: Settings,
     settings_warning: Option<String>,
     key: Option<String>,
+    shortcut_errors: Vec<(String, String)>,
+    shortcut_mode: ShortcutMode,
     ui: UiSink,
     log: EventLog,
 }
 
 impl Engine {
     /// Starts hotkeys and the engine on its own runtime.
-    pub fn start(paths: Paths, ui: UiSink) -> Result<Self> {
+    pub fn start(paths: Paths, ui: UiSink, startup: Startup) -> Result<Self> {
         duma_openai::install_crypto_provider();
-        Self::spawn(paths, ui, |events, ui| {
+        Self::spawn(paths, ui, startup, |events, ui| {
+            let client =
+                duma_openai::responses::ResponsesClient::new().context("creating HTTP client")?;
+            if startup == Startup::Smoke {
+                return Ok(Native {
+                    hotkeys: None,
+                    client,
+                });
+            }
             let (tx, rx) = mpsc::channel();
             let hotkeys = Hotkeys::start(tx)
                 .inspect_err(|e| {
-                    let text = format!("Global shortcuts are unavailable: {e}");
-                    ui(UiEvent::message(Level::Error, text));
+                    log::error!("starting shortcuts: {e}");
+                    ui(UiEvent::message(
+                        Level::Error,
+                        "Shortcuts are off. Restart Duma from Settings.",
+                    ));
                 })
                 .ok();
             let weak = events.downgrade();
@@ -177,21 +227,22 @@ impl Engine {
                         }
                     }
                 })?;
-            Ok(Native {
-                hotkeys,
-                client: duma_openai::responses::ResponsesClient::new()
-                    .context("creating HTTP client")?,
-            })
+            Ok(Native { hotkeys, client })
         })
     }
 
     fn spawn<P: Ports>(
         paths: Paths,
         ui: UiSink,
+        startup: Startup,
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
         paths.ensure()?;
         let log = EventLog::open(paths.logs(), Channel::current()).context("starting event log")?;
+        // Warnings and errors from every crate go to the same file as the run records.
+        if log::set_boxed_logger(Box::new(log.clone())).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
         let (settings, settings_warning) = match Settings::load(&paths.settings()) {
             Ok(settings) => (settings, None),
             Err(error) => (
@@ -205,7 +256,13 @@ impl Engine {
             paths,
             settings,
             settings_warning,
-            key: ports.key(),
+            shortcut_errors: Vec::new(),
+            shortcut_mode: ShortcutMode::Global,
+            key: if startup == Startup::Normal {
+                ports.key()
+            } else {
+                None
+            },
             ui,
             log: log.clone(),
         };
@@ -236,10 +293,26 @@ impl Engine {
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         self.request(|reply| Event::Configure(settings, reply))?
     }
-    /// Updates the system keychain.
-    pub fn set_api_key(&self, key: &str) -> Result<()> {
-        self.request(|reply| Event::Key(key.trim().to_owned(), reply))?
+    /// Verifies a replacement before overwriting the stored key. Empty clears it.
+    pub fn set_api_key(&self, key: &str) -> Result<&'static str> {
+        let key = key.trim();
+        let message = if key.is_empty() {
+            "Key removed"
+        } else {
+            match self.request(|reply| Event::CheckKey(key.to_owned(), reply))? {
+                KeyCheck::Accepted => "Key works",
+                KeyCheck::Rejected => anyhow::bail!("OpenAI rejected this key"),
+                KeyCheck::Unavailable => "Key saved, but Duma couldn’t check it with OpenAI.",
+            }
+        };
+        self.request(|reply| Event::Key(key.to_owned(), reply))??;
+        Ok(message)
     }
+    /// Temporarily release registered keys so the Settings window can record them.
+    pub fn set_shortcut_mode(&self, mode: ShortcutMode) -> Result<()> {
+        self.request(|reply| Event::RecordShortcut(mode, reply))?
+    }
+
     /// Reports readiness to the shell.
     pub fn status(&self) -> Result<Status> {
         self.request(Event::Status)
@@ -251,19 +324,40 @@ impl Engine {
 }
 
 impl State {
-    fn bind(&self, ports: &impl Ports, mode: Mode) {
-        let failed = ports.bind(&self.settings.hotkeys.bindings(mode));
-        if !failed.is_empty() {
-            self.log.event("hotkeys_failed", json!({"failed":failed}));
-            let names: Vec<_> = failed.iter().map(|(n, e)| format!("{n} ({e})")).collect();
-            let names = names.join(", ");
-            let text = format!("Some shortcuts could not be registered: {names}");
-            (self.ui)(UiEvent::message(Level::Warning, text));
+    fn bind(&mut self, ports: &impl Ports, mode: Mode) {
+        let mut valid = Vec::new();
+        let mut failed = Vec::new();
+        for (name, binding) in self.settings.hotkeys.bindings(Mode::Active) {
+            if let Err(reason) = duma_platform::hotkeys::validate(&binding, &valid) {
+                failed.push((name, reason.into()));
+            } else if name != CANCEL || mode == Mode::Active {
+                valid.push((name, binding));
+            }
         }
+        if self.shortcut_mode == ShortcutMode::Global {
+            failed.extend(ports.bind(&valid));
+        }
+        if !failed.is_empty() && failed != self.shortcut_errors {
+            self.log.event("hotkeys_failed", json!({"failed":failed}));
+        }
+        self.shortcut_errors = failed;
     }
 
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
+            Event::RecordShortcut(next, reply) => {
+                if next == ShortcutMode::Record && mode == Mode::Active {
+                    let _ = reply.send(Err(anyhow::anyhow!("Finish the current run first.")));
+                    return;
+                }
+                self.shortcut_mode = next;
+                if next == ShortcutMode::Record {
+                    ports.bind(&[]);
+                } else {
+                    self.bind(ports, mode);
+                }
+                let _ = reply.send(Ok(()));
+            }
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
             }
@@ -272,6 +366,8 @@ impl State {
                     settings_warning: self.settings_warning.clone(),
                     api_key: self.key.as_deref().map(crate::secrets::masked),
                     accessibility_trusted: ports.trusted(),
+                    listener_running: ports.running(),
+                    shortcut_errors: self.shortcut_errors.clone(),
                     busy: mode == Mode::Active,
                     data_dir: self.paths.root.display().to_string(),
                     logs_dir: self.paths.logs().display().to_string(),
@@ -288,6 +384,12 @@ impl State {
                     self.bind(ports, mode);
                 });
                 let _ = reply.send(result);
+            }
+            Event::CheckKey(key, reply) => {
+                let client = ports.clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(client.check_key(&key).await);
+                });
             }
             Event::Key(key, reply) => {
                 let result = ports.store_key(&key).map(|()| {
@@ -320,7 +422,10 @@ impl State {
             };
             // Delivery blocks this loop for up to a few seconds. A press made during it queued
             // up behind the run and must not start a second one afterwards.
-            if action == Action::Cancel || idle_since.is_some_and(|idle| at < idle) {
+            if self.shortcut_mode == ShortcutMode::Record
+                || action == Action::Cancel
+                || idle_since.is_some_and(|idle| at < idle)
+            {
                 continue;
             }
             self.bind(&ports, Mode::Active);

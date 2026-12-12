@@ -27,6 +27,14 @@ pub struct ResponsesClient {
     pub(crate) http: reqwest::Client,
 }
 
+/// Only a definitive rejection should prevent a key from being saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCheck {
+    Accepted,
+    Rejected,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ResponseRequest {
     pub model: String,
@@ -102,6 +110,23 @@ impl ResponsesClient {
         Ok(Self { http })
     }
 
+    /// Checks authentication without consuming model tokens.
+    pub async fn check_key(&self, key: &str) -> KeyCheck {
+        let response = self
+            .http
+            .get(format!("{API_BASE}/models"))
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        match response {
+            Ok(r) if r.status().is_success() => KeyCheck::Accepted,
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => KeyCheck::Rejected,
+            Err(error) if error.is_builder() => KeyCheck::Rejected,
+            _ => KeyCheck::Unavailable,
+        }
+    }
+
     /// Opens (or keeps) the pooled connection. Cheap, best-effort.
     pub async fn warm(&self, api_key: &str, model: &str) {
         let _ = self
@@ -132,7 +157,7 @@ impl ResponsesClient {
                 .await;
             let retryable = match sent {
                 Err(error) => {
-                    attempt.error = Some(error.to_string());
+                    attempt.error = Some(crate::request_error(&error));
                     error.is_connect() || error.is_timeout() || error.is_request()
                 }
                 Ok(response) => {

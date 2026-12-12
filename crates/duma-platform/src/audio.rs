@@ -1,14 +1,75 @@
 //! Microphone capture via `handy-recorder` (WASAPI / `CoreAudio`), delivered as mono f32 at the requested rate.
 
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use handy_recorder::{AudioChunk, Channels, Recorder, RecorderConfig, Sink};
+use handy_recorder::{AudioChunk, Channels, EndReason, Permission, Recorder, RecorderConfig, Sink};
 use serde::Serialize;
 
 /// 50 ms chunks: small enough that little audio is pending when the user releases the key.
 const CHUNK_MS: u32 = 50;
+
+/// The recorder opens a device by ID, even when two inputs share a name.
+#[derive(Debug, Serialize)]
+pub struct InputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+impl From<handy_recorder::InputDevice> for InputDevice {
+    fn from(device: handy_recorder::InputDevice) -> Self {
+        Self {
+            id: device.id,
+            name: device.name,
+            is_default: device.is_default,
+        }
+    }
+}
+
+/// Permission queries never prompt. Some systems report denial only when opening.
+pub fn access_denied() -> bool {
+    matches!(handy_recorder::permission_status(), Permission::Denied)
+}
+
+/// Record locally just long enough to verify that the device delivers audio.
+pub fn test_microphone(device: Option<String>) -> Result<InputDevice> {
+    let recording = start(device, 24_000, Box::new(|_| {}))?;
+    // macOS can deliver silent buffers while the permission sheet is still open.
+    while handy_recorder::permission_status() == Permission::NotDetermined
+        && recording.started.elapsed() < Duration::from_secs(60)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let stopped = recording.recorder.stop()?;
+    if let EndReason::RecorderFailed(error) = stopped.end_reason {
+        return Err(error.into());
+    }
+    anyhow::ensure!(
+        !matches!(
+            handy_recorder::permission_status(),
+            Permission::Denied | Permission::NotDetermined
+        ),
+        "microphone permission denied"
+    );
+    anyhow::ensure!(!stopped.sink.samples.is_empty(), "no input received");
+    // A muted or disconnected input still delivers frames, all of them zero.
+    anyhow::ensure!(
+        stopped.sink.samples.iter().any(|sample| sample.abs() > 0.0),
+        "microphone silent"
+    );
+    Ok(recording.recorder.info().device.clone().into())
+}
+
+/// Lists selectable inputs without starting a recording.
+pub fn input_devices() -> Result<Vec<InputDevice>> {
+    Ok(handy_recorder::list_input_devices()?
+        .into_iter()
+        .map(InputDevice::from)
+        .collect())
+}
 
 /// Receives each chunk of mono samples on the capture thread.
 pub type ChunkHandler = Box<dyn FnMut(&[f32]) + Send>;

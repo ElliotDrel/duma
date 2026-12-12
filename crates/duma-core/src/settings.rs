@@ -61,8 +61,10 @@ impl Default for Capture {
 #[serde(default)]
 pub struct Settings {
     pub hotkeys: Hotkeys,
-    /// Input device name; `None` uses the system default.
+    /// Input device ID; `None` uses the system default.
     pub microphone: Option<String>,
+    /// ID that actually supplied samples during setup, including for system default.
+    pub tested_microphone: Option<String>,
     pub capture: Capture,
 }
 

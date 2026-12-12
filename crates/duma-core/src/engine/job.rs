@@ -136,21 +136,30 @@ impl<P: Ports> Job<P> {
         };
         let outcome = result.unwrap_or_else(|error| Outcome::Failed {
             stage: self.stage,
-            error: error.to_string(),
+            error: format!("{error:#}"),
         });
         self.log(action, &outcome);
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) => {
                 UiEvent::message(Level::Info, "Spell check: no changes needed.")
             }
-            (Outcome::Failed { error, .. }, Audio::Failed(_)) => UiEvent::message(
-                Level::Error,
-                format!("{error} The audio could not be saved."),
-            ),
+            (Outcome::Failed { stage, error }, audio) => {
+                let mut message = match stage {
+                    Stage::Microphone => super::microphone_message(&error).to_owned(),
+                    _ => error,
+                };
+                match (audio, stage) {
+                    (Audio::Failed(_), _) => message.push_str(" The audio could not be saved."),
+                    (Audio::Saved(_), Stage::Transcription | Stage::Fallback) => {
+                        message.push_str(" The audio was saved.");
+                    }
+                    _ => {}
+                }
+                UiEvent::message(Level::Error, message)
+            }
             (_, Audio::Failed(_)) => {
                 UiEvent::message(Level::Warning, "The audio could not be saved.")
             }
-            (Outcome::Failed { error, .. }, _) => UiEvent::message(Level::Error, error),
             (Outcome::Cancelled, _) => UiEvent::Idle,
             (Outcome::Completed { text, delivery }, _) => UiEvent::Done {
                 paste_outcome: delivery.paste_outcome,
@@ -188,6 +197,7 @@ impl<P: Ports> Job<P> {
                 .ok_or_else(|| anyhow!("Nothing to paste yet."));
         }
         let Some(key) = self.snapshot.key.take() else {
+            (self.snapshot.ui)(UiEvent::ShowSettings);
             bail!("Add your OpenAI API key in Duma's settings first.");
         };
         if action == Action::Dictate {
@@ -205,8 +215,7 @@ impl<P: Ports> Job<P> {
         self.working("Spell check");
         let output = self
             .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
-            .await
-            .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
+            .await?;
         if output == source {
             return Ok(Ready::Unchanged);
         }
@@ -265,11 +274,12 @@ impl<P: Ports> Job<P> {
             let fallback = self.ports.fallback(&key, wav_bytes(&samples)?).await;
             self.mark("fallback_transcript_done");
             self.evidence.insert("fallback".into(), json!(fallback));
-            if fallback.error.is_some() {
-                bail!(match self.audio {
-                    Audio::Saved(_) => "Transcription failed. The audio was saved.",
-                    _ => "Transcription failed.",
-                });
+            if let Some(error) = fallback.error {
+                bail!(request_message(
+                    fallback.http_status,
+                    &error,
+                    "Transcription failed, so try again."
+                ));
             }
             fallback.text
         };
@@ -290,7 +300,8 @@ impl<P: Ports> Job<P> {
         self.working("Cleaning up");
         let polished = self
             .model(&key, config::POLISH, prompts::dictation(spoken, &context))
-            .await;
+            .await
+            .ok();
         // The user already spoke. A failed or rejected polish still delivers their words.
         let output = match polished {
             Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
@@ -344,7 +355,7 @@ impl<P: Ports> Job<P> {
         key: &str,
         model: ModelConfig,
         prompt: (String, String),
-    ) -> Option<String> {
+    ) -> Result<String> {
         let request = model.request(prompt);
         self.mark("model_sent");
         let outcome = self.ports.complete(key, &request).await;
@@ -354,7 +365,13 @@ impl<P: Ports> Job<P> {
             json!({"prompt_hash":prompts::hash(&request.instructions),"outcome":outcome}),
         );
         let output = text::strip_wrapping(&outcome.text);
-        (outcome.error.is_none() && !output.trim().is_empty()).then_some(output)
+        let failure = "Spell check failed, so try again.";
+        if let Some(error) = outcome.error {
+            let status = outcome.attempts.last().and_then(|a| a.http_status);
+            bail!(request_message(status, &error, failure));
+        }
+        ensure!(!output.trim().is_empty(), failure);
+        Ok(output)
     }
 
     fn paste(
@@ -381,7 +398,8 @@ impl<P: Ports> Job<P> {
         if let Some(field) = original {
             ensure!(
                 !private && self.ports.focused(field),
-                "The field changed before the result was ready. Press paste-last to insert it."
+                "The field changed. Press {} to insert the result.",
+                settings.hotkeys.paste_last
             );
         }
         self.mark("paste_started");
@@ -390,6 +408,22 @@ impl<P: Ports> Job<P> {
             .paste(text, (!private).then_some(original.unwrap_or(&now)))?;
         self.mark("paste_finished");
         Ok(report)
+    }
+}
+
+fn request_message(status: Option<u16>, error: &str, fallback: &'static str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    match status {
+        Some(401) => "OpenAI rejected your key, so change it in Settings.",
+        Some(429) => "OpenAI hit a usage limit, so check your credit or try again later.",
+        Some(408 | 504) => "OpenAI timed out, so try again.",
+        None if error.contains("timeout") || error.contains("timed out") => {
+            "OpenAI timed out, so try again."
+        }
+        None if error.contains("connect") || error.contains("offline") || error.contains("dns") => {
+            "Check your internet connection and try OpenAI again."
+        }
+        _ => fallback,
     }
 }
 

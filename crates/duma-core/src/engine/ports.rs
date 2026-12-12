@@ -1,7 +1,7 @@
 //! Only the operations that touch hardware, the desktop or the network.
 use anyhow::Result;
 use duma_openai::file_transcribe::FileTranscript;
-use duma_openai::responses::{ResponseOutcome, ResponseRequest, ResponsesClient};
+use duma_openai::responses::{KeyCheck, ResponseOutcome, ResponseRequest, ResponsesClient};
 #[cfg(feature = "audio")]
 use duma_openai::transcribe;
 use duma_openai::transcribe::{Connection, TranscribeConfig, Transcript};
@@ -22,8 +22,10 @@ pub(super) trait Ports: Clone + Send + 'static {
     async fn fallback(&self, key: &str, wav: Vec<u8>) -> FileTranscript;
     async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome;
     fn key(&self) -> Option<String>;
+    fn check_key(&self, key: &str) -> impl Future<Output = KeyCheck> + Send;
     fn store_key(&self, key: &str) -> Result<()>;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
+    fn running(&self) -> bool;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
     fn read(&self, focus: &mut Focus);
@@ -86,6 +88,10 @@ impl Ports for Native {
         self.client.create(key, request).await
     }
 
+    async fn check_key(&self, key: &str) -> KeyCheck {
+        self.client.check_key(key).await
+    }
+
     fn key(&self) -> Option<String> {
         crate::secrets::api_key()
     }
@@ -93,16 +99,12 @@ impl Ports for Native {
         crate::secrets::set_api_key(key)
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
-        match &self.hotkeys {
-            Some(keys) if keys.is_running() => keys.set_bindings(bindings),
-            // Startup already reported that the listener could not start.
-            None => Vec::new(),
-            Some(_) => bindings
-                .iter()
-                .filter(|(_, binding)| !binding.trim().is_empty())
-                .map(|(name, _)| (name.clone(), "the shortcut listener stopped".into()))
-                .collect(),
-        }
+        self.hotkeys
+            .as_ref()
+            .map_or_default(|keys| keys.set_bindings(bindings))
+    }
+    fn running(&self) -> bool {
+        self.hotkeys.as_ref().is_some_and(Hotkeys::is_running)
     }
     fn trusted(&self) -> bool {
         duma_platform::accessibility_trusted()

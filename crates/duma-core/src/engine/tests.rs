@@ -9,9 +9,18 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 #[derive(Default)]
+struct Listener {
+    errors: Vec<(String, String)>,
+    stopped: bool,
+}
+
+#[derive(Default)]
 struct World {
     bindings: Vec<(String, String)>,
+    listener: Listener,
     keychain: Option<String>,
+    check: Option<KeyCheck>,
+    checked: Vec<String>,
     reads: usize,
     observed: usize,
     unverified: bool,
@@ -23,6 +32,8 @@ struct World {
     pastes: Vec<(String, String)>,
     answer: String,
     model_failure: bool,
+    microphone_error: Option<String>,
+    model_status: Option<u16>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
@@ -43,6 +54,9 @@ impl Ports for Fake {
         _device: Option<String>,
         chunks: UnboundedSender<Vec<i16>>,
     ) -> Result<ports::Stop> {
+        if let Some(error) = self.world().microphone_error.clone() {
+            anyhow::bail!(error);
+        }
         Ok(Box::new(move || {
             let _ = chunks.send(vec![1, 2]);
             Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
@@ -71,8 +85,17 @@ impl Ports for Fake {
         ResponseOutcome {
             text: w.answer.clone(),
             error: w.model_failure.then(|| "model failed".into()),
+            attempts: vec![duma_openai::responses::Attempt {
+                http_status: w.model_status,
+                ..Default::default()
+            }],
             ..Default::default()
         }
+    }
+    fn check_key(&self, key: &str) -> impl Future<Output = KeyCheck> + Send {
+        let mut w = self.world();
+        w.checked.push(key.to_owned());
+        std::future::ready(w.check.unwrap_or(KeyCheck::Accepted))
     }
     fn key(&self) -> Option<String> {
         self.world().keychain.clone()
@@ -83,7 +106,10 @@ impl Ports for Fake {
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.world().bindings = bindings.to_vec();
-        vec![]
+        self.world().listener.errors.clone()
+    }
+    fn running(&self) -> bool {
+        !self.world().listener.stopped
     }
     fn trusted(&self) -> bool {
         true
@@ -179,6 +205,7 @@ impl Rig {
                 root: dir.path().to_owned(),
             },
             Arc::new(move |event| tx.send(event).unwrap()),
+            Startup::Normal,
             |_, _| Ok(fake.clone()),
         )
         .unwrap();
@@ -296,6 +323,18 @@ fn k6_spell_check_requires_original_field_and_keeps_result_for_paste_last() {
 }
 
 #[test]
+fn changed_field_names_the_current_paste_last_shortcut() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.hotkeys.paste_last = "Ctrl+K".into();
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().selection = "helo".into();
+    rig.fake.world().switch_to = Some("Mail".into());
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Ctrl+K")));
+}
+
+#[test]
 fn k4_readable_field_supplies_prompt_context_and_smart_spacing() {
     let rig = Rig::new();
     rig.fake.world().before = "Intro".into();
@@ -325,6 +364,52 @@ fn failed_spell_check_never_touches_selection() {
 }
 
 #[test]
+fn service_errors_give_recovery_steps_and_keep_raw_evidence() {
+    for (status, advice) in [(401, "change it"), (429, "credit")] {
+        let rig = Rig::new();
+        rig.fake.world().selection = "helo".into();
+        rig.fake.world().model_failure = true;
+        rig.fake.world().model_status = Some(status);
+        rig.press(Action::SpellCheck);
+        assert!(
+            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice) && !text.contains("model failed"))
+        );
+        assert_eq!(
+            rig.runs()[0]["evidence"]["model"]["outcome"]["error"],
+            "model failed"
+        );
+    }
+    for (raw, advice) in [("offline", "internet"), ("Timeout: transport", "try again")] {
+        let rig = Rig::new();
+        rig.fake.world().live.error = Some("disconnected".into());
+        rig.fake.world().fallback.error = Some(raw.into());
+        assert!(matches!(rig.dictate(), UiEvent::Message { text, .. } if text.contains(advice)));
+        assert_eq!(rig.runs()[0]["evidence"]["fallback"]["error"], raw);
+    }
+}
+
+#[test]
+fn microphone_failures_keep_system_detail_out_of_the_pill() {
+    for (raw, advice) in [
+        ("access was denied", "privacy"),
+        ("no input device", "connect one"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().microphone_error = Some(raw.into());
+        rig.press(Action::Dictate);
+        assert!(
+            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice) && !text.contains(raw))
+        );
+        assert!(
+            rig.runs()[0]["run"]["outcome"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(raw)
+        );
+    }
+}
+
+#[test]
 fn backup_failure_explains_why_nothing_was_pasted() {
     let rig = Rig::new();
     rig.fake.world().backup_failure = true;
@@ -339,23 +424,63 @@ fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings()
     let rig = Rig::new();
     assert_eq!(
         rig.engine.status().unwrap().api_key.as_deref(),
-        Some("fak…tial")
+        Some("••••")
     );
-    rig.engine.set_api_key("  fake-replacement  ").unwrap();
-    assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement"));
+    rig.engine
+        .set_api_key("  fake-replacement-key-0001  ")
+        .unwrap();
+    assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement-key-0001"));
     assert_eq!(
         rig.engine.status().unwrap().api_key.as_deref(),
-        Some("fak…ment")
+        Some("fak…0001")
     );
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     rig.engine.log.flush();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
     for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
         let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-        for key in ["fake-credential", "fake-replacement"] {
+        for key in ["fake-credential", "fake-replacement-key-0001"] {
             assert!(!settings.contains(key) && !lines.contains(key));
         }
     }
+}
+
+#[test]
+fn check_each_replacement_once_and_preserve_the_old_key_on_rejection() {
+    let rig = Rig::new();
+    rig.fake.world().check = Some(KeyCheck::Rejected);
+    assert_eq!(
+        rig.engine.set_api_key(" bad ").unwrap_err().to_string(),
+        "OpenAI rejected this key"
+    );
+    assert_eq!(rig.fake.key().as_deref(), Some("fake-credential"));
+    rig.fake.world().check = Some(KeyCheck::Unavailable);
+    assert!(
+        rig.engine
+            .set_api_key("offline")
+            .unwrap()
+            .contains("couldn’t check")
+    );
+    assert_eq!(rig.fake.key().as_deref(), Some("offline"));
+    rig.fake.world().check = Some(KeyCheck::Accepted);
+    assert_eq!(rig.engine.set_api_key(" good ").unwrap(), "Key works");
+    assert_eq!(rig.fake.key().as_deref(), Some("good"));
+    assert_eq!(rig.fake.world().checked, ["bad", "offline", "good"]);
+}
+
+#[test]
+fn missing_key_opens_settings_only_for_actions_that_need_it() {
+    let rig = Rig::new();
+    rig.engine.set_api_key("").unwrap();
+    for action in [Action::Dictate, Action::SpellCheck] {
+        rig.press(action);
+        assert!(matches!(rig.next(), UiEvent::ShowSettings));
+        assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("API key")));
+    }
+    rig.press(Action::PasteLast);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Nothing to paste"))
+    );
 }
 
 #[test]
@@ -473,10 +598,7 @@ fn a6_live_partial_and_failed_fallback_end_without_polish_or_paste() {
     rig.fake.world().fallback.error = Some("offline".into());
     assert!(matches!(
         rig.dictate(),
-        UiEvent::Message {
-            level: Level::Error,
-            ..
-        }
+        UiEvent::Message { level: Level::Error, text } if text.ends_with("The audio was saved.")
     ));
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_eq!(rig.fake.world().pastes.len(), 0);
@@ -697,6 +819,43 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    let failures = vec![(DICTATE.to_owned(), "unavailable".to_owned())];
+    rig.fake.world().listener.errors.clone_from(&failures);
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.status().unwrap().shortcut_errors, failures);
+    rig.fake.world().listener.stopped = true;
+    let status = rig.engine.status().unwrap();
+    assert!(!status.listener_running);
+    assert_eq!(status.shortcut_errors, failures);
+    rig.fake.world().listener.errors.clear();
+    settings
+        .hotkeys
+        .cancel
+        .clone_from(&settings.hotkeys.dictate);
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.status().unwrap().shortcut_errors[0].0, CANCEL);
+    settings.hotkeys.cancel = "Escape".into();
+    rig.engine.set_settings(settings).unwrap();
+    assert_eq!(rig.engine.status().unwrap().shortcut_errors, []);
+}
+
+#[test]
+fn recording_a_shortcut_releases_the_hook_but_never_interrupts_a_run() {
+    let rig = Rig::new();
+    rig.engine.set_shortcut_mode(ShortcutMode::Record).unwrap();
+    assert_eq!(rig.fake.world().bindings.len(), 0);
+    rig.engine.set_shortcut_mode(ShortcutMode::Global).unwrap();
+    assert_eq!(rig.fake.world().bindings.len(), 3);
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    assert!(rig.engine.set_shortcut_mode(ShortcutMode::Record).is_err());
+    cancel(&rig);
 }
 
 #[test]
