@@ -301,12 +301,15 @@ impl State {
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             }),
         );
+        let mut idle_since = None;
         while let Some(event) = rx.recv().await {
             let Event::Press(action, at) = event else {
                 self.command(event, &ports, Mode::Idle);
                 continue;
             };
-            if action == Action::Cancel {
+            // Delivery blocks this loop for up to a few seconds. A press made during it queued
+            // up behind the run and must not start a second one afterwards.
+            if action == Action::Cancel || idle_since.is_some_and(|idle| at < idle) {
                 continue;
             }
             self.bind(&ports, Mode::Active);
@@ -339,7 +342,9 @@ impl State {
                 }
             };
             self.bind(&ports, Mode::Idle);
-            job.finish(action, result, &mut self);
+            let shown = job.finish(action, result, &mut self);
+            idle_since = Some(Instant::now());
+            (self.ui)(shown);
         }
     }
 }

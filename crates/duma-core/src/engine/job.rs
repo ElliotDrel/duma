@@ -127,7 +127,13 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         (self.snapshot.ui)(UiEvent::Working { label });
     }
 
-    pub fn finish(mut self, action: Action, result: Option<Result<Ready>>, state: &mut State) {
+    /// Delivers and logs the run, and returns what the UI should show once the engine is idle.
+    pub fn finish(
+        mut self,
+        action: Action,
+        result: Option<Result<Ready>>,
+        state: &mut State,
+    ) -> UiEvent {
         let result = match result {
             Some(Ok(Ready::Paste(text, target))) => {
                 state.last = Some(text.as_str().into());
@@ -140,10 +146,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             Some(Ok(Ready::Unchanged)) => {
                 let outcome = Correction::Unchanged;
                 self.log(Run::SpellCheck { outcome });
-                return (self.snapshot.ui)(UiEvent::message(
-                    Level::Info,
-                    "Spell check: no changes needed.",
-                ));
+                return UiEvent::message(Level::Info, "Spell check: no changes needed.");
             }
             Some(Err(e)) => Err(e),
             None => Ok(Outcome::Cancelled),
@@ -180,7 +183,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             Action::Cancel => unreachable!("cancel cannot start a run"),
         };
         self.log(run);
-        (self.snapshot.ui)(event);
+        event
     }
 
     fn log(&self, run: Run<'_>) {
