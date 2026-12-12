@@ -110,10 +110,15 @@ impl Desktop for Native {
         crate::secrets::set_api_key(key)
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
-        self.hotkeys
-            .as_ref()
-            .map(|keys| keys.set_bindings(bindings))
-            .unwrap_or_default()
+        match &self.hotkeys {
+            Some(keys) if keys.is_running() => keys.set_bindings(bindings),
+            // Startup already reported that the listener could not start.
+            None => Vec::new(),
+            Some(_) => bindings
+                .iter()
+                .map(|(name, _)| (name.clone(), "the shortcut listener stopped".into()))
+                .collect(),
+        }
     }
     fn trusted(&self) -> bool {
         duma_platform::accessibility_trusted()
