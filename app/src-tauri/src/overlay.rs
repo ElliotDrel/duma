@@ -37,33 +37,30 @@ fn position(app: &AppHandle) -> Option<(f64, f64)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn create(app: &AppHandle) {
+pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     let (x, y) = position(app).unwrap_or((200.0, 200.0));
-    let built =
-        tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
-            .title("Duma")
-            .inner_size(WIDTH, HEIGHT)
-            .position(x, y)
-            .resizable(false)
-            .decorations(false)
-            .transparent(true)
-            .shadow(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .focusable(false)
-            .focused(false)
-            .visible(false)
-            .build();
-    if let Err(error) = built {
-        log::error!("creating the overlay failed: {error}");
-    }
+    tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
+        .title("Duma")
+        .inner_size(WIDTH, HEIGHT)
+        .position(x, y)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .focused(false)
+        .visible(false)
+        .build()?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub fn create(app: &AppHandle) {
+pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     use tauri_nspanel::{CollectionBehavior, PanelBuilder, PanelLevel, StyleMask};
     let (x, y) = position(app).unwrap_or((200.0, 200.0));
-    let built = PanelBuilder::<_, DumaOverlayPanel>::new(app, LABEL)
+    let panel = PanelBuilder::<_, DumaOverlayPanel>::new(app, LABEL)
         .url(WebviewUrl::App("overlay.html".into()))
         .title("Duma")
         .position(tauri::Position::Logical(tauri::LogicalPosition { x, y }))
@@ -77,17 +74,20 @@ pub fn create(app: &AppHandle) {
         .no_activate(true)
         .corner_radius(0.0)
         .style_mask(StyleMask::empty().borderless().nonactivating_panel())
-        .with_window(|w| w.decorations(false).transparent(true).focusable(false))
+        .with_window(|w| {
+            w.visible(false)
+                .decorations(false)
+                .transparent(true)
+                .focusable(false)
+        })
         .collection_behavior(
             CollectionBehavior::new()
                 .can_join_all_spaces()
                 .full_screen_auxiliary(),
         )
-        .build();
-    match built {
-        Ok(panel) => panel.hide(),
-        Err(error) => log::error!("creating the overlay panel failed: {error}"),
-    }
+        .build()?;
+    panel.hide();
+    Ok(())
 }
 
 fn show(app: &AppHandle) {
