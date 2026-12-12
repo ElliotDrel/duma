@@ -339,13 +339,13 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
         rig.finish();
     }
     assert_eq!(rig.fake.world().before, "Hello.Hello.");
-    assert_eq!(crate::text::strip_wrapping("<text>Hi</text>", "hi"), "Hi");
+    assert_eq!(crate::text::strip_wrapping("<text>Hi</text>"), "Hi");
     for s in [
         "<text>Hi",
         "Hi</text>",
         "a<text>Hi</text>",
         "<text>a</text><text>b</text>",
     ] {
-        assert_eq!(crate::text::strip_wrapping(s, "hi"), s);
+        assert_eq!(crate::text::strip_wrapping(s), s);
     }
 }

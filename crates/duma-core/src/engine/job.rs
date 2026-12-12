@@ -199,7 +199,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
             .await
             .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
-        let output = text::strip_wrapping(&output, &source);
+        let output = text::strip_wrapping(&output);
         if output == source {
             return Ok(Ready::Unchanged(source));
         }
@@ -282,7 +282,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .await;
         let output = match polished {
             Some(output) => {
-                let cleaned = text::strip_wrapping(&output, &spoken);
+                let cleaned = text::strip_wrapping(&output);
                 match text::dictation_guard(&spoken, &cleaned) {
                     Ok(()) => cleaned,
                     Err(reason) => {

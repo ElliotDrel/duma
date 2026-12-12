@@ -1,10 +1,10 @@
 //! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context,
 //! UTF-16 conversions.
 
-/// Strips wrappers models sometimes add: a "Here is…:" preamble line and quotes the input did not have.
-pub fn strip_wrapping(output: &str, input: &str) -> String {
-    let output = output.trim();
-    if let Some(inner) = output
+/// Removes only the exact framing added by the spell-check prompt.
+pub fn strip_wrapping(output: &str) -> String {
+    let framed = output.trim();
+    if let Some(inner) = framed
         .strip_prefix("<text>")
         .and_then(|s| s.strip_suffix("</text>"))
         && !inner.contains("</text>")
@@ -16,39 +16,7 @@ pub fn strip_wrapping(output: &str, input: &str) -> String {
             .unwrap_or(inner)
             .to_owned();
     }
-    let mut text = output.to_string();
-    if let Some((first, rest)) = text.split_once('\n') {
-        let lower = first.trim().to_lowercase();
-        let preamble = [
-            "here is",
-            "here's",
-            "sure",
-            "certainly",
-            "okay",
-            "ok,",
-            "cleaned",
-            "corrected",
-            "revised",
-        ]
-        .iter()
-        .any(|p| lower.starts_with(p));
-        if preamble && first.trim_end().ends_with(':') {
-            text = rest.trim().to_string();
-        }
-    }
-    for (open, close) in [('"', '"'), ('“', '”'), ('\'', '\'')] {
-        let input = input.trim();
-        if text.len() > 2
-            && text.starts_with(open)
-            && text.ends_with(close)
-            && !(input.starts_with(open) && input.ends_with(close))
-        {
-            text = text[open.len_utf8()..text.len() - close.len_utf8()]
-                .trim()
-                .to_string();
-        }
-    }
-    text
+    output.to_owned()
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -152,20 +120,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_preamble_and_added_quotes() {
-        assert_eq!(
-            strip_wrapping("Here is the cleaned text:\nHello there.", "hello there"),
-            "Hello there."
-        );
-        assert_eq!(
-            strip_wrapping("\"Hello there.\"", "hello there"),
-            "Hello there."
-        );
-        assert_eq!(strip_wrapping("\"Hi\"", "\"hi\""), "\"Hi\"");
-        assert_eq!(
-            strip_wrapping("Sure thing, see you then.", "sure thing see you then"),
-            "Sure thing, see you then."
-        );
+    fn g19_preserves_first_lines_quotes_and_spacing() {
+        for content in [
+            "Okay team, three things:\n- A\n- B\n- C",
+            "Here is my plan:\nOne",
+            "\"Hi\"",
+            "  indented\n",
+        ] {
+            assert_eq!(strip_wrapping(content), content);
+        }
     }
 
     #[test]
