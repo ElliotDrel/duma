@@ -179,6 +179,7 @@ impl Rig {
                 root: dir.path().to_owned(),
             },
             Arc::new(move |event| tx.send(event).unwrap()),
+            Startup::Normal,
             |_, _| Ok(fake.clone()),
         )
         .unwrap();

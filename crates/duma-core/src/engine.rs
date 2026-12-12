@@ -137,6 +137,13 @@ pub struct Status {
     pub version: &'static str,
 }
 
+/// Smoke checks exercise initialization without reading credentials or intercepting keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    Normal,
+    Smoke,
+}
+
 /// Handle to the engine thread.
 #[derive(Clone, Debug)]
 pub struct Engine {
@@ -156,9 +163,17 @@ struct State {
 
 impl Engine {
     /// Starts hotkeys and the engine on its own runtime.
-    pub fn start(paths: Paths, ui: UiSink) -> Result<Self> {
+    pub fn start(paths: Paths, ui: UiSink, startup: Startup) -> Result<Self> {
         duma_openai::install_crypto_provider();
-        Self::spawn(paths, ui, |events, ui| {
+        Self::spawn(paths, ui, startup, |events, ui| {
+            let client =
+                duma_openai::responses::ResponsesClient::new().context("creating HTTP client")?;
+            if startup == Startup::Smoke {
+                return Ok(Native {
+                    hotkeys: None,
+                    client,
+                });
+            }
             let (tx, rx) = mpsc::channel();
             let hotkeys = Hotkeys::start(tx)
                 .inspect_err(|e| {
@@ -177,17 +192,14 @@ impl Engine {
                         }
                     }
                 })?;
-            Ok(Native {
-                hotkeys,
-                client: duma_openai::responses::ResponsesClient::new()
-                    .context("creating HTTP client")?,
-            })
+            Ok(Native { hotkeys, client })
         })
     }
 
     fn spawn<P: Ports>(
         paths: Paths,
         ui: UiSink,
+        startup: Startup,
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
         paths.ensure()?;
@@ -205,7 +217,11 @@ impl Engine {
             paths,
             settings,
             settings_warning,
-            key: ports.key(),
+            key: if startup == Startup::Normal {
+                ports.key()
+            } else {
+                None
+            },
             ui,
             log: log.clone(),
         };

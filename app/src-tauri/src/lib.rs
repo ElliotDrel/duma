@@ -5,7 +5,7 @@ mod update;
 
 use std::sync::Arc;
 
-use duma_core::engine::{Engine, Status, UiEvent, UiSink};
+use duma_core::engine::{Engine, Startup, Status, UiEvent, UiSink};
 use duma_core::paths::{Channel, Paths};
 use duma_core::settings::Settings;
 use tauri::menu::{Menu, MenuItem};
@@ -87,12 +87,6 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Startup {
-    Normal,
-    Smoke,
-}
-
 fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     if let Err(error) = overlay::create(&handle) {
@@ -108,7 +102,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
             let _ = ui_handle.emit("duma://ui", &event);
         }
     });
-    let engine = Engine::start(Paths::for_channel(Channel::current()), ui)
+    let engine = Engine::start(Paths::for_channel(Channel::current()), ui, startup)
         .map_err(|error| format!("starting engine: {error:#}"))?;
     let status = engine.status()?;
     app.manage(engine);
