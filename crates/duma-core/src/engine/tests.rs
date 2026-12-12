@@ -11,6 +11,7 @@ use tempfile::TempDir;
 #[derive(Default)]
 struct World {
     bindings: Vec<(String, String)>,
+    keychain: Option<String>,
     reads: usize,
     observed: usize,
     unverified: bool,
@@ -61,9 +62,10 @@ impl Speech for Fake {
     }
 }
 impl Model for Fake {
-    async fn complete(&self, _key: &str, request: &ResponseRequest) -> ResponseOutcome {
+    async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome {
         self.pause(Block::Model).await;
         let mut w = self.world();
+        assert_eq!(w.keychain.as_deref(), Some(key));
         w.requests.push(request.clone());
         if let Some(app) = w.switch_to.take() {
             w.app = app;
@@ -76,6 +78,13 @@ impl Model for Fake {
     }
 }
 impl Desktop for Fake {
+    fn key(&self) -> Option<String> {
+        self.world().keychain.clone()
+    }
+    fn store_key(&self, key: &str) -> Result<()> {
+        self.world().keychain = Some(key.to_owned());
+        Ok(())
+    }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.world().bindings = bindings.to_vec();
         vec![]
@@ -151,6 +160,7 @@ impl Rig {
         let fake = Fake::default();
         {
             let mut w = fake.world();
+            w.keychain = Some("fake-credential".into());
             w.app = "Editor".into();
             w.live.text = "hello world".into();
             w.answer = "Hello, world!".into();
@@ -159,7 +169,6 @@ impl Rig {
         let engine = Engine::spawn(
             Paths::at(dir.path()),
             Arc::new(move |event| tx.send(event).unwrap()),
-            Some("fake-credential".into()),
             |_, _| Ok(fake.clone()),
         )
         .unwrap();
@@ -315,14 +324,21 @@ fn backup_failure_explains_why_nothing_was_pasted() {
 }
 
 #[test]
-fn k1_status_masks_the_injected_key_and_settings_never_contain_it() {
+fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings() {
     let rig = Rig::new();
     assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…tial"));
-    assert!(
-        !std::fs::read_to_string(rig.dir.path().join("settings.json"))
-            .unwrap()
-            .contains("fake-credential")
-    );
+    rig.engine.set_api_key("  fake-replacement  ").unwrap();
+    assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement"));
+    assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…ment"));
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    rig.engine.log.flush();
+    let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
+    for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
+        let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        for key in ["fake-credential", "fake-replacement"] {
+            assert!(!settings.contains(key) && !lines.contains(key));
+        }
+    }
 }
 
 #[test]

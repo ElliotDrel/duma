@@ -136,14 +136,12 @@ impl Engine {
     /// Returns an error if storage, runtime or thread creation fails.
     pub fn start(paths: Paths, ui: UiSink) -> Result<Self> {
         duma_openai::install_crypto_provider();
-        Self::spawn(paths, ui, crate::secrets::api_key(), |events, ui| {
+        Self::spawn(paths, ui, |events, ui| {
             let (tx, rx) = mpsc::channel();
             let hotkeys = Hotkeys::start(tx)
                 .inspect_err(|e| {
-                    ui(UiEvent::Message {
-                        level: Level::Error,
-                        text: format!("Global shortcuts are unavailable: {e}"),
-                    })
+                    let text = format!("Global shortcuts are unavailable: {e}");
+                    ui(UiEvent::message(Level::Error, text));
                 })
                 .ok();
             let weak = events.downgrade();
@@ -167,7 +165,6 @@ impl Engine {
     fn spawn<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static>(
         paths: Paths,
         ui: UiSink,
-        key: Option<String>,
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
         paths.ensure()?;
@@ -185,7 +182,7 @@ impl Engine {
             paths,
             settings,
             settings_warning,
-            key,
+            key: ports.key(),
             ui,
             log: log.clone(),
             last: None,
@@ -243,10 +240,8 @@ impl State {
         if !failed.is_empty() {
             self.log.event("hotkeys_failed", json!({"failed":failed}));
             let names: Vec<_> = failed.iter().map(|(n, e)| format!("{n} ({e})")).collect();
-            let text = format!(
-                "Some shortcuts could not be registered: {}",
-                names.join(", ")
-            );
+            let names = names.join(", ");
+            let text = format!("Some shortcuts could not be registered: {names}");
             (self.ui)(UiEvent::message(Level::Warning, text));
         }
     }
@@ -278,7 +273,7 @@ impl State {
                 let _ = reply.send(result);
             }
             Event::Key(key, reply) => {
-                let result = crate::secrets::set_api_key(&key).map(|()| {
+                let result = ports.store_key(&key).map(|()| {
                     self.key = (!key.is_empty()).then_some(key);
                     self.log
                         .event("api_key_changed", json!({"set":self.key.is_some()}));

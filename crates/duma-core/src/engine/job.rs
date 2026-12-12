@@ -44,7 +44,8 @@ enum Run<'a> {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Outcome {
     Completed {
-        output_text: String,
+        #[serde(rename = "output_text")]
+        text: String,
         delivery: InsertReport,
     },
     Cancelled,
@@ -132,7 +133,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
                 state.last = Some(text.as_str().into());
                 self.paste(&text, target.as_deref(), &state.settings)
                     .map(|report| Outcome::Completed {
-                        output_text: text,
+                        text,
                         delivery: report,
                     })
             }
@@ -161,15 +162,9 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             }
             (Outcome::Failed { error, .. }, _) => UiEvent::message(Level::Error, error),
             (Outcome::Cancelled, _) => UiEvent::Idle,
-            (
-                Outcome::Completed {
-                    output_text,
-                    delivery,
-                },
-                _,
-            ) => UiEvent::Done {
+            (Outcome::Completed { text, delivery }, _) => UiEvent::Done {
                 paste_outcome: delivery.paste_outcome,
-                text: output_text.clone(),
+                text: text.clone(),
                 ms: self.at.elapsed().as_millis(),
             },
         };
@@ -213,24 +208,17 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
                 .map(|text| Ready::Paste(text.to_string(), None))
                 .ok_or_else(|| anyhow!("Nothing to paste yet."));
         }
-        let key = self
-            .snapshot
-            .key
-            .take()
-            .ok_or_else(|| anyhow!("Add your OpenAI API key in Duma's settings first."))?;
+        let Some(key) = self.snapshot.key.take() else {
+            bail!("Add your OpenAI API key in Duma's settings first.");
+        };
         if action == Action::Dictate {
             return self.dictate(key, release).await;
         }
         self.stage = Stage::Selection;
         let mut focus = self.ports.focus();
-        ensure!(
-            !excluded(&mut focus, &self.snapshot.settings),
-            "Spell check is unavailable in excluded apps."
-        );
-        ensure!(
-            !focus.info.is_secure,
-            "Duma cannot spell check a password field."
-        );
+        let private = excluded(&mut focus, &self.snapshot.settings);
+        ensure!(!private, "Spell check is unavailable in excluded apps.");
+        ensure!(!focus.info.is_secure, "Cannot check a password field.");
         self.ports.read(&mut focus);
         self.note_focus(&focus);
         let source = self.selection(&focus)?;
@@ -276,9 +264,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
                 Err(error) => Audio::Failed(error.to_string()),
             };
         }
-        let Some(at) = released else {
-            bail!("cancelled")
-        };
+        let at = released.ok_or_else(|| anyhow!("cancelled"))?;
         self.timings
             .insert("key_released", at.duration_since(self.at).as_millis());
         self.stage = Stage::Transcription;

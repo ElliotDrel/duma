@@ -30,6 +30,8 @@ pub(super) trait Model {
 }
 
 pub(super) trait Desktop {
+    fn key(&self) -> Option<String>;
+    fn store_key(&self, key: &str) -> Result<()>;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
@@ -101,6 +103,12 @@ impl Model for Native {
 }
 
 impl Desktop for Native {
+    fn key(&self) -> Option<String> {
+        crate::secrets::api_key()
+    }
+    fn store_key(&self, key: &str) -> Result<()> {
+        crate::secrets::set_api_key(key)
+    }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.hotkeys
             .as_ref()
