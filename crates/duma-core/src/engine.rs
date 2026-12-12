@@ -634,6 +634,7 @@ impl State {
                         biased;
                         event = rx.recv() => match event {
                             Some(Event::Press(Action::Cancel, _)) => {
+                                self.log.event("shortcut_pressed", json!({"action":Action::Cancel}));
                                 if let Some(tx) = stop.take() {
                                     // Recording cancellation still stops the device and keeps the WAV.
                                     let _ = tx.send(None);

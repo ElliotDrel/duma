@@ -46,8 +46,7 @@ export function App() {
       if (event.type === "working") setActivity(event.label);
       if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
     });
-    const levels = listen<number>("duma-level", e => setLevel(e.payload));
-    return () => { void events.then(stop => stop()); void levels.then(stop => stop()); };
+    return () => { void events.then(stop => stop()); };
   }, []);
 
   useEffect(() => {
@@ -128,12 +127,15 @@ export function App() {
           setLevel(0);
           setHeard("");
           setMicError("");
+          let stopMeter: (() => void) | undefined;
           try {
+            stopMeter = await listen<number>("duma-level", e => setLevel(e.payload));
             const device = await api.testMicrophone(microphone);
             setHeard(device.id);
           } catch (error) {
             setMicError(String(error));
           } finally {
+            stopMeter?.();
             setTesting(false);
             void list();
           }
