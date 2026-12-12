@@ -18,6 +18,29 @@ pub struct InputDevice {
     pub is_default: bool,
 }
 
+/// Permission queries never prompt. Some systems report denial only when opening.
+pub fn access_denied() -> bool {
+    matches!(
+        handy_recorder::permission_status(),
+        handy_recorder::Permission::Denied
+    )
+}
+
+/// Record locally just long enough to verify that the device delivers audio.
+pub fn test_microphone(device: Option<String>) -> Result<InputDevice> {
+    let recording = start(device, 24_000, Box::new(|_| {}))?;
+    let info = recording.recorder.info().device.clone();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (samples, _) = recording.stop()?;
+    anyhow::ensure!(!access_denied(), "microphone permission denied");
+    anyhow::ensure!(!samples.is_empty(), "no input received");
+    Ok(InputDevice {
+        id: info.id,
+        name: info.name,
+        is_default: info.is_default,
+    })
+}
+
 /// Lists selectable inputs without starting a recording.
 pub fn input_devices() -> Result<Vec<InputDevice>> {
     Ok(handy_recorder::list_input_devices()?

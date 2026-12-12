@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::paths::{Channel, Paths};
+use duma_core::platform::audio::{self, InputDevice};
 use duma_core::settings::Settings;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -62,11 +63,24 @@ fn restart(app: AppHandle) {
 }
 
 #[tauri::command]
-async fn input_devices() -> CommandResult<Vec<duma_core::platform::audio::InputDevice>> {
-    tauri::async_runtime::spawn_blocking(duma_core::platform::audio::input_devices)
+async fn input_devices() -> CommandResult<(Vec<InputDevice>, bool)> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let devices = audio::input_devices().map_err(err)?;
+        Ok((devices, audio::access_denied()))
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+async fn test_microphone(device: Option<String>) -> CommandResult<InputDevice> {
+    tauri::async_runtime::spawn_blocking(move || audio::test_microphone(device))
         .await
         .map_err(err)?
-        .map_err(err)
+        .map_err(|error| {
+            log::error!("testing microphone: {error:#}");
+            duma_core::engine::microphone_message(&error.to_string()).to_owned()
+        })
 }
 
 #[tauri::command]
@@ -149,6 +163,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let engine =
         Engine::start(paths, ui, startup).map_err(|error| format!("starting engine: {error:#}"))?;
     let status = engine.status()?;
+    let needs_mic = engine.settings()?.tested_microphone.is_none();
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app
@@ -165,7 +180,9 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Smoke {
         return Ok(());
     }
-    if status.api_key.is_none()
+    if needs_mic
+        || audio::access_denied()
+        || status.api_key.is_none()
         || !status.accessibility_trusted
         || !status.listener_running
         || !status.shortcut_errors.is_empty()
@@ -247,6 +264,7 @@ pub fn run() -> tauri::Result<()> {
             set_api_key,
             request_accessibility,
             input_devices,
+            test_microphone,
             restart,
             set_shortcut_mode,
         ])
