@@ -78,14 +78,21 @@ async fn input_devices() -> CommandResult<(Vec<InputDevice>, bool)> {
 }
 
 #[tauri::command]
-async fn test_microphone(device: Option<String>) -> CommandResult<InputDevice> {
-    tauri::async_runtime::spawn_blocking(move || audio::test_microphone(device))
-        .await
-        .map_err(err)?
-        .map_err(|error| {
-            log::error!("testing microphone: {error:#}");
-            duma_core::engine::microphone_message(&error.to_string()).to_owned()
-        })
+async fn test_microphone(
+    engine: State<'_, Engine>,
+    device: Option<String>,
+) -> CommandResult<InputDevice> {
+    let activity = engine.settings_activity().map_err(err)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _activity = activity;
+        audio::test_microphone(device)
+    })
+    .await
+    .map_err(err)?
+    .map_err(|error| {
+        log::error!("testing microphone: {error:#}");
+        duma_core::engine::microphone_message(&error.to_string()).to_owned()
+    })
 }
 
 #[tauri::command]
@@ -260,6 +267,9 @@ pub fn run() -> tauri::Result<()> {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
+                window.state::<Engine>().settings_blurred();
+            }
             // Closing the main window keeps Duma running in the tray.
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"

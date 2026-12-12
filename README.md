@@ -2,19 +2,19 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. Sign-in and live dictation still need [backend setup](supabase/README.md) and verification.
+**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. See [backend setup](supabase/README.md).
 
-Duma streams microphone audio to OpenAI for live transcription using a short-lived client secret. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. **Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
+Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. **Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
 
 ## Install
 
-There are no installers yet. Run it from source (below).
+There are no published installers yet. For the Apple Silicon test build, sign in to GitHub and download the Mac artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) within seven days. Unzip the download, open `Duma.dmg`, drag Duma to Applications, then open Duma from Applications. This test build uses production data and shortcuts. It is ad-hoc signed and not notarized, so macOS may block it or ask for permissions again.
 
 ## First run
 
 Open Settings from the menu bar on macOS or the system tray on Windows. Duma opens it automatically on first run.
 
-1. Once the backend is ready, choose **Sign in with Google**. Finish in your browser and return to Settings. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
+1. Choose **Sign in with Google**. Finish in your browser and return to Settings. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
 2. Select an input or keep **System default**, then choose **Test microphone**. Allow microphone access if prompted. The one-second test stays on your computer and is discarded.
 3. On macOS, grant Accessibility access. Choose **Restart Duma** if shortcuts are still off.
 4. Hold the **Dictate** shortcut, speak, then release. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel.
@@ -23,7 +23,7 @@ Settings save automatically. Installed builds start at login by default. Turn of
 
 ## Develop
 
-Requirements: Rust (stable), Node 26, pnpm.
+Requirements: Rust [pinned by the project](rust-toolchain.toml), Node 26, pnpm.
 
 ```sh
 cd app && pnpm install && pnpm tauri dev   # run the app beside the installed build
@@ -37,7 +37,11 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
-Not usable yet: the repo has no `TAURI_SIGNING_PRIVATE_KEY` secret, so a release cannot sign its updates. Once it does: bump `version` in the root `Cargo.toml`, commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`. CI builds the installers and publishes the release. Installed apps check at launch and every four hours, then install and restart once no dictation is running. The check and the restart are not atomic, so a dictation started in that instant is cut off.
+Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
+
+To update existing test installs, choose a higher version than the installed build. Bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
+
+Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Initial installer trust and macOS permission continuity require separate OS signing setup. Verify microphone and Accessibility access after an actual Mac upgrade.
 
 ## License
 

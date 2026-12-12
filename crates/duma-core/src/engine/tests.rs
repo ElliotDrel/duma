@@ -323,6 +323,9 @@ impl Rig {
         self.release();
         self.finish()
     }
+    fn reserve_restart(&self) -> Option<OwnedRwLockWriteGuard<()>> {
+        self.engine.try_reserve_restart(Duration::ZERO)
+    }
 }
 
 #[test]
@@ -530,7 +533,7 @@ fn credentials_stay_out_of_logs_settings_and_status() {
         rig.engine.status().unwrap().email.as_deref(),
         Some("duma@example.com")
     );
-    rig.engine.log.flush();
+    rig.engine.log.flush().recv().unwrap();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
     let status = json!(rig.engine.status().unwrap()).to_string();
     for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
@@ -820,6 +823,72 @@ fn status_reports_busy_only_while_a_run_is_active() {
 }
 
 #[test]
+fn restart_waits_for_a_quiet_engine_and_never_interrupts_work() {
+    let rig = Rig::new();
+    let quiet = Duration::from_secs(10);
+    assert!(rig.engine.try_reserve_restart(quiet).is_none());
+    rig.press(Action::Dictate);
+    assert!(rig.reserve_restart().is_none());
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert!(rig.engine.try_reserve_restart(quiet).is_none());
+    assert!(rig.reserve_restart().is_some());
+
+    let spell = blocked(Block::Model, Action::SpellCheck);
+    assert!(spell.reserve_restart().is_none());
+    cancel(&spell);
+}
+
+#[tokio::test]
+async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
+    let rig = Rig::new();
+    let engine = &rig.engine;
+    let restart = rig.reserve_restart().unwrap();
+    assert!(rig.reserve_restart().is_none());
+    for action in [Action::Dictate, Action::SpellCheck, Action::PasteLast] {
+        rig.press(action);
+    }
+    assert!(engine.set_settings(engine.settings().unwrap()).is_err());
+    assert!(engine.set_shortcut_mode(ShortcutMode::Record).is_err());
+    assert!(engine.sign_out().await.is_err());
+    assert!(
+        engine
+            .sign_in(|_| panic!("unexpected browser launch"))
+            .await
+            .is_err()
+    );
+    assert!(engine.settings_activity().is_err());
+    // The status reply is ordered after all three presses.
+    assert!(engine.status().unwrap().signed_in);
+    assert_eq!(rig.fake.world().recordings, 0);
+    assert!(rig.ui.try_recv().is_err());
+
+    drop(restart);
+    engine.set_settings(engine.settings().unwrap()).unwrap();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+}
+
+#[test]
+fn restart_defers_to_settings_even_when_no_job_is_running() {
+    let rig = Rig::new();
+    let engine = &rig.engine;
+    engine.status().unwrap();
+    let quiet = Duration::from_millis(200);
+    std::thread::sleep(quiet);
+    assert!(engine.try_reserve_restart(quiet).is_some());
+    engine.settings_blurred();
+    assert!(engine.try_reserve_restart(quiet).is_none());
+    let operation = engine.settings_activity().unwrap();
+    assert!(rig.reserve_restart().is_none());
+    drop(operation);
+    engine.set_shortcut_mode(ShortcutMode::Record).unwrap();
+    assert!(rig.reserve_restart().is_none());
+    engine.set_shortcut_mode(ShortcutMode::Global).unwrap();
+    assert!(rig.reserve_restart().is_some());
+}
+
+#[test]
 fn press_made_before_the_previous_run_finished_is_dropped() {
     let rig = Rig::new();
     let during_run = Instant::now();
@@ -863,7 +932,7 @@ fn failed_polish_still_delivers_the_spoken_words() {
 
 impl Rig {
     fn runs(&self) -> Vec<Value> {
-        self.engine.log.flush();
+        self.engine.log.flush().recv().unwrap();
         let mut rows = Vec::new();
         for entry in std::fs::read_dir(self.dir.path().join("logs")).unwrap() {
             let data = std::fs::read_to_string(entry.unwrap().path()).unwrap();
@@ -1186,7 +1255,7 @@ fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
 }
 
 #[test]
-fn commands_report_a_disconnected_engine() {
+fn disconnected_engine_refuses_commands_but_allows_restart_after_settings_finish() {
     let rig = Rig::new();
     let (events, rx) = unbounded_channel();
     drop(rx);
@@ -1195,6 +1264,10 @@ fn commands_report_a_disconnected_engine() {
         ..rig.engine
     };
     assert!(engine.status().is_err());
+    let operation = engine.settings_activity().unwrap();
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_none());
+    drop(operation);
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_some());
     assert!(engine.settings().is_err());
     assert!(engine.set_settings(Settings::default()).is_err());
 }
@@ -1207,7 +1280,12 @@ fn accepted_command_reports_a_lost_reply() {
         events,
         ..rig.engine
     };
-    let worker = std::thread::spawn(move || drop(rx.blocking_recv().unwrap()));
+    let worker = std::thread::spawn(move || {
+        drop(rx.blocking_recv().unwrap());
+        drop(rx.blocking_recv().unwrap());
+    });
+    // A live engine that loses its reply must not grant permission to restart.
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_none());
     assert!(
         engine
             .status()

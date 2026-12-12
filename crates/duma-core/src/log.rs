@@ -17,7 +17,6 @@ pub const SCHEMA_VERSION: u32 = 3;
 
 enum WriteRequest {
     Line(Value),
-    #[cfg(test)]
     Flush(Sender<()>),
 }
 
@@ -41,7 +40,6 @@ impl EventLog {
             .spawn(move || {
                 for request in rx {
                     match request {
-                        #[cfg(test)]
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -69,14 +67,11 @@ impl EventLog {
         Ok(log)
     }
 
-    /// Waits for preceding write attempts to finish. Each line closes its file.
-    #[cfg(test)]
-    pub(crate) fn flush(&self) {
+    /// The worker acknowledges after all earlier write attempts, including failed ones.
+    pub(crate) fn flush(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(WriteRequest::Flush(tx))
-            .expect("log worker must live as long as the sender");
-        rx.recv().expect("log worker must acknowledge a flush");
+        let _ = self.tx.send(WriteRequest::Flush(tx));
+        rx
     }
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
@@ -126,7 +121,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
         log.event("test", json!({ "a": 1 }));
-        log.flush();
+        log.flush().recv().unwrap();
         let mut lines = Vec::new();
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
@@ -155,7 +150,7 @@ mod tests {
                 .args(format_args!("microphone failed"))
                 .build(),
         );
-        log.flush();
+        log.flush().recv().unwrap();
         let entry = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
         let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();

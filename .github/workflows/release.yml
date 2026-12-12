@@ -1,20 +1,23 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching `version` in the root Cargo.toml) to build installers for macOS and
-# Windows, publish them as a GitHub Release, and update `latest.json`, which installed apps poll to
-# auto-update. Updater artifacts are always signed with TAURI_SIGNING_PRIVATE_KEY. OS code signing
-# switches on by itself once the matching secrets exist; until then builds are unsigned.
-
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
+    permissions:
+      contents: write
     strategy:
+      # Let the first build create the draft before the second looks it up.
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
@@ -30,7 +33,16 @@ jobs:
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable tag like v1.2.3, got $GITHUB_REF_NAME"; exit 1; }
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
+
+      - name: Refuse to overwrite a published version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$published"; then echo "$GITHUB_REF_NAME already published"; exit 1; fi
 
       # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
       - name: Install pinned Rust tools
@@ -68,11 +80,11 @@ jobs:
               echo "$name=${!name}" >> "$GITHUB_ENV"
             done
           else
-            echo "::warning::macOS build is unsigned (APPLE_CERTIFICATE secret not set)"
+            echo "::warning::macOS build uses ad-hoc signing (APPLE_CERTIFICATE secret not set)"
           fi
       # Windows signing (Azure Artifact Signing) is added here once Elliot's account exists.
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -82,5 +94,27 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Duma ${{ github.ref_name }}
           releaseBody: See the commits since the last release.
-          releaseDraft: false
+          releaseDraft: true
+          # Generate the feed once from the final signatures, including on reruns.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the Minisign verifier
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Publish only a complete update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          id=$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > release.json
+          python3 .github/update-feed.py
+          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false

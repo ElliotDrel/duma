@@ -5,7 +5,7 @@ mod ports;
 mod tests;
 
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::backend::{self, Backend, Http, Session};
 use anyhow::{Context, Result};
@@ -13,6 +13,7 @@ use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{
+    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     oneshot,
 };
@@ -73,6 +74,8 @@ enum Event {
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
     Account(Option<(String, String)>, oneshot::Sender<Result<()>>),
+    SettingsBlurred,
+    ReserveRestart(Duration, mpsc::Sender<Option<OwnedRwLockWriteGuard<()>>>),
     Status(mpsc::Sender<Status>),
 }
 
@@ -182,6 +185,7 @@ pub fn microphone_message(error: &str) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct Engine {
     events: UnboundedSender<Event>,
+    activity: Arc<RwLock<()>>,
     sign_in: Arc<backend::SignIn>,
     log: EventLog,
 }
@@ -282,11 +286,14 @@ impl Engine {
             .thread_name("duma-net")
             .enable_all()
             .build()?;
+        let activity = Arc::new(RwLock::new(()));
+        let engine_activity = Arc::clone(&activity);
         std::thread::Builder::new()
             .name("duma-engine".into())
-            .spawn(move || rt.block_on(state.run(rx, ports, startup)))?;
+            .spawn(move || rt.block_on(state.run(rx, ports, startup, engine_activity)))?;
         Ok(Self {
             events,
+            activity,
             log,
             sign_in: Arc::default(),
         })
@@ -300,16 +307,41 @@ impl Engine {
         rx.recv().context("Duma engine stopped before replying")
     }
 
+    /// Give the webview time to send edits saved on blur, even between updater polls.
+    pub fn settings_blurred(&self) {
+        let _ = self.events.send(Event::SettingsBlurred);
+    }
+
+    /// Keep the guard through install and exit.
+    /// Dropping it (including on installer failure) immediately allows work again.
+    pub fn try_reserve_restart(&self, quiet: Duration) -> Option<OwnedRwLockWriteGuard<()>> {
+        match self.request(|reply| Event::ReserveRestart(quiet, reply)) {
+            Ok(reservation) => reservation,
+            // A stopped engine cannot start jobs. Still protect independent Settings work.
+            Err(_) if self.events.is_closed() => Arc::clone(&self.activity).try_write_owned().ok(),
+            Err(_) => None, // Lost reply from a live engine. Retry on the next idle poll.
+        }
+    }
+
+    /// Settings operations can extend outside the event loop, e.g. waiting for the browser.
+    pub fn settings_activity(&self) -> Result<OwnedRwLockReadGuard<()>> {
+        Arc::clone(&self.activity)
+            .try_read_owned()
+            .context("Duma is restarting for an update.")
+    }
+
     /// Current saved preferences.
     pub fn settings(&self) -> Result<Settings> {
         self.request(Event::Settings)
     }
     /// Saves and applies preferences.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
+        let _activity = self.settings_activity()?;
         self.request(|reply| Event::Configure(settings, reply))?
     }
     /// The verifier and one-time code stay in Rust.
     pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        let _activity = self.settings_activity()?;
         if let Some(credentials) = self.sign_in.google("127.0.0.1:53682", open).await? {
             self.account(Some(credentials)).await?;
         }
@@ -317,6 +349,7 @@ impl Engine {
     }
 
     pub async fn sign_out(&self) -> Result<()> {
+        let _activity = self.settings_activity()?;
         self.account(None).await
     }
 
@@ -330,6 +363,7 @@ impl Engine {
 
     /// Temporarily release registered keys so the Settings window can record them.
     pub fn set_shortcut_mode(&self, mode: ShortcutMode) -> Result<()> {
+        let _activity = self.settings_activity()?;
         self.request(|reply| Event::RecordShortcut(mode, reply))?
     }
 
@@ -340,6 +374,11 @@ impl Engine {
     /// Records a shell event alongside runs.
     pub fn log_event(&self, event: &str, data: Value) {
         self.log.event(event, data);
+    }
+
+    /// Wait up to one second before installer exit. Log delivery is best effort.
+    pub fn flush_log(&self) {
+        let _ = self.log.flush().recv_timeout(Duration::from_secs(1));
     }
 }
 
@@ -410,7 +449,11 @@ impl State {
             Event::Account(_, reply) => {
                 let _ = reply.send(Err(anyhow::anyhow!("Finish the current run first.")));
             }
-            Event::Press(..) | Event::Release(..) => {}
+            Event::ReserveRestart(_, reply) => {
+                // During a job or account change we service commands but cannot exit.
+                let _ = reply.send(None);
+            }
+            Event::Press(..) | Event::Release(..) | Event::SettingsBlurred => {}
         }
     }
 
@@ -450,7 +493,13 @@ impl State {
         }
     }
 
-    async fn run(mut self, mut rx: UnboundedReceiver<Event>, ports: impl Ports, startup: Startup) {
+    async fn run(
+        mut self,
+        mut rx: UnboundedReceiver<Event>,
+        ports: impl Ports,
+        startup: Startup,
+        activity: Arc<RwLock<()>>,
+    ) {
         self.bind(&ports, Mode::Idle);
         let signed_in = self.session.account().signed_in;
         if signed_in {
@@ -464,12 +513,26 @@ impl State {
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             }),
         );
+        let mut quiet_since = Instant::now();
         let mut idle_since = None;
         let mut last: Option<String> = None;
         let mut last_run = None;
         while let Some(event) = rx.recv().await {
-            if startup == Startup::Smoke {
+            // Only this loop can reserve a restart, so the check covers the entire job.
+            // Settings writes already hold a read guard from before they were queued.
+            if startup == Startup::Smoke || activity.try_read().is_err() {
                 self.command(event, &ports, Mode::Idle);
+                continue;
+            }
+            if let Event::ReserveRestart(quiet, reply) = event {
+                let reservation = if self.shortcut_mode == ShortcutMode::Global
+                    && quiet_since.elapsed() >= quiet
+                {
+                    Arc::clone(&activity).try_write_owned().ok()
+                } else {
+                    None
+                };
+                let _ = reply.send(reservation);
                 continue;
             }
             if let Event::Account(credentials, reply) = event {
@@ -477,10 +540,18 @@ impl State {
                 last_run = None;
                 self.change_account(&ports, &mut rx, credentials, reply)
                     .await;
+                quiet_since = Instant::now();
                 continue;
             }
             let Event::Press(action, at) = event else {
+                let editing = matches!(
+                    event,
+                    Event::Configure(..) | Event::RecordShortcut(..) | Event::SettingsBlurred
+                );
                 self.command(event, &ports, Mode::Idle);
+                if editing {
+                    quiet_since = Instant::now();
+                }
                 continue;
             };
             // Delivery blocks this loop for up to a few seconds. A press made during it queued
@@ -525,7 +596,8 @@ impl State {
             };
             self.bind(&ports, Mode::Idle);
             let shown = job.finish(action, result, &self.settings, &mut last);
-            idle_since = Some(Instant::now());
+            quiet_since = Instant::now();
+            idle_since = Some(quiet_since);
             (self.ui)(shown);
         }
     }
