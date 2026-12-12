@@ -3,7 +3,7 @@
 //! Audio is mono PCM16 at 24 kHz. The socket is opened and configured (waiting for
 //! `session.updated`) while the user starts speaking; audio is streamed as it arrives and committed
 //! once at the end. The final transcript is `conversation.item.input_audio_transcription.completed`.
-//! Docs: https://developers.openai.com/api/docs/guides/realtime-transcription
+//! Docs: <https://developers.openai.com/api/docs/guides/realtime-transcription>
 //!
 //! Every outcome, including failures, returns a [`Transcript`] record so nothing is lost from the log.
 //! The caller keeps its own copy of the audio and uses `/v1/audio/transcriptions` when `error` is set.
@@ -92,6 +92,7 @@ impl TranscribeConfig {
 }
 
 /// An open socket whose transcription session has been configured and acknowledged.
+#[derive(Debug)]
 pub struct Connection {
     ws: Ws,
     record: Transcript,
@@ -131,7 +132,7 @@ impl Connection {
         tokio::spawn(async move {
             let mut record = self.record;
             let result = tokio::select! {
-                _ = done_tx.closed() => return,
+                () = done_tx.closed() => return,
                 result = run(self.ws, rx, &mut record, self.started) => result,
             };
             if let Err(error) = result {
@@ -157,7 +158,7 @@ async fn open_inner(
     let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
         .context("connecting to the realtime transcription socket")?;
-    record.connect_ms = started.elapsed().as_millis() as u64;
+    record.connect_ms = ms(started);
     let update = config.session_update();
     ws.send(Message::text(update.to_string())).await?;
     record.client_events.push((ms(started), update));
@@ -180,8 +181,8 @@ async fn open_inner(
     bail!("socket closed before the session was ready")
 }
 
-fn ms(started: Instant) -> u64 {
-    started.elapsed().as_millis() as u64
+fn ms(started: Instant) -> u128 {
+    started.elapsed().as_millis()
 }
 
 fn error_text(event: &Value) -> String {
@@ -207,9 +208,7 @@ fn parse(message: Message, record: &mut Transcript, started: Instant) -> Result<
             Value::Null
         })),
         Message::Close(frame) => {
-            let detail = frame
-                .map(|f| format!("{} {}", u16::from(f.code), f.reason))
-                .unwrap_or_default();
+            let detail = frame.map_or_default(|f| format!("{} {}", u16::from(f.code), f.reason));
             record.close = Some(detail.clone());
             Err(anyhow!("server closed the socket: {detail}"))
         }
@@ -222,6 +221,7 @@ enum Command {
     Commit,
 }
 
+#[derive(Debug)]
 pub struct LiveSession {
     tx: mpsc::UnboundedSender<Command>,
     done: oneshot::Receiver<Transcript>,
@@ -257,25 +257,25 @@ pub struct Transcript {
     pub text: String,
     pub error: Option<String>,
     pub item_id: Option<String>,
-    pub connect_ms: u64,
-    pub session_ready_ms: Option<u64>,
-    pub first_delta_ms: Option<u64>,
-    pub commit_sent_ms: Option<u64>,
-    pub committed_ms: Option<u64>,
-    pub final_ms: Option<u64>,
+    pub connect_ms: u128,
+    pub session_ready_ms: Option<u128>,
+    pub first_delta_ms: Option<u128>,
+    pub commit_sent_ms: Option<u128>,
+    pub committed_ms: Option<u128>,
+    pub final_ms: Option<u128>,
     /// From commit to the final transcript: what the user waits for after releasing the key.
-    pub commit_to_final_ms: Option<u64>,
+    pub commit_to_final_ms: Option<u128>,
     pub audio_chunks_sent: usize,
     pub audio_bytes_sent: usize,
     /// The audio was too short to commit (< 100 ms), so no request was made.
     pub too_short: bool,
     pub close: Option<String>,
     /// Partial transcripts with milliseconds since the socket opened.
-    pub deltas: Vec<(u64, String)>,
+    pub deltas: Vec<(u128, String)>,
     /// Client events except audio appends.
-    pub client_events: Vec<(u64, Value)>,
+    pub client_events: Vec<(u128, Value)>,
     /// Every non-delta server event, verbatim.
-    pub server_events: Vec<(u64, Value)>,
+    pub server_events: Vec<(u128, Value)>,
     pub usage: Option<Value>,
 }
 
@@ -305,7 +305,7 @@ async fn run(
     let (mut sink, mut stream) = ws.split();
     let mut committed_at: Option<Instant> = None;
     let mut input_open = true;
-    let deadline = tokio::time::sleep(Duration::from_secs(60 * 30));
+    let deadline = tokio::time::sleep(Duration::from_mins(30));
     tokio::pin!(deadline);
 
     loop {
@@ -320,7 +320,7 @@ async fn run(
                 Some(Command::Commit) => {
                     input_open = false;
                     // The API rejects commits under ~100 ms of audio; treat that as silence.
-                    if out.audio_bytes_sent < (SAMPLE_RATE as usize / 10) * 2 {
+                    if out.audio_bytes_sent < usize::try_from(SAMPLE_RATE / 10)? * 2 {
                         out.too_short = true;
                         let _ = sink.close().await;
                         return Ok(());
@@ -361,7 +361,7 @@ async fn run(
                             out.text = event["transcript"].as_str().unwrap_or_default().to_string();
                             out.usage = event.get("usage").cloned();
                             out.final_ms = Some(ms(started));
-                            out.commit_to_final_ms = committed_at.map(|t| t.elapsed().as_millis() as u64);
+                            out.commit_to_final_ms = committed_at.map(ms);
                             out.server_events.push((ms(started), event));
                             let _ = sink.close().await;
                             return Ok(());
@@ -383,16 +383,21 @@ async fn run(
                     out.server_events.push((ms(started), event));
                 }
             }
-            _ = &mut deadline => bail!("timed out waiting for the final transcript"),
+            () = &mut deadline => bail!("timed out waiting for the final transcript"),
         }
     }
 }
 
 /// Converts f32 samples in [-1, 1] to PCM16.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "PCM16 intentionally discards fractional samples after clamping"
+)]
 pub fn to_pcm16(samples: &[f32]) -> Vec<i16> {
     samples
         .iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+        .map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
         .collect()
 }
 

@@ -15,7 +15,7 @@ pub struct FileTranscript {
     pub error: Option<String>,
     pub model: String,
     pub audio_bytes: usize,
-    pub latency_ms: u64,
+    pub latency_ms: u128,
     pub http_status: Option<u16>,
     pub response: Value,
 }
@@ -35,7 +35,9 @@ impl ResponsesClient {
             ..Default::default()
         };
         // ~3 MB per minute at 24 kHz PCM16: give big uploads more time.
-        let timeout = Duration::from_secs(15 + (wav.len() / 200_000) as u64);
+        let timeout = Duration::from_secs(
+            15 + u64::try_from(wav.len() / 200_000).expect("a WAV fits in 64-bit address space"),
+        );
         for attempt in 1..=2 {
             let file = match reqwest::multipart::Part::bytes(wav.clone())
                 .file_name("audio.wav")
@@ -54,7 +56,7 @@ impl ResponsesClient {
                 form = form.text("prompt", prompt);
             }
             let sent = self
-                .http()
+                .http
                 .post(format!("{API_BASE}/audio/transcriptions"))
                 .bearer_auth(api_key)
                 .timeout(timeout)
@@ -78,7 +80,7 @@ impl ResponsesClient {
                             out.error = Some(format!(
                                 "HTTP {status}: {}",
                                 out.response["error"]["message"]
-                            ))
+                            ));
                         }
                     }
                     if !(status == 429 || status >= 500) {
@@ -91,7 +93,7 @@ impl ResponsesClient {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
-        out.latency_ms = started.elapsed().as_millis() as u64;
+        out.latency_ms = started.elapsed().as_millis();
         out
     }
 }

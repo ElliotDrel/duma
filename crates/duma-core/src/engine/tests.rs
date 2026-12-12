@@ -37,7 +37,7 @@ impl Fake {
     }
 }
 
-impl Microphone for Fake {
+impl Ports for Fake {
     fn record(
         &self,
         _device: Option<String>,
@@ -48,8 +48,7 @@ impl Microphone for Fake {
             Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
         }))
     }
-}
-impl Speech for Fake {
+
     async fn live(&self, _key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         assert_eq!(audio.recv().await, Some(vec![1, 2]));
         self.pause(Block::Live).await;
@@ -60,8 +59,7 @@ impl Speech for Fake {
         self.pause(Block::Fallback).await;
         self.world().fallback.clone()
     }
-}
-impl Model for Fake {
+
     async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome {
         self.pause(Block::Model).await;
         let mut w = self.world();
@@ -76,8 +74,6 @@ impl Model for Fake {
             ..Default::default()
         }
     }
-}
-impl Desktop for Fake {
     fn key(&self) -> Option<String> {
         self.world().keychain.clone()
     }
@@ -114,12 +110,24 @@ impl Desktop for Fake {
     fn focused(&self, original: &Focus) -> bool {
         original.app.app_name.as_ref() == Some(&self.world().app)
     }
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unexpected clipboard access or target must fail the test"
+    )]
     fn copy_selection(&self) -> Result<Option<String>> {
         panic!("unexpected clipboard read")
     }
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unexpected clipboard access or target must fail the test"
+    )]
     fn clipboard(&self, _text: &str) -> Result<()> {
         panic!("unexpected clipboard write")
     }
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unexpected clipboard access or target must fail the test"
+    )]
     fn paste(&self, text: &str, target: Option<&Focus>) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
@@ -167,7 +175,9 @@ impl Rig {
         }
         let (tx, ui) = mpsc::channel();
         let engine = Engine::spawn(
-            Paths::at(dir.path()),
+            Paths {
+                root: dir.path().to_owned(),
+            },
             Arc::new(move |event| tx.send(event).unwrap()),
             |_, _| Ok(fake.clone()),
         )
@@ -199,7 +209,7 @@ impl Rig {
     fn finish(&self) -> UiEvent {
         loop {
             match self.next() {
-                UiEvent::Working { .. } => continue,
+                UiEvent::Working { .. } => {}
                 event => return event,
             }
         }
@@ -238,7 +248,7 @@ fn spell_check_replaces_selection() {
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
-    assert!(w.selection.is_empty());
+    assert_eq!(w.selection.len(), 0);
     assert_eq!(w.requests[0].input, "<text>\nhelo world\n</text>");
 }
 
@@ -276,7 +286,7 @@ fn k6_spell_check_requires_original_field_and_keeps_result_for_paste_last() {
     rig.fake.world().switch_to = Some("Mail".into());
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("field changed")));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     rig.press(Action::PasteLast);
     rig.finish();
     assert_eq!(
@@ -310,7 +320,8 @@ fn failed_spell_check_never_touches_selection() {
     ));
     let w = rig.fake.world();
     assert_eq!(w.selection, "unchanged");
-    assert!(w.pastes.is_empty());
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "spell_check");
+    assert_eq!(w.pastes.len(), 0);
 }
 
 #[test]
@@ -320,16 +331,22 @@ fn backup_failure_explains_why_nothing_was_pasted() {
     assert!(
         matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so Duma left it untouched")
     );
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
 fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings() {
     let rig = Rig::new();
-    assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…tial"));
+    assert_eq!(
+        rig.engine.status().unwrap().api_key.as_deref(),
+        Some("fak…tial")
+    );
     rig.engine.set_api_key("  fake-replacement  ").unwrap();
     assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement"));
-    assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…ment"));
+    assert_eq!(
+        rig.engine.status().unwrap().api_key.as_deref(),
+        Some("fak…ment")
+    );
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     rig.engine.log.flush();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
@@ -346,7 +363,7 @@ fn old_settings_json_is_applied_by_engine() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("settings.json"),r#"{"hotkeys":{"dictate":"Alt+D","edit":"Alt+E"},"presets":[],"capture":{"save_audio":false}}"#).unwrap();
     let rig = Rig::start(dir);
-    assert_eq!(rig.engine.settings().hotkeys.dictate, "Alt+D");
+    assert_eq!(rig.engine.settings().unwrap().hotkeys.dictate, "Alt+D");
     assert!(
         rig.fake
             .world()
@@ -372,15 +389,6 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
         rig.finish();
     }
     assert_eq!(rig.fake.world().before, "Hello.Hello.");
-    assert_eq!(crate::text::strip_wrapping("<text>Hi</text>"), "Hi");
-    for s in [
-        "<text>Hi",
-        "Hi</text>",
-        "a<text>Hi</text>",
-        "<text>a</text><text>b</text>",
-    ] {
-        assert_eq!(crate::text::strip_wrapping(s), s);
-    }
 }
 
 #[test]
@@ -401,13 +409,13 @@ fn g20_both_requests_use_luna_with_no_reasoning() {
 #[test]
 fn status_reports_busy_only_while_a_run_is_active() {
     let rig = Rig::new();
-    assert!(!rig.engine.status().busy);
+    assert!(!rig.engine.status().unwrap().busy);
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
-    assert!(rig.engine.status().busy);
+    assert!(rig.engine.status().unwrap().busy);
     rig.release();
     rig.finish();
-    assert!(!rig.engine.status().busy);
+    assert!(!rig.engine.status().unwrap().busy);
 }
 
 #[test]
@@ -420,7 +428,7 @@ fn press_made_before_the_previous_run_finished_is_dropped() {
         .send(Event::Press(Action::PasteLast, during_run))
         .unwrap();
     // The status reply is ordered after the stale press.
-    let _ = rig.engine.status();
+    rig.engine.status().unwrap();
     assert_eq!(rig.fake.world().pastes.len(), 1);
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
@@ -470,8 +478,8 @@ fn a6_live_partial_and_failed_fallback_end_without_polish_or_paste() {
             ..
         }
     ));
-    assert!(rig.fake.world().requests.is_empty());
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["run"]["outcome"]["stage"], "fallback");
@@ -549,7 +557,7 @@ impl Fake {
 fn cancel(rig: &Rig) {
     rig.press(Action::Cancel);
     assert!(matches!(rig.finish(), UiEvent::Idle));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
     assert!(!rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
 }
@@ -559,7 +567,9 @@ fn a8_save_while_recording_keeps_cancel_and_cancel_saves_wav() {
     let rig = Rig::new();
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
-    rig.engine.set_settings(rig.engine.settings()).unwrap();
+    rig.engine
+        .set_settings(rig.engine.settings().unwrap())
+        .unwrap();
     assert!(rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
     cancel(&rig);
     assert_eq!(
@@ -603,7 +613,7 @@ fn a8_cancel_polishing() {
 #[test]
 fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     let rig = blocked(Block::Model, Action::SpellCheck);
-    let mut settings = rig.engine.settings();
+    let mut settings = rig.engine.settings().unwrap();
     settings.hotkeys.cancel = "Ctrl+K".into();
     rig.engine.set_settings(settings).unwrap();
     assert!(
@@ -632,7 +642,7 @@ fn a9_failed_audio_write_is_recorded_and_never_reported_saved() {
 #[test]
 fn a9_disabled_audio_is_not_reported_saved() {
     let rig = Rig::new();
-    let mut settings = rig.engine.settings();
+    let mut settings = rig.engine.settings().unwrap();
     settings.capture.save_audio = false;
     rig.engine.set_settings(settings).unwrap();
     rig.fake.world().live.error = Some("offline".into());
@@ -658,7 +668,7 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
 fn a11_headless_build_only_disables_the_native_microphone() {
     let native = Native {
         hotkeys: None,
-        client: Default::default(),
+        client: duma_openai::responses::ResponsesClient::new().unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
     assert!(native.record(None, tx).is_err());
@@ -672,21 +682,31 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     let bad = b"{broken";
     std::fs::write(&path, bad).unwrap();
     let rig = Rig::start(dir);
-    let status = json!(rig.engine.status());
+    let status = json!(rig.engine.status().unwrap());
     assert!(
         status["settings_warning"]
             .as_str()
             .is_some_and(|s| s.contains("settings.invalid.json"))
     );
     assert_eq!(std::fs::read(&path).unwrap(), bad);
-    let mut edited = rig.engine.settings();
+    let mut edited = rig.engine.settings().unwrap();
     edited.hotkeys.dictate = "Ctrl+T".into();
     rig.engine.set_settings(edited).unwrap();
-    assert!(json!(rig.engine.status())["settings_warning"].is_null());
+    assert!(json!(rig.engine.status().unwrap())["settings_warning"].is_null());
     assert_eq!(
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn unknown_shortcuts_are_ignored() {
+    let event = HotkeyEvent {
+        name: "unknown".into(),
+        pressed: true,
+        at: Instant::now(),
+    };
+    assert!(Event::hotkey(&event).is_none());
 }
 
 #[test]
@@ -705,7 +725,7 @@ fn registered_shortcuts_round_trip_at_the_boundary() {
             pressed: true,
             at: Instant::now(),
         };
-        assert!(matches!(Event::hotkey(raw),Some(Event::Press(action,_)) if action==expected));
+        assert!(matches!(Event::hotkey(&raw),Some(Event::Press(action,_)) if action==expected));
     }
 }
 
@@ -721,6 +741,40 @@ fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
             ..
         }
     ));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(rig.runs()[0]["run"]["outcome"], "unchanged");
+}
+
+#[test]
+fn commands_report_a_disconnected_engine() {
+    let rig = Rig::new();
+    let (events, rx) = unbounded_channel();
+    drop(rx);
+    let engine = Engine {
+        events,
+        log: rig.engine.log,
+    };
+    assert!(engine.status().is_err());
+    assert!(engine.settings().is_err());
+    assert!(engine.set_settings(Settings::default()).is_err());
+    assert!(engine.set_api_key("fake").is_err());
+}
+
+#[test]
+fn accepted_command_reports_a_lost_reply() {
+    let rig = Rig::new();
+    let (events, mut rx) = unbounded_channel();
+    let engine = Engine {
+        events,
+        log: rig.engine.log,
+    };
+    let worker = std::thread::spawn(move || drop(rx.blocking_recv().unwrap()));
+    assert!(
+        engine
+            .status()
+            .unwrap_err()
+            .to_string()
+            .contains("before replying")
+    );
+    worker.join().unwrap();
 }

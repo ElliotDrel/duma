@@ -7,9 +7,9 @@ mod tests;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -20,12 +20,12 @@ use crate::log::EventLog;
 use crate::paths::{Channel, Paths};
 use crate::settings::Settings;
 use job::Job;
-use ports::{Desktop, Microphone, Model, Native, Speech};
+use ports::{Native, Ports};
 
 /// Logical shortcuts. Only the platform adapter deals with names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Action {
+enum Action {
     Dictate,
     SpellCheck,
     PasteLast,
@@ -38,6 +38,25 @@ pub(crate) enum Mode {
     Active,
 }
 
+const DICTATE: &str = "dictate";
+const SPELL_CHECK: &str = "spell_check";
+const PASTE_LAST: &str = "paste_last";
+const CANCEL: &str = "cancel";
+
+impl crate::settings::Hotkeys {
+    pub(crate) fn bindings(&self, mode: Mode) -> Vec<(String, String)> {
+        let mut bindings = vec![
+            (DICTATE.into(), self.dictate.clone()),
+            (SPELL_CHECK.into(), self.spell_check.clone()),
+            (PASTE_LAST.into(), self.paste_last.clone()),
+        ];
+        if mode == Mode::Active {
+            bindings.push((CANCEL.into(), self.cancel.clone()));
+        }
+        bindings
+    }
+}
+
 enum Event {
     Press(Action, Instant),
     Release(Action, Instant),
@@ -48,9 +67,14 @@ enum Event {
 }
 
 impl Event {
-    fn hotkey(event: HotkeyEvent) -> Option<Self> {
-        use serde::de::value::{Error, StrDeserializer};
-        let action = Action::deserialize(StrDeserializer::<Error>::new(&event.name)).ok()?;
+    fn hotkey(event: &HotkeyEvent) -> Option<Self> {
+        let action = match event.name.as_str() {
+            DICTATE => Action::Dictate,
+            SPELL_CHECK => Action::SpellCheck,
+            PASTE_LAST => Action::PasteLast,
+            CANCEL => Action::Cancel,
+            _ => return None,
+        };
         Some(if event.pressed {
             Self::Press(action, event.at)
         } else {
@@ -109,12 +133,12 @@ pub struct Status {
     pub busy: bool,
     pub data_dir: String,
     pub logs_dir: String,
-    pub channel: &'static str,
+    pub channel: Channel,
     pub version: &'static str,
 }
 
 /// Handle to the engine thread.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Engine {
     events: UnboundedSender<Event>,
     log: EventLog,
@@ -128,14 +152,10 @@ struct State {
     key: Option<String>,
     ui: UiSink,
     log: EventLog,
-    last: Option<Arc<str>>,
 }
 
 impl Engine {
     /// Starts hotkeys and the engine on its own runtime.
-    ///
-    /// # Errors
-    /// Returns an error if storage, runtime or thread creation fails.
     pub fn start(paths: Paths, ui: UiSink) -> Result<Self> {
         duma_openai::install_crypto_provider();
         Self::spawn(paths, ui, |events, ui| {
@@ -150,7 +170,7 @@ impl Engine {
             std::thread::Builder::new()
                 .name("duma-keys".into())
                 .spawn(move || {
-                    for event in rx.into_iter().filter_map(Event::hotkey) {
+                    for event in rx.into_iter().filter_map(|event| Event::hotkey(&event)) {
                         let Some(events) = weak.upgrade() else { break };
                         if events.send(event).is_err() {
                             break;
@@ -159,18 +179,19 @@ impl Engine {
                 })?;
             Ok(Native {
                 hotkeys,
-                client: Default::default(),
+                client: duma_openai::responses::ResponsesClient::new()
+                    .context("creating HTTP client")?,
             })
         })
     }
 
-    fn spawn<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static>(
+    fn spawn<P: Ports>(
         paths: Paths,
         ui: UiSink,
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
         paths.ensure()?;
-        let log = EventLog::open(paths.logs(), Channel::current());
+        let log = EventLog::open(paths.logs(), Channel::current()).context("starting event log")?;
         let (settings, settings_warning) = match Settings::load(&paths.settings()) {
             Ok(settings) => (settings, None),
             Err(error) => (
@@ -187,7 +208,6 @@ impl Engine {
             key: ports.key(),
             ui,
             log: log.clone(),
-            last: None,
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -200,34 +220,28 @@ impl Engine {
         Ok(Self { events, log })
     }
 
-    fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> T {
+    fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> Result<T> {
         let (tx, rx) = mpsc::channel();
         self.events
             .send(event(tx))
-            .expect("engine must be running while its handle is live");
-        rx.recv().expect("engine must reply to each command")
+            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        rx.recv().context("Duma engine stopped before replying")
     }
 
     /// Current saved preferences.
-    pub fn settings(&self) -> Settings {
+    pub fn settings(&self) -> Result<Settings> {
         self.request(Event::Settings)
     }
     /// Saves and applies preferences.
-    ///
-    /// # Errors
-    /// Returns storage failures.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
-        self.request(|reply| Event::Configure(settings, reply))
+        self.request(|reply| Event::Configure(settings, reply))?
     }
     /// Updates the system keychain.
-    ///
-    /// # Errors
-    /// Returns keychain failures.
     pub fn set_api_key(&self, key: &str) -> Result<()> {
-        self.request(|reply| Event::Key(key.trim().to_owned(), reply))
+        self.request(|reply| Event::Key(key.trim().to_owned(), reply))?
     }
     /// Reports readiness to the shell.
-    pub fn status(&self) -> Status {
+    pub fn status(&self) -> Result<Status> {
         self.request(Event::Status)
     }
     /// Records a shell event alongside runs.
@@ -237,7 +251,7 @@ impl Engine {
 }
 
 impl State {
-    fn bind(&self, ports: &impl Desktop, mode: Mode) {
+    fn bind(&self, ports: &impl Ports, mode: Mode) {
         let failed = ports.bind(&self.settings.hotkeys.bindings(mode));
         if !failed.is_empty() {
             self.log.event("hotkeys_failed", json!({"failed":failed}));
@@ -248,7 +262,7 @@ impl State {
         }
     }
 
-    fn command(&mut self, event: Event, ports: &impl Desktop, mode: Mode) {
+    fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
@@ -261,7 +275,7 @@ impl State {
                     busy: mode == Mode::Active,
                     data_dir: self.paths.root.display().to_string(),
                     logs_dir: self.paths.logs().display().to_string(),
-                    channel: Channel::current().as_str(),
+                    channel: Channel::current(),
                     version: crate::APP_VERSION,
                 });
             }
@@ -287,11 +301,7 @@ impl State {
         }
     }
 
-    async fn run(
-        mut self,
-        mut rx: UnboundedReceiver<Event>,
-        ports: impl Desktop + Microphone + Speech + Model + Clone + Send + 'static,
-    ) {
+    async fn run(mut self, mut rx: UnboundedReceiver<Event>, ports: impl Ports) {
         self.bind(&ports, Mode::Idle);
         self.log.event(
             "engine_started",
@@ -302,6 +312,7 @@ impl State {
             }),
         );
         let mut idle_since = None;
+        let mut last: Option<String> = None;
         while let Some(event) = rx.recv().await {
             let Event::Press(action, at) = event else {
                 self.command(event, &ports, Mode::Idle);
@@ -317,7 +328,7 @@ impl State {
             let (stop, release) = oneshot::channel();
             let mut stop = (action == Action::Dictate).then_some(stop);
             let result = {
-                let work = job.prepare(action, release);
+                let work = job.prepare(action, release, last.as_deref());
                 tokio::pin!(work);
                 loop {
                     tokio::select! {
@@ -342,7 +353,7 @@ impl State {
                 }
             };
             self.bind(&ports, Mode::Idle);
-            let shown = job.finish(action, result, &mut self);
+            let shown = job.finish(action, result, &self.settings, &mut last);
             idle_since = Some(Instant::now());
             (self.ui)(shown);
         }

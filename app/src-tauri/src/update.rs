@@ -8,13 +8,14 @@ use serde_json::json;
 use tauri::{AppHandle, Manager, async_runtime};
 use tauri_plugin_updater::UpdaterExt;
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_hours(4);
 // A stalled download must not prevent future checks.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Blocks until the engine reports no dictation, spell check or paste in progress.
-fn wait_for_idle(app: &AppHandle) {
-    while app.state::<Engine>().status().busy {
+/// Blocks while a dictation, spell check or paste is in progress. An engine whose thread has
+/// stopped has nothing in progress, so the wait ends and the update can proceed.
+fn wait_for_idle(engine: &Engine) {
+    while engine.status().is_ok_and(|status| status.busy) {
         thread::sleep(Duration::from_millis(500));
     }
 }
@@ -43,8 +44,9 @@ fn check(app: &AppHandle) -> tauri_plugin_updater::Result<()> {
     let builder = {
         let app = app.clone();
         builder.on_before_exit(move || {
-            wait_for_idle(&app);
-            app.state::<Engine>().log_event("update_handoff", json!({}));
+            let engine = app.state::<Engine>();
+            wait_for_idle(&engine);
+            engine.log_event("update_handoff", json!({}));
             app.cleanup_before_exit();
         })
     };
@@ -56,10 +58,10 @@ fn check(app: &AppHandle) -> tauri_plugin_updater::Result<()> {
     engine.log_event("update_downloading", version.clone());
     let bytes = async_runtime::block_on(update.download(|_, _| {}, || {}))?;
     engine.log_event("update_downloaded", version.clone());
-    wait_for_idle(app);
+    wait_for_idle(&engine);
     engine.log_event("update_installing", version.clone());
     update.install(bytes)?;
     engine.log_event("update_installed", version);
-    wait_for_idle(app);
+    wait_for_idle(&engine);
     app.restart()
 }

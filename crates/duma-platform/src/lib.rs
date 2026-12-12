@@ -1,8 +1,8 @@
-//! Native OS layer. Everything here talks straight to the OS:
+//! Native desktop integration.
 //! UI Automation, `SendInput` and the Win32 clipboard on Windows;
 //! Accessibility (AX), `CGEvent` and `NSPasteboard` on macOS.
 //!
-//! Public API is identical on both platforms; `imp` holds the per-OS code.
+//! Public API is identical on both platforms; `native` holds the per-OS code.
 
 #[cfg(feature = "audio")]
 pub mod audio;
@@ -11,27 +11,28 @@ mod insert;
 
 #[cfg(windows)]
 #[path = "windows.rs"]
-mod imp;
+mod native;
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
-mod imp;
+mod native;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[path = "unsupported.rs"]
-mod imp;
+mod native;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-pub use imp::{
-    ClipboardSnapshot, FieldHandle, accessibility_trusted, request_accessibility,
-    secure_input_active,
-};
 pub use insert::{InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text};
+use native::ClipboardSnapshot;
+pub use native::{
+    FieldHandle, accessibility_trusted, focus as focus_without_text, request_accessibility,
+};
 
 /// Stamped on every key event Duma injects, so its own Ctrl/Cmd+V can be told apart from the user's keys.
-pub const INJECTED_MARKER: usize = 0x0D0A_D0A0;
+#[cfg(any(windows, target_os = "macos"))]
+const INJECTED_MARKER: usize = 0x0D0A_D0A0;
 
 /// The focused app and window, captured at the moment an action starts.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -73,7 +74,7 @@ pub struct FieldInfo {
 pub struct Focus {
     /// Foreground application details.
     pub app: AppContext,
-    /// Handle for reading or selecting text in the captured field.
+    /// Handle for reading text in the captured field.
     pub field: Option<FieldHandle>,
     /// Accessibility role and input protection.
     pub info: FieldInfo,
@@ -81,61 +82,10 @@ pub struct Focus {
     pub state: FieldState,
 }
 
-/// Captures identity and input protection without reading text or selection.
-pub fn focus_without_text() -> Focus {
-    imp::focus()
-}
-
-/// Physical modifier keys currently held (Ctrl, Alt/Option, Shift, Win/Cmd).
-pub fn modifiers_down() -> bool {
-    imp::modifiers_down()
-}
-
-/// Waits until no modifier is physically held, so injected shortcuts are not combined with them.
-pub fn wait_modifiers_released(timeout: std::time::Duration) -> bool {
-    let started = std::time::Instant::now();
-    while modifiers_down() {
-        if started.elapsed() > timeout {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    true
-}
-
-/// Sends the platform paste shortcut (Ctrl+V / Cmd+V).
-///
-/// # Errors
-/// Returns an error if the platform cannot send the shortcut.
-pub fn send_paste() -> anyhow::Result<()> {
-    imp::send_shortcut('v')
-}
-
-/// Sends the platform copy shortcut (Ctrl+C / Cmd+C).
-///
-/// # Errors
-/// Returns an error if the platform cannot send the shortcut.
-pub fn send_copy() -> anyhow::Result<()> {
-    imp::send_shortcut('c')
-}
-
-/// Changes every time anything writes the clipboard.
-pub fn clipboard_sequence() -> u64 {
-    imp::clipboard_sequence()
-}
-
-/// Reads the plain text currently on the clipboard, if available.
-pub fn clipboard_text() -> Option<String> {
-    imp::clipboard_text()
-}
-
 /// Replaces the clipboard contents with plain text.
-///
-/// # Errors
-/// Returns an error if the previous contents cannot be saved or the write fails.
 pub fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
     let backup = save_clipboard()?;
-    imp::set_clipboard_text(text, &backup)?;
+    native::set_clipboard_text(text, &backup)?;
     Ok(())
 }
 

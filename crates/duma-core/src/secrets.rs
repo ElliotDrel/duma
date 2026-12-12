@@ -1,4 +1,4 @@
-//! The OpenAI API key lives in the OS credential store (Windows Credential Manager, macOS Keychain),
+//! The `OpenAI` API key lives in the OS credential store (Windows Credential Manager, macOS Keychain),
 //! never in settings or logs. `OPENAI_API_KEY` overrides it for development; debug builds also read it
 //! from the gitignored `.env` at the repo root (found by searching up from the working directory).
 

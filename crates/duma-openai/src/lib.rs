@@ -1,4 +1,4 @@
-//! OpenAI clients used by Duma.
+//! `OpenAI` clients used by Duma.
 //!
 //! - [`transcribe`]: streaming speech-to-text over the Realtime transcription WebSocket.
 //! - [`responses`]: text generation through the Responses API over a kept-alive HTTP/2 client.

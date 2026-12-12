@@ -22,9 +22,9 @@ const KEPT_HEADERS: &[&str] = &[
     "retry-after",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ResponsesClient {
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -37,7 +37,7 @@ pub struct ResponseRequest {
     /// `low` keeps answers short. Only sent when set.
     pub verbosity: Option<String>,
     pub service_tier: Option<String>,
-    /// Whether OpenAI keeps the response server-side.
+    /// Whether `OpenAI` keeps the response server-side.
     pub store: bool,
     /// Per-attempt timeout.
     pub timeout_ms: u64,
@@ -67,7 +67,7 @@ impl ResponseRequest {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Attempt {
     pub http_status: Option<u16>,
-    pub ms: u64,
+    pub ms: u128,
     pub error: Option<String>,
     pub headers: Value,
     /// The raw body when it was not JSON (gateway errors).
@@ -83,34 +83,23 @@ pub struct ResponseOutcome {
     pub status: Option<String>,
     pub service_tier: Option<String>,
     pub usage: Option<Value>,
-    pub latency_ms: u64,
+    pub latency_ms: u128,
     pub attempts: Vec<Attempt>,
     pub request: Value,
     pub response: Value,
 }
 
-impl Default for ResponsesClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ResponsesClient {
-    pub fn new() -> Self {
+    pub fn new() -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(300))
+            .pool_idle_timeout(Duration::from_mins(5))
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
             .http2_keep_alive_interval(Duration::from_secs(20))
             .http2_keep_alive_while_idle(true)
             .connect_timeout(Duration::from_secs(5))
-            .build()
-            .expect("http client");
-        Self { http }
-    }
-
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.http
+            .build()?;
+        Ok(Self { http })
     }
 
     /// Opens (or keeps) the pooled connection. Cheap, best-effort.
@@ -125,12 +114,11 @@ impl ResponsesClient {
     }
 
     pub async fn create(&self, api_key: &str, request: &ResponseRequest) -> ResponseOutcome {
-        let body = request.body();
-        let started = Instant::now();
         let mut outcome = ResponseOutcome {
-            request: body.clone(),
+            request: request.body(),
             ..Default::default()
         };
+        let started = Instant::now();
         for attempt_number in 1..=2 {
             let attempt_started = Instant::now();
             let mut attempt = Attempt::default();
@@ -139,7 +127,7 @@ impl ResponsesClient {
                 .post(format!("{API_BASE}/responses"))
                 .bearer_auth(api_key)
                 .timeout(Duration::from_millis(request.timeout_ms))
-                .json(&body)
+                .json(&outcome.request)
                 .send()
                 .await;
             let retryable = match sent {
@@ -156,28 +144,25 @@ impl ResponsesClient {
                         Ok(json) => outcome.response = json,
                         Err(_) => attempt.raw_body = Some(text),
                     }
-                    if (200..300).contains(&status) {
-                        attempt.ms = attempt_started.elapsed().as_millis() as u64;
-                        outcome.attempts.push(attempt);
-                        break;
+                    if !(200..300).contains(&status) {
+                        attempt.error = Some(format!(
+                            "HTTP {status}: {}",
+                            outcome.response["error"]["message"]
+                                .as_str()
+                                .unwrap_or("no error message")
+                        ));
                     }
-                    attempt.error = Some(format!(
-                        "HTTP {status}: {}",
-                        outcome.response["error"]["message"]
-                            .as_str()
-                            .unwrap_or("no error message")
-                    ));
-                    status == 408 || status == 409 || status == 429 || status >= 500
+                    matches!(status, 408 | 409 | 429 | 500..)
                 }
             };
-            attempt.ms = attempt_started.elapsed().as_millis() as u64;
+            attempt.ms = attempt_started.elapsed().as_millis();
             outcome.attempts.push(attempt);
             if !retryable || attempt_number == 2 {
                 break;
             }
             tokio::time::sleep(RETRY_DELAY).await;
         }
-        outcome.latency_ms = started.elapsed().as_millis() as u64;
+        outcome.latency_ms = started.elapsed().as_millis();
         let json = &outcome.response;
         outcome.text = output_text(json);
         outcome.response_id = json["id"].as_str().map(str::to_string);
@@ -213,7 +198,7 @@ fn kept_headers(headers: &reqwest::header::HeaderMap) -> Value {
 }
 
 /// Concatenates every `output_text` content item.
-pub fn output_text(response: &Value) -> String {
+fn output_text(response: &Value) -> String {
     if let Some(text) = response["output_text"].as_str() {
         return text.to_string();
     }

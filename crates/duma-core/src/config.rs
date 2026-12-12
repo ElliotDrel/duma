@@ -43,7 +43,7 @@ pub const SPELL_CHECK: ModelConfig = ModelConfig {
 /// Used with the recorded audio when streaming transcription fails.
 pub const FALLBACK_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
 
-/// Let OpenAI keep responses server-side (off: Duma's local log already has everything).
+/// Let `OpenAI` keep responses server-side (off: Duma's local log already has everything).
 pub const OPENAI_STORE: bool = false;
 
 /// Characters of field text kept in the local log on each side of the cursor.

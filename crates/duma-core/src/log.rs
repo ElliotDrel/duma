@@ -17,13 +17,13 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 enum WriteRequest {
     Line(Value),
+    #[cfg(test)]
     Flush(Sender<()>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EventLog {
     tx: Sender<WriteRequest>,
-    dir: PathBuf,
 }
 
 pub fn now_rfc3339() -> String {
@@ -34,53 +34,48 @@ pub fn now_rfc3339() -> String {
 }
 
 impl EventLog {
-    pub fn open(dir: PathBuf, channel: Channel) -> Self {
+    pub fn open(dir: PathBuf, channel: Channel) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<WriteRequest>();
-        let thread_dir = dir.clone();
         std::thread::Builder::new()
             .name("duma-log".into())
             .spawn(move || {
                 for request in rx {
-                    let line = match request {
-                        WriteRequest::Line(line) => line,
+                    match request {
+                        #[cfg(test)]
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
-                            continue;
                         }
-                    };
-                    let date = line["ts"]
-                        .as_str()
-                        .and_then(|t| t.get(..10))
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let path = thread_dir.join(format!("duma-{date}.jsonl"));
-                    let written = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&path)
-                        .and_then(|mut file| writeln!(file, "{line}"));
-                    if let Err(error) = written {
-                        log::error!("writing {}: {error}", path.display());
+                        WriteRequest::Line(line) => {
+                            let date = line["ts"]
+                                .as_str()
+                                .and_then(|t| t.get(..10))
+                                .unwrap_or("unknown");
+                            let path = dir.join(format!("duma-{date}.jsonl"));
+                            let written = OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                                .and_then(|mut file| writeln!(file, "{line}"));
+                            if let Err(error) = written {
+                                log::error!("writing {}: {error}", path.display());
+                            }
+                        }
                     }
                 }
-            })
-            .expect("log thread");
-        let log = Self { tx, dir };
-        log.event("log_opened", json!({ "channel_name": channel.as_str() }));
-        log
+            })?;
+        let log = Self { tx };
+        log.event("log_opened", json!({ "channel_name": channel }));
+        Ok(log)
     }
 
     /// Waits for preceding write attempts to finish. Each line closes its file.
-    pub fn flush(&self) {
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(WriteRequest::Flush(tx))
             .expect("log worker must live as long as the sender");
         rx.recv().expect("log worker must acknowledge a flush");
-    }
-
-    pub fn dir(&self) -> &PathBuf {
-        &self.dir
     }
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
@@ -89,7 +84,7 @@ impl EventLog {
         line.insert("ts".into(), json!(now_rfc3339()));
         line.insert("event".into(), json!(event));
         line.insert("schema".into(), json!(SCHEMA_VERSION));
-        line.insert("channel".into(), json!(Channel::current().as_str()));
+        line.insert("channel".into(), json!(Channel::current()));
         line.insert("app_version".into(), json!(crate::APP_VERSION));
         line.insert("pid".into(), json!(std::process::id()));
         if let Value::Object(fields) = data {
@@ -108,7 +103,7 @@ mod tests {
     #[test]
     fn writes_one_line_per_event() {
         let dir = tempfile::tempdir().unwrap();
-        let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev);
+        let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
         log.event("test", json!({ "a": 1 }));
         log.flush();
         let mut lines = Vec::new();
@@ -123,6 +118,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["event"], "test");
         assert_eq!(lines[1]["a"], 1);
+        assert_eq!(lines[0]["channel_name"], "dev");
         assert_eq!(lines[1]["schema"], SCHEMA_VERSION);
     }
 }

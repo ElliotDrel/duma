@@ -26,14 +26,6 @@ impl Channel {
         }
     }
 
-    /// Stable channel name for status and logs.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Prod => "prod",
-            Self::Dev => "dev",
-        }
-    }
-
     /// Tauri also uses this identifier for its single-instance mutex or socket.
     pub fn identifier(self, bundle_id: &str) -> String {
         match self {
@@ -90,10 +82,6 @@ impl Paths {
         Self {
             root: base.join(channel.data_folder()),
         }
-    }
-
-    pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
     }
 
     pub fn settings(&self) -> PathBuf {

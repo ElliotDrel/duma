@@ -11,7 +11,7 @@ use duma_core::prompts::{self, PromptContext};
 use duma_openai::responses::ResponsesClient;
 use duma_openai::transcribe::{Connection, SAMPLE_RATE, TranscribeConfig};
 
-const CHUNK_MS: usize = 50;
+const CHUNK_MS: u32 = 50;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         "need {SAMPLE_RATE} Hz mono 16-bit, got {spec:?}"
     );
     let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>()?;
-    let responses = ResponsesClient::new();
+    let responses = ResponsesClient::new()?;
     responses.warm(&key, POLISH.model).await;
 
     for run in 1..=runs {
@@ -42,10 +42,10 @@ async fn main() -> anyhow::Result<()> {
         let open_ms = t.elapsed().as_millis();
 
         let session = connection.start();
-        let chunk = SAMPLE_RATE as usize * CHUNK_MS / 1000;
+        let chunk = usize::try_from(SAMPLE_RATE * CHUNK_MS / 1000)?;
         for part in samples.chunks(chunk) {
             session.send_audio(part);
-            tokio::time::sleep(Duration::from_millis(CHUNK_MS as u64)).await;
+            tokio::time::sleep(Duration::from_millis(u64::from(CHUNK_MS))).await;
         }
         let released = Instant::now();
         let transcript = session.finish().await;

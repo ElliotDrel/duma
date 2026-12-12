@@ -1,5 +1,5 @@
 //! The floating status pill. It must never take focus from the app the user is typing in:
-//! a non-activating NSPanel on macOS, a WS_EX_NOACTIVATE window shown with SW_SHOWNOACTIVATE on Windows.
+//! a non-activating `NSPanel` on macOS, a `WS_EX_NOACTIVATE` window shown with `SW_SHOWNOACTIVATE` on Windows.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -105,10 +105,12 @@ fn show(app: &AppHandle) {
                 HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SetWindowPos, ShowWindow,
             };
-            unsafe {
-                let hwnd = HWND(hwnd.0);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
+            let hwnd = HWND(hwnd.0);
+            // SAFETY: Tauri supplied the live overlay handle on its owning UI thread.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            // SAFETY: The overlay still owns this handle and HWND_TOPMOST is a valid z-order.
+            let _ = unsafe {
+                SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
                     0,
@@ -116,8 +118,8 @@ fn show(app: &AppHandle) {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+                )
+            };
             return;
         }
         #[cfg(target_os = "macos")]
@@ -135,7 +137,7 @@ fn show(app: &AppHandle) {
 fn hide_after(app: &AppHandle, delay: Duration) {
     let generation = GENERATION.load(Ordering::SeqCst);
     let handle = app.clone();
-    std::thread::spawn(move || {
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
         std::thread::sleep(delay);
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
@@ -154,7 +156,9 @@ fn hide_after(app: &AppHandle, delay: Duration) {
                 let _ = window.hide();
             }
         });
-    });
+    }) {
+        log::error!("scheduling overlay hide: {error}");
+    }
 }
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.

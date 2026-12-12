@@ -2,7 +2,7 @@
 //! UTF-16 conversions.
 
 /// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
-pub fn is_terminal(app: &duma_platform::AppContext) -> bool {
+pub(crate) fn is_terminal(app: &duma_platform::AppContext) -> bool {
     const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
     [app.app_name.as_deref(), app.app_id.as_deref()]
         .into_iter()
@@ -16,7 +16,7 @@ pub fn is_terminal(app: &duma_platform::AppContext) -> bool {
 }
 
 /// Removes only the exact framing added by the spell-check prompt.
-pub fn strip_wrapping(output: &str) -> String {
+pub(crate) fn strip_wrapping(output: &str) -> String {
     let framed = output.trim();
     if let Some(inner) = framed
         .strip_prefix("<text>")
@@ -36,12 +36,17 @@ pub fn strip_wrapping(output: &str) -> String {
 fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
 }
 
 /// Rejects cleanup output that added or dropped too much. A rejected output is replaced by the transcript.
-pub fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "word counts in a dictation are well below the exact integer limit of f64"
+)]
+pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
     let source = words(transcript);
     let result = words(output);
     if result.is_empty() && !source.is_empty() {
@@ -76,7 +81,7 @@ pub fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
 }
 
 /// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
-pub fn rules_cleanup(transcript: &str) -> String {
+pub(crate) fn rules_cleanup(transcript: &str) -> String {
     let text = transcript.trim();
     let mut chars = text.chars();
     match chars.next() {
@@ -86,7 +91,7 @@ pub fn rules_cleanup(transcript: &str) -> String {
 }
 
 /// Adds a leading space when the cursor sits right after a word.
-pub fn join_with_before(before_cursor: Option<&str>, output: &str) -> String {
+pub(crate) fn join_with_before(before_cursor: Option<&str>, output: &str) -> String {
     let needs_space = before_cursor
         .and_then(|b| b.chars().last())
         .is_some_and(|c| !c.is_whitespace() && !"([{\"'“‘/-".contains(c))
@@ -101,32 +106,28 @@ pub fn join_with_before(before_cursor: Option<&str>, output: &str) -> String {
     }
 }
 
-/// Byte offset of a UTF-16 offset, clamped.
-pub fn utf16_to_byte(s: &str, offset: usize) -> usize {
-    duma_platform::utf16_to_byte(s, offset)
-}
-
-pub fn utf16_len(s: &str) -> usize {
-    duma_platform::utf16_len(s)
-}
-
 /// Text before the selection, the selection and the text after, each side bounded to `chars` characters.
-pub fn context_around(
+pub(crate) fn context_around(
     text: &str,
     selection: Option<(usize, usize)>,
     chars: usize,
 ) -> (String, String, String) {
-    let (start, len) = selection.unwrap_or((utf16_len(text), 0));
-    let a = utf16_to_byte(text, start);
-    let b = utf16_to_byte(text, start + len).max(a);
-    let before: String = {
-        let chars_before: Vec<char> = text[..a].chars().collect();
-        chars_before[chars_before.len().saturating_sub(chars)..]
-            .iter()
-            .collect()
+    use duma_platform::utf16_to_byte;
+
+    let (a, b) = match selection {
+        Some((start, len)) => (
+            utf16_to_byte(text, start),
+            utf16_to_byte(text, start.saturating_add(len)),
+        ),
+        None => (text.len(), text.len()),
     };
-    let after: String = text[b..].chars().take(chars).collect();
-    (before, text[a..b].to_string(), after)
+    let start = text[..a]
+        .char_indices()
+        .rev()
+        .nth(chars)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let after = text[b..].chars().take(chars).collect();
+    (text[start..a].to_owned(), text[a..b].to_owned(), after)
 }
 
 #[cfg(test)]
@@ -146,8 +147,22 @@ mod tests {
     }
 
     #[test]
-    fn a13_guard_currently_accepts_lost_negation() {
-        assert!(dictation_guard("do not approve", "Approve.").is_ok());
+    fn g18_strip_only_one_complete_wrapper() {
+        assert_eq!(strip_wrapping("<text>Hi</text>"), "Hi");
+        for s in [
+            "<text>Hi",
+            "Hi</text>",
+            "a<text>Hi</text>",
+            "<text>a</text><text>b</text>",
+        ] {
+            assert_eq!(strip_wrapping(s), s);
+        }
+    }
+
+    #[test]
+    #[ignore = "A13: word counts and overlap cannot detect lost negation"]
+    fn a13_guard_rejects_lost_negation() {
+        assert!(dictation_guard("do not approve", "Approve.").is_err());
     }
 
     #[test]
@@ -179,6 +194,27 @@ mod tests {
         assert_eq!(join_with_before(Some("("), "world"), "world");
         assert_eq!(join_with_before(None, "world"), "world");
         assert_eq!(join_with_before(Some("Hi"), ", there"), ", there");
+    }
+
+    #[test]
+    fn selection_end_clamps_even_when_the_reported_length_overflows() {
+        let (before, selected, after) = context_around("a😀b", Some((1, usize::MAX)), 1);
+        assert_eq!(
+            (before.as_str(), selected.as_str(), after.as_str()),
+            ("a", "😀b", "")
+        );
+    }
+
+    #[test]
+    fn context_counts_characters_around_utf16_offsets() {
+        assert_eq!(
+            context_around("x😀b🌿c", Some((3, 1)), 1),
+            ("😀".into(), "b".into(), "🌿".into())
+        );
+        assert_eq!(
+            context_around("x😀", None, 0),
+            (String::new(), String::new(), String::new())
+        );
     }
 
     #[test]
