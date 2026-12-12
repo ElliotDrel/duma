@@ -1,6 +1,7 @@
 //! Tauri shell: tray, overlay, main window and the commands the UI calls. All real work is in `duma-core`.
 
 mod overlay;
+mod update;
 
 use std::sync::Arc;
 
@@ -83,36 +84,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Checks GitHub Releases at launch and, if a newer signed build exists, installs it and restarts.
-/// Runs only in release builds; dev builds never self-update.
-async fn update_on_launch(app: AppHandle) {
-    use tauri_plugin_updater::UpdaterExt;
-    let engine = app.state::<Engine>();
-    let result = async {
-        let Some(update) = app.updater()?.check().await? else {
-            return Ok::<_, tauri_plugin_updater::Error>(None);
-        };
-        let version = update.version.clone();
-        update.download_and_install(|_, _| {}, || {}).await?;
-        Ok(Some(version))
-    }
-    .await;
-    match result {
-        Ok(Some(version)) => {
-            engine.log_event(
-                "update_installed",
-                serde_json::json!({ "version": version }),
-            );
-            app.restart();
-        }
-        Ok(None) => engine.log_event("update_none", serde_json::json!({})),
-        Err(error) => engine.log_event(
-            "update_failed",
-            serde_json::json!({ "error": error.to_string() }),
-        ),
-    }
-}
-
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -127,8 +98,11 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             overlay::create(&handle);
+            let activity = Arc::new(update::Activity::default());
+            let ui_activity = Arc::clone(&activity);
             let ui_handle = handle.clone();
             let ui: UiSink = Arc::new(move |event: UiEvent| {
+                ui_activity.on_event(&event);
                 overlay::on_event(&ui_handle, &event);
                 let _ = ui_handle.emit("duma://ui", &event);
             });
@@ -149,8 +123,8 @@ pub fn run() {
             if status.api_key.is_none() || !status.accessibility_trusted {
                 show_main(&handle);
             }
-            if !cfg!(debug_assertions) {
-                tauri::async_runtime::spawn(update_on_launch(handle.clone()));
+            if Channel::current() == Channel::Prod {
+                update::start(handle, activity)?;
             }
             Ok(())
         })
