@@ -8,7 +8,7 @@ Duma streams microphone audio to OpenAI for live transcription using a client se
 
 ## Install
 
-There are no published installers yet. For the Apple Silicon test build, sign in to GitHub and download the Mac artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) within seven days. Unzip the download, open `Duma.dmg`, drag Duma to Applications, then open Duma from Applications. This test build uses production data and shortcuts. It is ad-hoc signed and not notarized, so macOS may block it or ask for permissions again.
+There are no published installers yet. For the Apple Silicon test build, sign in to GitHub and download the Mac artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) within seven days. Unzip the download, open `Duma.dmg`, drag Duma to Applications, then open Duma from Applications. This test build uses production data and shortcuts. It is self-signed and lacks Apple notarization. macOS may block the first launch or ask for permissions again when switching from an older ad-hoc build.
 
 ## First run
 
@@ -41,7 +41,7 @@ Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/rele
 
 To update existing test installs, choose a higher version than the installed build. Bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
 
-Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Initial installer trust and macOS permission continuity require separate OS signing setup. Verify microphone and Accessibility access after an actual Mac upgrade.
+Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Main builds and Mac releases reuse a separate self-signed identity from GitHub secrets `DUMA_MAC_P12` (base64) and `DUMA_MAC_P12_PASSWORD`. Keep the encrypted identity backed up. Changing it can trigger new Keychain or permission prompts. CI checks the packaged audio-input entitlement and compares the signer with the pinned certificate for signed builds. Verify microphone and Accessibility access after an actual Mac upgrade.
 
 ## License
 

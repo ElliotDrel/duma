@@ -68,6 +68,13 @@ jobs:
           DUMA_DATA_DIR: ${{ runner.temp }}/duma-startup-smoke
         run: ./target/debug/duma --startup-smoke
 
+      - name: Import the Mac signing identity
+        if: runner.os == 'macOS' && (github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner))
+        env:
+          DUMA_MAC_P12: ${{ secrets.DUMA_MAC_P12 }}
+          DUMA_MAC_P12_PASSWORD: ${{ secrets.DUMA_MAC_P12_PASSWORD }}
+        run: bash .github/sign-mac.sh
+
       - name: Package and smoke-test the Mac app
         if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
         working-directory: app
@@ -75,6 +82,7 @@ jobs:
         env:
           DUMA_DATA_DIR: ${{ runner.temp }}/duma-bundle-smoke
         run: |
+          export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
           pnpm tauri build --ci --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
           image="$RUNNER_TEMP/Duma.dmg"
           mv ../target/release/bundle/dmg/*.dmg "$image"
@@ -83,7 +91,15 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
           trap 'hdiutil detach "$volume"' EXIT
           test "$(readlink "$volume/Applications")" = /Applications
-          codesign --verify --strict "$volume/Duma.app"
+          app="$volume/Duma.app"
+          codesign --verify --strict "$app"
+          codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/entitlements.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/entitlements.plist")" = true
+          if [ "$APPLE_SIGNING_IDENTITY" != "-" ]; then
+            codesign -d --extract-certificates="$RUNNER_TEMP/leaf" "$app"
+            openssl x509 -in "$RUNNER_TEMP/duma.pem" -outform der | cmp - "$RUNNER_TEMP/leaf0"
+            codesign -d -r- "$app"
+          fi
           "$volume/Duma.app/Contents/MacOS/duma" --startup-smoke
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
