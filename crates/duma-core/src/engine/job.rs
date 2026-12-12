@@ -176,7 +176,7 @@ impl<P: Ports> Job<P> {
         if action == Action::Dictate {
             data["run"]["audio"] = json!(self.audio);
         } else if matches!(outcome, Outcome::Unchanged) {
-            // Schema 2 stores an unchanged spell check as a string.
+            // An unchanged spell check has no output or delivery details.
             data["run"]["outcome"] = json!("unchanged");
         }
         self.snapshot.log.event("run_completed", data);
@@ -246,9 +246,16 @@ impl<P: Ports> Job<P> {
         let mut live = JoinSet::new();
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
-            let record = speech.live(&secret, rx).await;
-            if record.error.is_some() && record.session_ready_ms.is_none() {
-                session.forget_secret().await;
+            let mut record = speech.live(&secret, rx).await;
+            if let Some(error) = &mut record.error {
+                // A server message or socket close reason can echo the bearer credential.
+                if let Some(start) = error.to_ascii_lowercase().find("authorization:") {
+                    error.replace_range(start.., "[redacted]");
+                }
+                *error = error.replace(&secret, "[redacted]");
+                if record.session_ready_ms.is_none() {
+                    session.forget_secret().await;
+                }
             }
             Ok::<_, backend::Error>(record)
         });

@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -80,6 +80,7 @@ impl Connection {
     pub fn start(self) -> LiveSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let (mut done_tx, done_rx) = oneshot::channel();
+        let session_ready_ms = self.record.session_ready_ms;
         tokio::spawn(async move {
             let mut record = self.record;
             let result = tokio::select! {
@@ -91,7 +92,11 @@ impl Connection {
             }
             let _ = done_tx.send(record);
         });
-        LiveSession { tx, done: done_rx }
+        LiveSession {
+            tx,
+            done: done_rx,
+            session_ready_ms,
+        }
     }
 }
 
@@ -104,23 +109,28 @@ fn handshake(client_secret: &str) -> Result<tokio_tungstenite::tungstenite::http
     Ok(request)
 }
 
+fn connection_error(error: &SocketError) -> anyhow::Error {
+    match error {
+        SocketError::Http(response) => {
+            anyhow!("realtime connection failed: HTTP {}", response.status())
+        }
+        _ => anyhow!("realtime connection failed"),
+    }
+}
+
 async fn open_inner(client_secret: &str, record: &mut Transcript, started: Instant) -> Result<Ws> {
     let request = handshake(client_secret)?;
     let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
-        .context("connecting to the realtime transcription socket")?;
+        .map_err(|error| connection_error(&error))?;
     record.connect_ms = ms(started);
     let update = session_update();
     ws.send(Message::text(update.to_string())).await?;
     while let Some(message) = ws.next().await {
         let event = parse(message?)?;
-        match event["type"].as_str() {
-            Some("session.updated") => {
-                record.session_ready_ms = Some(ms(started));
-                return Ok(ws);
-            }
-            Some("error") => bail!("transcription session rejected"),
-            _ => {}
+        if event["type"] == "session.updated" {
+            record.session_ready_ms = Some(ms(started));
+            return Ok(ws);
         }
     }
     bail!("socket closed before the session was ready")
@@ -131,11 +141,29 @@ fn ms(started: Instant) -> u128 {
 }
 
 fn parse(message: Message) -> Result<Value> {
-    match message {
-        Message::Text(text) => Ok(serde_json::from_str(&text)?),
-        Message::Close(_) => bail!("server closed the socket"),
-        _ => Ok(Value::Null),
+    let event: Value = match message {
+        Message::Text(text) => serde_json::from_str(&text)?,
+        Message::Close(Some(frame)) => bail!(
+            "server closed the socket ({}): {}",
+            u16::from(frame.code),
+            frame.reason
+        ),
+        Message::Close(None) => bail!("server closed the socket"),
+        _ => return Ok(Value::Null),
+    };
+    if matches!(
+        event["type"].as_str(),
+        Some("error" | "conversation.item.input_audio_transcription.failed")
+    ) {
+        let error = &event["error"];
+        bail!(
+            "transcription failed: type={}, code={}, message={}",
+            error["type"].as_str().unwrap_or("unknown"),
+            error["code"].as_str().unwrap_or("unknown"),
+            error["message"].as_str().unwrap_or("unknown")
+        );
     }
+    Ok(event)
 }
 
 enum Command {
@@ -147,6 +175,7 @@ enum Command {
 pub struct LiveSession {
     tx: mpsc::UnboundedSender<Command>,
     done: oneshot::Receiver<Transcript>,
+    session_ready_ms: Option<u128>,
 }
 
 impl LiveSession {
@@ -162,14 +191,14 @@ impl LiveSession {
     /// Commits the audio and waits for the final transcript (bounded). Check `error` on the result.
     pub async fn finish(self) -> Transcript {
         let _ = self.tx.send(Command::Commit);
+        let failure = Transcript {
+            session_ready_ms: self.session_ready_ms,
+            ..Transcript::default()
+        };
         match timeout(COMPLETION_TIMEOUT + SEND_TIMEOUT * 2, self.done).await {
             Ok(Ok(record)) => record,
-            Ok(Err(_)) => {
-                Transcript::default().failed("transcription task ended unexpectedly".into())
-            }
-            Err(_) => {
-                Transcript::default().failed("timed out waiting for the transcription task".into())
-            }
+            Ok(Err(_)) => failure.failed("transcription task ended unexpectedly".into()),
+            Err(_) => failure.failed("timed out waiting for the transcription task".into()),
         }
     }
 }
@@ -177,7 +206,7 @@ impl LiveSession {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Transcript {
     pub text: String,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub item_id: Option<String>,
     pub connect_ms: u128,
@@ -276,7 +305,6 @@ async fn run(
                             return Ok(());
                         }
                     }
-                    "conversation.item.input_audio_transcription.failed" | "error" => bail!("transcription failed"),
                     _ => {}
                 }
             }
@@ -322,6 +350,50 @@ mod tests {
         assert_eq!(bearer, "Bearer test-secret");
         assert!(bearer.is_sensitive());
         assert!(!format!("{request:?}").contains("test-secret"));
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(401)
+            .header("Authorization", bearer)
+            .header("X-Private", "private-header")
+            .body(Some(b"private-body".to_vec()))
+            .unwrap();
+        let error = connection_error(&SocketError::Http(Box::new(response)));
+        let record = Transcript::default().failed(error.to_string());
+        let log = json!(record).to_string();
+        assert!(log.contains("HTTP 401"));
+        for private in [
+            "test-secret",
+            "Authorization",
+            "private-header",
+            "private-body",
+        ] {
+            assert!(!log.contains(private));
+        }
+    }
+
+    #[test]
+    fn server_errors_and_close_frames_explain_transcription_failures() {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        for kind in [
+            "error",
+            "conversation.item.input_audio_transcription.failed",
+        ] {
+            let event = json!({"type":kind,"error":{"type":"invalid_request_error",
+                "code":"invalid_value","message":"Unsupported format","other":"private"}});
+            let error = parse(Message::text(event.to_string())).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "transcription failed: type=invalid_request_error, code=invalid_value, message=Unsupported format"
+            );
+        }
+        let frame = CloseFrame {
+            code: CloseCode::Policy,
+            reason: "session expired".into(),
+        };
+        let error = parse(Message::Close(Some(frame))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "server closed the socket (1008): session expired"
+        );
     }
 
     #[test]

@@ -47,17 +47,17 @@ There is no local database and no sync. The app reads the cloud on demand.
 
 ## Paying for users' AI
 
-The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. There is no invite list or per-user cap in v1.
+The OpenAI project’s monthly budget limit is the spending guard. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. There is no invite list or per-user cap in v1.
 
 ## Speed
 
-Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. Measure release-to-text latency against the deployed functions before release.
+Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. We measure release-to-text latency by hand for now. There’s no automated latency check.
 
 ## Non-negotiables
 
 - Text lands in the field the user was in, never anywhere else.
 - The user's clipboard is restored after a paste.
-- No embedded private keys or credentials in logs.
+- No OpenAI API key on the computer or in the repo. The only credential the app stores is the refresh token in the OS credential store. No secret in any log.
 - Measure release-to-text latency and guard against regressions.
 
 ## Removed from the prototype

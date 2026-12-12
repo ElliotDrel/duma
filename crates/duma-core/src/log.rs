@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::paths::Channel;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 enum WriteRequest {
     Line(Value),

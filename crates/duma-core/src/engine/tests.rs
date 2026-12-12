@@ -518,6 +518,14 @@ fn backup_failure_explains_why_nothing_was_pasted() {
 fn credentials_stay_out_of_logs_settings_and_status() {
     let rig = Rig::new();
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    rig.fake.world().live.error = Some("rejected fake-secret-1".into());
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    assert_eq!(
+        rig.runs()[1]["evidence"]["transcript"]["error"],
+        "rejected [redacted]"
+    );
+    rig.fake.world().live.error = Some("Authorization: Bearer fake-secret-2".into());
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
     assert_eq!(
         rig.engine.status().unwrap().email.as_deref(),
         Some("duma@example.com")
@@ -532,6 +540,7 @@ fn credentials_stay_out_of_logs_settings_and_status() {
             "fake-rotated-",
             "fake-access-",
             "fake-secret-",
+            "Authorization:",
         ] {
             assert!(!settings.contains(key) && !lines.contains(key) && !status.contains(key));
         }
@@ -885,6 +894,8 @@ fn live_failure_discards_partial_text_without_polish_or_paste() {
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["run"]["outcome"]["stage"], "transcription");
+    assert_eq!(rows[0]["schema"], 3);
+    assert_eq!(rows[0]["evidence"]["transcript"]["error"], "disconnected");
 }
 
 #[test]
