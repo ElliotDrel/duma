@@ -400,6 +400,15 @@ fn k4_readable_field_supplies_polish_context_and_smart_spacing() {
 }
 
 #[test]
+fn long_app_names_are_clipped_to_what_the_polish_function_accepts() {
+    let rig = Rig::new();
+    rig.fake.world().app = "a".repeat(250);
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    let sent = rig.fake.world().requests[0]["context"]["app_name"].clone();
+    assert_eq!(sent, json!("a".repeat(200)));
+}
+
+#[test]
 fn failed_spell_check_never_touches_selection() {
     let rig = Rig::new();
     rig.fake.world().selection = "unchanged".into();

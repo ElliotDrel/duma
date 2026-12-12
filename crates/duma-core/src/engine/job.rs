@@ -337,9 +337,15 @@ impl<P: Ports> Job<P> {
         focus: &Focus,
         before: Option<&str>,
     ) -> Result<String> {
+        // The polish function rejects longer values, and a long tab title is common.
+        let clip = |value: &Option<String>, max| {
+            value
+                .as_ref()
+                .map(|text| text.chars().take(max).collect::<String>())
+        };
         let mut context = json!({
-            "app_name": focus.app.app_name,
-            "window_title": focus.app.window_title,
+            "app_name": clip(&focus.app.app_name, config::APP_NAME_CHARS),
+            "window_title": clip(&focus.app.window_title, config::WINDOW_TITLE_CHARS),
             "before_cursor": before,
         });
         if let Some(fields) = context.as_object_mut() {
