@@ -220,7 +220,6 @@ fn parse(message: Message, record: &mut Transcript, started: Instant) -> Result<
 enum Command {
     Audio(Vec<u8>),
     Commit,
-    Cancel,
 }
 
 pub struct LiveSession {
@@ -250,10 +249,6 @@ impl LiveSession {
                 Transcript::default().failed("timed out waiting for the transcription task".into())
             }
         }
-    }
-
-    pub fn cancel(self) {
-        let _ = self.tx.send(Command::Cancel);
     }
 }
 
@@ -337,7 +332,7 @@ async fn run(
                     send(&mut sink, &commit).await?;
                     out.client_events.push((ms(started), commit));
                 }
-                Some(Command::Cancel) | None => {
+                None => {
                     let _ = sink.close().await;
                     bail!("transcription cancelled");
                 }

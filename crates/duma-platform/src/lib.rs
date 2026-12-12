@@ -81,17 +81,6 @@ pub struct Focus {
     pub state: FieldState,
 }
 
-/// Captures the focused app, window and text field.
-pub fn focus() -> Focus {
-    let mut focus = focus_without_text();
-    if !focus.info.is_secure
-        && let Some(field) = &focus.field
-    {
-        focus.state = field.read().unwrap_or_default();
-    }
-    focus
-}
-
 /// Captures identity and input protection without reading text or selection.
 pub fn focus_without_text() -> Focus {
     imp::focus()

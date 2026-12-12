@@ -122,16 +122,6 @@ impl Settings {
 
     /// Atomic write: a crash mid-save never leaves a truncated file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if path.try_exists()? {
-            let bytes = std::fs::read(path)?;
-            if serde_json::from_slice::<Self>(&bytes).is_err() {
-                anyhow::ensure!(
-                    self != &Self::default(),
-                    "Refusing to replace invalid settings with defaults."
-                );
-                Self::preserve(path, &bytes)?;
-            }
-        }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, path)?;

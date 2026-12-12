@@ -310,13 +310,16 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         let polished = self
             .model(&key, config::POLISH, prompts::dictation(spoken, &context))
             .await;
-        let cleaned = polished.ok_or_else(|| anyhow!("Polish failed. Nothing was pasted."))?;
-        let output = match text::dictation_guard(spoken, &cleaned) {
-            Ok(()) => cleaned,
-            Err(reason) => {
-                self.evidence.insert("guard_rejected".into(), json!(reason));
-                text::rules_cleanup(spoken)
-            }
+        // The user already spoke. A failed or rejected polish still delivers their words.
+        let output = match polished {
+            Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
+                Ok(()) => cleaned,
+                Err(reason) => {
+                    self.evidence.insert("guard_rejected".into(), json!(reason));
+                    text::rules_cleanup(spoken)
+                }
+            },
+            None => text::rules_cleanup(spoken),
         };
         Ok(Ready::Paste(
             text::join_with_before(context.before_cursor.as_deref(), &output),
@@ -331,6 +334,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         if let Some(text) = &focus.state.text {
             let (before, selected, after) =
                 text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
+            let selected: String = selected.chars().take(config::LOG_CONTEXT_CHARS).collect();
             self.evidence.insert(
                 "field_context".into(),
                 json!({

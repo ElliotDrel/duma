@@ -76,7 +76,7 @@ pub fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Minimal rule cleanup, used when the model output is rejected: trim and capitalize.
+/// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
 pub fn rules_cleanup(transcript: &str) -> String {
     let text = transcript.trim();
     let mut chars = text.chars();

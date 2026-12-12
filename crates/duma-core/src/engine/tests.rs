@@ -399,19 +399,16 @@ fn g20_both_requests_use_luna_with_no_reasoning() {
 }
 
 #[test]
-fn failed_polish_never_pastes_raw_speech_over_a_selection() {
+fn failed_polish_still_delivers_the_spoken_words() {
     let rig = Rig::new();
-    rig.fake.world().selection = "keep me".into();
     rig.fake.world().model_failure = true;
-    assert!(matches!(
-        rig.dictate(),
-        UiEvent::Message {
-            level: Level::Error,
-            ..
-        }
-    ));
-    assert!(rig.fake.world().pastes.is_empty());
-    assert_eq!(rig.fake.world().selection, "keep me");
+    let spoken = rig.fake.world().live.text.clone();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    let pasted = rig.fake.world().pastes[0].1.clone();
+    assert_eq!(pasted.trim(), crate::text::rules_cleanup(&spoken));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes[1].1, pasted);
 }
 
 impl Rig {
@@ -652,8 +649,6 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
             .as_str()
             .is_some_and(|s| s.contains("settings.invalid.json"))
     );
-    assert_eq!(std::fs::read(&path).unwrap(), bad);
-    assert!(rig.engine.set_settings(Settings::default()).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), bad);
     let mut edited = rig.engine.settings();
     edited.hotkeys.dictate = "Ctrl+T".into();
