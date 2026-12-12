@@ -48,7 +48,7 @@ enum Event {
 }
 
 impl Event {
-    fn hotkey(event: HotkeyEvent) -> Option<Self> {
+    fn hotkey(event: &HotkeyEvent) -> Option<Self> {
         use serde::de::value::{Error, StrDeserializer};
         let action = Action::deserialize(StrDeserializer::<Error>::new(&event.name)).ok()?;
         Some(if event.pressed {
@@ -114,7 +114,7 @@ pub struct Status {
 }
 
 /// Handle to the engine thread.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Engine {
     events: UnboundedSender<Event>,
     log: EventLog,
@@ -150,7 +150,7 @@ impl Engine {
             std::thread::Builder::new()
                 .name("duma-keys".into())
                 .spawn(move || {
-                    for event in rx.into_iter().filter_map(Event::hotkey) {
+                    for event in rx.into_iter().filter_map(|event| Event::hotkey(&event)) {
                         let Some(events) = weak.upgrade() else { break };
                         if events.send(event).is_err() {
                             break;
@@ -159,7 +159,7 @@ impl Engine {
                 })?;
             Ok(Native {
                 hotkeys,
-                client: Default::default(),
+                client: duma_openai::responses::ResponsesClient::new(),
             })
         })
     }

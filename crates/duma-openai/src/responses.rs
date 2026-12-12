@@ -22,7 +22,7 @@ const KEPT_HEADERS: &[&str] = &[
     "retry-after",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ResponsesClient {
     http: reqwest::Client,
 }
@@ -37,7 +37,7 @@ pub struct ResponseRequest {
     /// `low` keeps answers short. Only sent when set.
     pub verbosity: Option<String>,
     pub service_tier: Option<String>,
-    /// Whether OpenAI keeps the response server-side.
+    /// Whether `OpenAI` keeps the response server-side.
     pub store: bool,
     /// Per-attempt timeout.
     pub timeout_ms: u64,
@@ -67,7 +67,7 @@ impl ResponseRequest {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Attempt {
     pub http_status: Option<u16>,
-    pub ms: u64,
+    pub ms: u128,
     pub error: Option<String>,
     pub headers: Value,
     /// The raw body when it was not JSON (gateway errors).
@@ -83,7 +83,7 @@ pub struct ResponseOutcome {
     pub status: Option<String>,
     pub service_tier: Option<String>,
     pub usage: Option<Value>,
-    pub latency_ms: u64,
+    pub latency_ms: u128,
     pub attempts: Vec<Attempt>,
     pub request: Value,
     pub response: Value,
@@ -157,7 +157,7 @@ impl ResponsesClient {
                         Err(_) => attempt.raw_body = Some(text),
                     }
                     if (200..300).contains(&status) {
-                        attempt.ms = attempt_started.elapsed().as_millis() as u64;
+                        attempt.ms = attempt_started.elapsed().as_millis();
                         outcome.attempts.push(attempt);
                         break;
                     }
@@ -170,14 +170,14 @@ impl ResponsesClient {
                     status == 408 || status == 409 || status == 429 || status >= 500
                 }
             };
-            attempt.ms = attempt_started.elapsed().as_millis() as u64;
+            attempt.ms = attempt_started.elapsed().as_millis();
             outcome.attempts.push(attempt);
             if !retryable || attempt_number == 2 {
                 break;
             }
             tokio::time::sleep(RETRY_DELAY).await;
         }
-        outcome.latency_ms = started.elapsed().as_millis() as u64;
+        outcome.latency_ms = started.elapsed().as_millis();
         let json = &outcome.response;
         outcome.text = output_text(json);
         outcome.response_id = json["id"].as_str().map(str::to_string);

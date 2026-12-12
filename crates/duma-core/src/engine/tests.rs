@@ -77,6 +77,10 @@ impl Model for Fake {
         }
     }
 }
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unexpected clipboard access or paste targets must fail the test even if the engine handles errors"
+)]
 impl Desktop for Fake {
     fn key(&self) -> Option<String> {
         self.world().keychain.clone()
@@ -199,7 +203,7 @@ impl Rig {
     fn finish(&self) -> UiEvent {
         loop {
             match self.next() {
-                UiEvent::Working { .. } => continue,
+                UiEvent::Working { .. } => {}
                 event => return event,
             }
         }
@@ -238,7 +242,7 @@ fn spell_check_replaces_selection() {
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
-    assert!(w.selection.is_empty());
+    assert_eq!(w.selection.len(), 0);
     assert_eq!(w.requests[0].input, "<text>\nhelo world\n</text>");
 }
 
@@ -276,7 +280,7 @@ fn k6_spell_check_requires_original_field_and_keeps_result_for_paste_last() {
     rig.fake.world().switch_to = Some("Mail".into());
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("field changed")));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     rig.press(Action::PasteLast);
     rig.finish();
     assert_eq!(
@@ -310,7 +314,7 @@ fn failed_spell_check_never_touches_selection() {
     ));
     let w = rig.fake.world();
     assert_eq!(w.selection, "unchanged");
-    assert!(w.pastes.is_empty());
+    assert_eq!(w.pastes.len(), 0);
 }
 
 #[test]
@@ -320,7 +324,7 @@ fn backup_failure_explains_why_nothing_was_pasted() {
     assert!(
         matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so Duma left it untouched")
     );
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
@@ -470,8 +474,8 @@ fn a6_live_partial_and_failed_fallback_end_without_polish_or_paste() {
             ..
         }
     ));
-    assert!(rig.fake.world().requests.is_empty());
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["run"]["outcome"]["stage"], "fallback");
@@ -549,7 +553,7 @@ impl Fake {
 fn cancel(rig: &Rig) {
     rig.press(Action::Cancel);
     assert!(matches!(rig.finish(), UiEvent::Idle));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
     assert!(!rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
 }
@@ -705,7 +709,7 @@ fn registered_shortcuts_round_trip_at_the_boundary() {
             pressed: true,
             at: Instant::now(),
         };
-        assert!(matches!(Event::hotkey(raw),Some(Event::Press(action,_)) if action==expected));
+        assert!(matches!(Event::hotkey(&raw),Some(Event::Press(action,_)) if action==expected));
     }
 }
 
@@ -721,6 +725,6 @@ fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
             ..
         }
     ));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(rig.runs()[0]["run"]["outcome"], "unchanged");
 }

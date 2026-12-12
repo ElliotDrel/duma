@@ -20,7 +20,7 @@ enum WriteRequest {
     Flush(Sender<()>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EventLog {
     tx: Sender<WriteRequest>,
     dir: PathBuf,

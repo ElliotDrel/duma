@@ -2,7 +2,7 @@
 //! UTF-16 conversions.
 
 /// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
-pub fn is_terminal(app: &duma_platform::AppContext) -> bool {
+pub(crate) fn is_terminal(app: &duma_platform::AppContext) -> bool {
     const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
     [app.app_name.as_deref(), app.app_id.as_deref()]
         .into_iter()
@@ -16,7 +16,7 @@ pub fn is_terminal(app: &duma_platform::AppContext) -> bool {
 }
 
 /// Removes only the exact framing added by the spell-check prompt.
-pub fn strip_wrapping(output: &str) -> String {
+pub(crate) fn strip_wrapping(output: &str) -> String {
     let framed = output.trim();
     if let Some(inner) = framed
         .strip_prefix("<text>")
@@ -36,12 +36,17 @@ pub fn strip_wrapping(output: &str) -> String {
 fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
 }
 
 /// Rejects cleanup output that added or dropped too much. A rejected output is replaced by the transcript.
-pub fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "word counts in a dictation are well below the exact integer limit of f64"
+)]
+pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
     let source = words(transcript);
     let result = words(output);
     if result.is_empty() && !source.is_empty() {
@@ -76,7 +81,7 @@ pub fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
 }
 
 /// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
-pub fn rules_cleanup(transcript: &str) -> String {
+pub(crate) fn rules_cleanup(transcript: &str) -> String {
     let text = transcript.trim();
     let mut chars = text.chars();
     match chars.next() {
@@ -86,7 +91,7 @@ pub fn rules_cleanup(transcript: &str) -> String {
 }
 
 /// Adds a leading space when the cursor sits right after a word.
-pub fn join_with_before(before_cursor: Option<&str>, output: &str) -> String {
+pub(crate) fn join_with_before(before_cursor: Option<&str>, output: &str) -> String {
     let needs_space = before_cursor
         .and_then(|b| b.chars().last())
         .is_some_and(|c| !c.is_whitespace() && !"([{\"'“‘/-".contains(c))
@@ -102,16 +107,16 @@ pub fn join_with_before(before_cursor: Option<&str>, output: &str) -> String {
 }
 
 /// Byte offset of a UTF-16 offset, clamped.
-pub fn utf16_to_byte(s: &str, offset: usize) -> usize {
+pub(crate) fn utf16_to_byte(s: &str, offset: usize) -> usize {
     duma_platform::utf16_to_byte(s, offset)
 }
 
-pub fn utf16_len(s: &str) -> usize {
+pub(crate) fn utf16_len(s: &str) -> usize {
     duma_platform::utf16_len(s)
 }
 
 /// Text before the selection, the selection and the text after, each side bounded to `chars` characters.
-pub fn context_around(
+pub(crate) fn context_around(
     text: &str,
     selection: Option<(usize, usize)>,
     chars: usize,

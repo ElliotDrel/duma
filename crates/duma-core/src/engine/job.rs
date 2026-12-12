@@ -106,7 +106,7 @@ pub(super) struct Job<P> {
 }
 
 impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
-    pub fn new(at: Instant, state: &State, ports: P) -> Self {
+    pub(super) fn new(at: Instant, state: &State, ports: P) -> Self {
         Self {
             ports,
             snapshot: state.clone(),
@@ -116,7 +116,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             timings: BTreeMap::new(),
             stage: Stage::Key,
             audio: Audio::Skipped,
-            evidence: Default::default(),
+            evidence: serde_json::Map::new(),
         }
     }
 
@@ -128,7 +128,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
     }
 
     /// Delivers and logs the run, and returns what the UI should show once the engine is idle.
-    pub fn finish(
+    pub(super) fn finish(
         mut self,
         action: Action,
         result: Option<Result<Ready>>,
@@ -145,7 +145,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             }
             Some(Ok(Ready::Unchanged)) => {
                 let outcome = Correction::Unchanged;
-                self.log(Run::SpellCheck { outcome });
+                self.log(&Run::SpellCheck { outcome });
                 return UiEvent::message(Level::Info, "Spell check: no changes needed.");
             }
             Some(Err(e)) => Err(e),
@@ -182,11 +182,11 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             Action::PasteLast => Run::PasteLast { outcome },
             Action::Cancel => unreachable!("cancel cannot start a run"),
         };
-        self.log(run);
+        self.log(&run);
         event
     }
 
-    fn log(&self, run: Run<'_>) {
+    fn log(&self, run: &Run<'_>) {
         self.snapshot.log.event(
             "run_completed",
             json!({
@@ -197,7 +197,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         );
     }
 
-    pub async fn prepare(
+    pub(super) async fn prepare(
         &mut self,
         action: Action,
         release: oneshot::Receiver<Option<Instant>>,

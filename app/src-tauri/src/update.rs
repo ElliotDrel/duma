@@ -8,9 +8,9 @@ use serde_json::json;
 use tauri::{AppHandle, Manager, async_runtime};
 use tauri_plugin_updater::UpdaterExt;
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+const CHECK_INTERVAL: Duration = Duration::from_hours(4);
 // A stalled download must not prevent future checks.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Blocks until the engine reports no dictation, spell check or paste in progress.
 fn wait_for_idle(app: &AppHandle) {

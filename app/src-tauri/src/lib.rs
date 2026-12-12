@@ -19,23 +19,27 @@ fn err(error: impl std::fmt::Display) -> String {
 }
 
 #[tauri::command]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
 fn status(engine: State<'_, Engine>) -> Status {
     engine.status()
 }
 
 #[tauri::command]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
 fn get_settings(engine: State<'_, Engine>) -> Settings {
     engine.settings()
 }
 
 #[tauri::command]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
 fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult<()> {
     engine.set_settings(settings).map_err(err)
 }
 
 #[tauri::command]
-fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<()> {
-    engine.set_api_key(&key).map_err(err)
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
+fn set_api_key(engine: State<'_, Engine>, key: &str) -> CommandResult<()> {
+    engine.set_api_key(key).map_err(err)
 }
 
 #[tauri::command]
@@ -83,17 +87,23 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    Normal,
+    Smoke,
+}
+
+fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     if let Err(error) = overlay::create(&handle) {
-        if smoke {
+        if startup == Startup::Smoke {
             return Err(format!("creating overlay: {error}").into());
         }
         log::error!("creating the overlay failed: {error}");
     }
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
-        if !smoke {
+        if startup == Startup::Normal {
             overlay::on_event(&ui_handle, &event);
             let _ = ui_handle.emit("duma://ui", &event);
         }
@@ -114,7 +124,7 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
         .and_then(|builder| builder.title(Channel::current().display_name()).build())
         .map_err(|error| format!("creating main window: {error}"))?;
     build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
-    if smoke {
+    if startup == Startup::Smoke {
         return Ok(());
     }
     if status.api_key.is_none()
@@ -134,16 +144,20 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
 
 /// Starts the desktop app or checks its startup path and exits.
 pub fn run() {
-    let smoke = std::env::args_os().any(|arg| arg == "--startup-smoke");
+    let startup = if std::env::args_os().any(|arg| arg == "--startup-smoke") {
+        Startup::Smoke
+    } else {
+        Startup::Normal
+    };
     let mut context = tauri::generate_context!();
     // Set the identity before Tauri creates webview profiles or initializes plugins.
     let config = context.config_mut();
     config.identifier = Channel::current().identifier(&config.identifier);
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
-    if !smoke {
+    if startup == Startup::Normal {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app)
+            show_main(app);
         }));
     }
     #[cfg(target_os = "macos")]
@@ -153,8 +167,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
-            let result = setup(app, smoke);
-            if !smoke {
+            let result = setup(app, startup);
+            if startup == Startup::Normal {
                 return result;
             }
             // Close WebView2 controllers before the process unloads their native windows.
