@@ -12,17 +12,16 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::{Desktop, Microphone, Model, Speech};
-use super::{Action, Level, State, UiEvent, UiSink};
+use super::{Action, Level, State, UiEvent};
 use crate::config::{self, ModelConfig};
-use crate::log::{EventLog, now_rfc3339};
-use crate::paths::Paths;
+use crate::log::now_rfc3339;
 use crate::prompts::{self, PromptContext};
 use crate::settings::Settings;
 use crate::text;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Stage {
+enum Stage {
     Key,
     Microphone,
     Transcription,
@@ -35,18 +34,18 @@ pub(super) enum Stage {
 
 #[derive(Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
-enum Run {
-    Dictate { audio: Audio, outcome: Outcome },
-    SpellCheck { outcome: Outcome },
+enum Run<'a> {
+    Dictate { audio: &'a Audio, outcome: Outcome },
+    SpellCheck { outcome: Correction },
     PasteLast { outcome: Outcome },
 }
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(super) enum Outcome {
+enum Outcome {
     Completed {
         output_text: String,
-        delivery: Delivery,
+        delivery: InsertReport,
     },
     Cancelled,
     Failed {
@@ -57,9 +56,10 @@ pub(super) enum Outcome {
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Delivery {
-    Sent(InsertReport),
+enum Correction {
     Unchanged,
+    #[serde(untagged)]
+    Attempt(Outcome),
 }
 
 fn excluded(focus: &mut Focus, settings: &Settings) -> bool {
@@ -88,18 +88,13 @@ enum Audio {
 }
 
 pub(super) enum Ready {
-    Cursor(String),
-    Selection(String, Box<Focus>),
-    Unchanged(String),
+    Paste(String, Option<Box<Focus>>),
+    Unchanged,
 }
 
 pub(super) struct Job<P> {
     ports: P,
-    ui: UiSink,
-    paths: Paths,
-    settings: Settings,
-    key: Option<String>,
-    last: Option<String>,
+    snapshot: State,
     id: Uuid,
     at: Instant,
     started_at: String,
@@ -113,11 +108,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
     pub fn new(at: Instant, state: &State, ports: P) -> Self {
         Self {
             ports,
-            ui: state.ui.clone(),
-            paths: state.paths.clone(),
-            settings: state.settings.clone(),
-            key: state.key.clone(),
-            last: state.last.clone(),
+            snapshot: state.clone(),
             id: Uuid::now_v7(),
             at,
             started_at: now_rfc3339(),
@@ -132,65 +123,80 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         self.timings.insert(name, self.at.elapsed().as_millis());
     }
     fn working(&self, label: &'static str) {
-        (self.ui)(UiEvent::Working { label });
+        (self.snapshot.ui)(UiEvent::Working { label });
     }
 
-    pub fn failure(&self, error: anyhow::Error) -> Outcome {
-        Outcome::Failed {
+    pub fn finish(mut self, action: Action, result: Option<Result<Ready>>, state: &mut State) {
+        let result = match result {
+            Some(Ok(Ready::Paste(text, target))) => {
+                state.last = Some(text.as_str().into());
+                self.paste(&text, target.as_deref(), &state.settings)
+                    .map(|report| Outcome::Completed {
+                        output_text: text,
+                        delivery: report,
+                    })
+            }
+            Some(Ok(Ready::Unchanged)) => {
+                let outcome = Correction::Unchanged;
+                self.log(Run::SpellCheck { outcome });
+                return (self.snapshot.ui)(UiEvent::message(
+                    Level::Info,
+                    "Spell check: no changes needed.",
+                ));
+            }
+            Some(Err(e)) => Err(e),
+            None => Ok(Outcome::Cancelled),
+        };
+        let outcome = result.unwrap_or_else(|error| Outcome::Failed {
             stage: self.stage,
             error: error.to_string(),
-        }
-    }
-
-    pub fn finish(mut self, action: Action, outcome: Outcome, log: &EventLog) {
-        self.mark("total");
-        let event = match &outcome {
-            Outcome::Cancelled => UiEvent::Idle,
-            Outcome::Failed { error, .. } => UiEvent::Message {
-                level: Level::Error,
-                text: error.clone(),
-            },
-            Outcome::Completed {
-                delivery: Delivery::Unchanged,
-                ..
-            } => UiEvent::Message {
-                level: Level::Info,
-                text: "Spell check: no changes needed.".into(),
-            },
-            Outcome::Completed {
-                output_text,
-                delivery: Delivery::Sent(report),
-            } => UiEvent::Done {
-                paste_outcome: report.paste_outcome,
+        });
+        let event = match (&outcome, &self.audio) {
+            (Outcome::Failed { error, .. }, Audio::Failed(_)) => UiEvent::message(
+                Level::Error,
+                format!("{error} The audio could not be saved."),
+            ),
+            (_, Audio::Failed(_)) => {
+                UiEvent::message(Level::Warning, "The audio could not be saved.")
+            }
+            (Outcome::Failed { error, .. }, _) => UiEvent::message(Level::Error, error),
+            (Outcome::Cancelled, _) => UiEvent::Idle,
+            (
+                Outcome::Completed {
+                    output_text,
+                    delivery,
+                },
+                _,
+            ) => UiEvent::Done {
+                paste_outcome: delivery.paste_outcome,
                 text: output_text.clone(),
                 ms: self.at.elapsed().as_millis(),
             },
         };
-        let event = if matches!(self.audio, Audio::Failed(_)) {
-            let prefix = match event {
-                UiEvent::Message { text, .. } => text,
-                _ => String::new(),
-            };
-            UiEvent::Message {
-                level: Level::Warning,
-                text: format!("{prefix} The audio could not be saved.")
-                    .trim()
-                    .to_owned(),
-            }
-        } else {
-            event
-        };
         let run = match action {
             Action::Dictate => Run::Dictate {
-                audio: self.audio,
+                audio: &self.audio,
                 outcome,
             },
-            Action::SpellCheck => Run::SpellCheck { outcome },
+            Action::SpellCheck => Run::SpellCheck {
+                outcome: Correction::Attempt(outcome),
+            },
             Action::PasteLast => Run::PasteLast { outcome },
             Action::Cancel => unreachable!("cancel cannot start a run"),
         };
-        log.event("run_completed",json!({"run_id":self.id,"started_at":self.started_at,"timings":self.timings,"run":run,"evidence":self.evidence}));
-        (self.ui)(event);
+        self.log(run);
+        (self.snapshot.ui)(event);
+    }
+
+    fn log(&self, run: Run<'_>) {
+        self.snapshot.log.event(
+            "run_completed",
+            json!({
+                "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
+                "started_at": self.started_at, "timings": self.timings,
+                "run":run,"evidence":self.evidence,
+            }),
+        );
     }
 
     pub async fn prepare(
@@ -201,12 +207,14 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         if action == Action::PasteLast {
             self.stage = Stage::LastResult;
             return self
+                .snapshot
                 .last
                 .take()
-                .map(Ready::Cursor)
+                .map(|text| Ready::Paste(text.to_string(), None))
                 .ok_or_else(|| anyhow!("Nothing to paste yet."));
         }
         let key = self
+            .snapshot
             .key
             .take()
             .ok_or_else(|| anyhow!("Add your OpenAI API key in Duma's settings first."))?;
@@ -214,15 +222,16 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             return self.dictate(key, release).await;
         }
         self.stage = Stage::Selection;
-        let mut focus = capture(&self.ports, &self.settings);
+        let mut focus = self.ports.focus();
         ensure!(
-            !excluded(&mut focus, &self.settings),
+            !excluded(&mut focus, &self.snapshot.settings),
             "Spell check is unavailable in excluded apps."
         );
         ensure!(
             !focus.info.is_secure,
             "Duma cannot spell check a password field."
         );
+        self.ports.read(&mut focus);
         self.note_focus(&focus);
         let source = self.selection(&focus)?;
         self.working("Spell check");
@@ -231,9 +240,9 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .await
             .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
         if output == source {
-            return Ok(Ready::Unchanged(source));
+            return Ok(Ready::Unchanged);
         }
-        Ok(Ready::Selection(output, Box::new(focus)))
+        Ok(Ready::Paste(output, Some(Box::new(focus))))
     }
 
     async fn dictate(
@@ -245,23 +254,23 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = self
             .ports
-            .record(self.settings.microphone.clone(), tx)
+            .record(self.snapshot.settings.microphone.clone(), tx)
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let desktop = self.ports.clone();
-        let settings = self.settings.clone();
+        let settings = self.snapshot.settings.clone();
         let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
         let speech = self.ports.clone();
         let live_key = key.clone();
         let mut live = JoinSet::new();
         live.spawn(async move { speech.live(&live_key, rx).await });
-        (self.ui)(UiEvent::Listening);
+        (self.snapshot.ui)(UiEvent::Listening);
         let released = release.await?;
         let (samples, stats) = stop()?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
-        if self.settings.capture.save_audio && !samples.is_empty() {
-            let path = self.paths.audio().join(format!("{}.wav", self.id));
+        if self.snapshot.settings.capture.save_audio && !samples.is_empty() {
+            let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
             self.audio = match wav_bytes(&samples).and_then(|wav| Ok(std::fs::write(&path, wav)?)) {
                 Ok(()) => Audio::Saved(path),
                 Err(error) => Audio::Failed(error.to_string()),
@@ -279,31 +288,27 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .await
             .expect("one live transcription was started")?;
         self.mark("transcript_done");
-        let mut spoken = if record.error.is_none() {
-            record.text.trim().to_owned()
-        } else {
+        self.evidence.insert("transcript".into(), json!(record));
+        let spoken = if record.error.is_none() {
+            record.text
+        } else if record.too_short {
             String::new()
-        };
-        if record.error.is_some() && !record.too_short {
+        } else {
             self.stage = Stage::Fallback;
             self.working("Retrying transcription");
             let fallback = self.ports.fallback(&key, wav_bytes(&samples)?).await;
             self.mark("fallback_transcript_done");
-            if fallback.error.is_none() {
-                spoken = fallback.text.trim().to_owned();
-            }
             self.evidence.insert("fallback".into(), json!(fallback));
-        }
-        self.evidence.insert("transcript".into(), json!(record));
-        if spoken.is_empty() {
-            if record.error.is_some() {
+            if fallback.error.is_some() {
                 bail!(match self.audio {
                     Audio::Saved(_) => "Transcription failed. The audio was saved.",
                     _ => "Transcription failed.",
                 });
             }
-            bail!("Didn't catch anything.");
-        }
+            fallback.text
+        };
+        let spoken = spoken.trim();
+        ensure!(!spoken.is_empty(), "Didn't catch anything.");
         let focus = focus.await?;
         self.note_focus(&focus);
         let before_cursor =
@@ -317,20 +322,20 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         };
         self.working("Cleaning up");
         let polished = self
-            .model(&key, config::POLISH, prompts::dictation(&spoken, &context))
+            .model(&key, config::POLISH, prompts::dictation(spoken, &context))
             .await;
         let cleaned = polished.ok_or_else(|| anyhow!("Polish failed. Nothing was pasted."))?;
-        let output = match text::dictation_guard(&spoken, &cleaned) {
+        let output = match text::dictation_guard(spoken, &cleaned) {
             Ok(()) => cleaned,
             Err(reason) => {
                 self.evidence.insert("guard_rejected".into(), json!(reason));
-                text::rules_cleanup(&spoken)
+                text::rules_cleanup(spoken)
             }
         };
-        Ok(Ready::Cursor(text::join_with_before(
-            context.before_cursor.as_deref(),
-            &output,
-        )))
+        Ok(Ready::Paste(
+            text::join_with_before(context.before_cursor.as_deref(), &output),
+            None,
+        ))
     }
 
     fn note_focus(&mut self, focus: &Focus) {
@@ -340,7 +345,13 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         if let Some(text) = &focus.state.text {
             let (before, selected, after) =
                 text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
-            self.evidence.insert("field_context".into(),json!({"before":before,"selected":selected,"after":after,"selection_utf16":focus.state.selection,"field_len_utf16":text::utf16_len(text)}));
+            self.evidence.insert(
+                "field_context".into(),
+                json!({
+                    "before":before, "selected":selected, "after":after,
+                    "selection_utf16":focus.state.selection,"field_len_utf16":text::utf16_len(text),
+                }),
+            );
         }
     }
 
@@ -376,34 +387,13 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         (outcome.error.is_none() && !output.trim().is_empty()).then_some(output)
     }
 
-    pub fn deliver(&mut self, ready: Ready, state: &mut State) -> Outcome {
-        self.stage = Stage::Delivery;
-        let (output, original) = match ready {
-            Ready::Unchanged(output_text) => {
-                return Outcome::Completed {
-                    output_text,
-                    delivery: Delivery::Unchanged,
-                };
-            }
-            Ready::Cursor(text) => (text, None),
-            Ready::Selection(text, focus) => (text, Some(focus)),
-        };
-        state.last = Some(output.clone());
-        match self.paste(&output, original.as_deref(), &state.settings) {
-            Ok(report) => Outcome::Completed {
-                output_text: output,
-                delivery: Delivery::Sent(report),
-            },
-            Err(error) => self.failure(error),
-        }
-    }
-
     fn paste(
         &mut self,
         text: &str,
         original: Option<&Focus>,
         settings: &Settings,
     ) -> Result<InsertReport> {
+        self.stage = Stage::Delivery;
         let mut now = self.ports.focus();
         let private = excluded(&mut now, settings);
         self.evidence

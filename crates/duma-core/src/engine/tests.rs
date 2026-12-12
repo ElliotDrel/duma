@@ -604,7 +604,7 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
         let rig = Rig::new();
         rig.fake.world().unverified = expected == "Unverified";
         let ui = json!(rig.dictate());
-        let report = &rig.runs()[0]["run"]["outcome"]["delivery"]["sent"];
+        let report = &rig.runs()[0]["run"]["outcome"]["delivery"];
         assert_eq!(report["paste_outcome"], expected);
         assert_eq!(report["restored_clipboard"], true);
         assert_eq!(ui["paste_outcome"], expected);
@@ -667,4 +667,20 @@ fn registered_shortcuts_round_trip_at_the_boundary() {
         };
         assert!(matches!(Event::hotkey(raw),Some(Event::Press(action,_)) if action==expected));
     }
+}
+
+#[test]
+fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "Hello, world!".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Message {
+            level: Level::Info,
+            ..
+        }
+    ));
+    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.runs()[0]["run"]["outcome"], "unchanged");
 }

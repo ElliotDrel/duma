@@ -19,7 +19,7 @@ use tokio::sync::{
 use crate::log::EventLog;
 use crate::paths::{Channel, Paths};
 use crate::settings::Settings;
-use job::{Job, Outcome};
+use job::Job;
 use ports::{Desktop, Microphone, Model, Native, Speech};
 
 /// Logical shortcuts. Only the platform adapter deals with names.
@@ -79,6 +79,15 @@ pub enum UiEvent {
     Idle,
 }
 
+impl UiEvent {
+    fn message(level: Level, text: impl Into<String>) -> Self {
+        Self::Message {
+            level,
+            text: text.into(),
+        }
+    }
+}
+
 /// Severity of a user-facing message.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -109,6 +118,7 @@ pub struct Engine {
     log: EventLog,
 }
 
+#[derive(Clone)]
 struct State {
     paths: Paths,
     settings: Settings,
@@ -116,7 +126,7 @@ struct State {
     key: Option<String>,
     ui: UiSink,
     log: EventLog,
-    last: Option<String>,
+    last: Option<Arc<str>>,
 }
 
 impl Engine {
@@ -233,13 +243,11 @@ impl State {
         if !failed.is_empty() {
             self.log.event("hotkeys_failed", json!({"failed":failed}));
             let names: Vec<_> = failed.iter().map(|(n, e)| format!("{n} ({e})")).collect();
-            (self.ui)(UiEvent::Message {
-                level: Level::Warning,
-                text: format!(
-                    "Some shortcuts could not be registered: {}",
-                    names.join(", ")
-                ),
-            });
+            let text = format!(
+                "Some shortcuts could not be registered: {}",
+                names.join(", ")
+            );
+            (self.ui)(UiEvent::message(Level::Warning, text));
         }
     }
 
@@ -332,13 +340,8 @@ impl State {
                     }
                 }
             };
-            let outcome = match result {
-                None => Outcome::Cancelled,
-                Some(Ok(ready)) => job.deliver(ready, &mut self),
-                Some(Err(error)) => job.failure(error),
-            };
             self.bind(&ports, Mode::Idle);
-            job.finish(action, outcome, &self.log);
+            job.finish(action, result, &mut self);
         }
     }
 }
