@@ -33,33 +33,63 @@ pub fn access_denied() -> bool {
     matches!(handy_recorder::permission_status(), Permission::Denied)
 }
 
-/// Record locally just long enough to verify that the device delivers audio.
-pub fn test_microphone(device: Option<String>) -> Result<InputDevice> {
-    let recording = start(device, 24_000, Box::new(|_| {}))?;
-    // macOS can deliver silent buffers while the permission sheet is still open.
-    while handy_recorder::permission_status() == Permission::NotDetermined
-        && recording.started.elapsed() < Duration::from_secs(60)
-    {
-        std::thread::sleep(Duration::from_millis(100));
+/// Permission and device readiness are separate. Unknown platforms can still test capture.
+pub fn permission() -> &'static str {
+    match handy_recorder::permission_status() {
+        Permission::Denied => "denied",
+        Permission::NotDetermined => "prompt",
+        Permission::Granted => "granted",
+        _ => "unknown",
     }
-    std::thread::sleep(Duration::from_secs(1));
+}
+
+/// Request access without opening a recorder or waiting for the system sheet.
+#[cfg(target_os = "macos")]
+pub fn request_microphone() {
+    use objc2_av_foundation::{AVCaptureDevice, AVMediaTypeAudio};
+    let done = block2::RcBlock::new(|_: objc2::runtime::Bool| {});
+    // SAFETY: the framework supplies the audio media type and copies the capture-free block.
+    unsafe {
+        if let Some(audio) = AVMediaTypeAudio {
+            AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &done);
+        }
+    }
+}
+
+/// Compress peaks for a tiny level meter without forwarding audio to the webview.
+pub fn level(samples: &[f32]) -> f32 {
+    let peak = samples.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+    (peak.sqrt() * 200.0).min(100.0)
+}
+
+/// End as soon as a non-silent chunk arrives. Never wait for a permission dialog here.
+pub fn test_microphone(
+    device: Option<String>,
+    meter: impl Fn(f32) + Send + 'static,
+) -> Result<InputDevice> {
+    anyhow::ensure!(
+        !matches!(permission(), "denied" | "prompt"),
+        "microphone permission denied"
+    );
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let recording = start(
+        device,
+        24_000,
+        Box::new(move |samples| {
+            let peak = level(samples);
+            meter(peak);
+            if peak > 0.0 {
+                let _ = tx.try_send(());
+            }
+        }),
+    )?;
+    let heard = rx.recv_timeout(Duration::from_secs(2)).is_ok();
     let stopped = recording.recorder.stop()?;
     if let EndReason::RecorderFailed(error) = stopped.end_reason {
         return Err(error.into());
     }
-    anyhow::ensure!(
-        !matches!(
-            handy_recorder::permission_status(),
-            Permission::Denied | Permission::NotDetermined
-        ),
-        "microphone permission denied"
-    );
     anyhow::ensure!(!stopped.sink.samples.is_empty(), "no input received");
-    // A muted or disconnected input still delivers frames, all of them zero.
-    anyhow::ensure!(
-        stopped.sink.samples.iter().any(|sample| sample.abs() > 0.0),
-        "microphone silent"
-    );
+    anyhow::ensure!(heard, "microphone silent");
     Ok(recording.recorder.info().device.clone().into())
 }
 

@@ -12,7 +12,7 @@ use ring::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::{config, secrets};
@@ -42,7 +42,7 @@ impl SignIn {
         &self,
         address: &str,
         open: impl FnOnce(&str) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Option<(String, String)>> {
+    ) -> anyhow::Result<Option<(String, String, TcpStream)>> {
         let (cancel, cancelled) = oneshot::channel();
         // Dropping the previous sender cancels its wait. Let its listener drop before binding.
         *self.cancel.lock().await = Some(cancel);
@@ -58,7 +58,7 @@ impl SignIn {
 async fn authorize(
     address: &str,
     open: impl FnOnce(&str) -> anyhow::Result<()>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, TcpStream)> {
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -71,10 +71,11 @@ async fn authorize(
     );
     let listener = bind(address).await?;
     open(&url).context("Couldn’t open your browser. Try signing in again.")?;
-    Ok((receive(listener, Duration::from_mins(5)).await?, verifier))
+    let (code, stream) = receive(listener, Duration::from_mins(5)).await?;
+    Ok((code, verifier, stream))
 }
 
-async fn receive(listener: TcpListener, timeout: Duration) -> anyhow::Result<String> {
+async fn receive(listener: TcpListener, timeout: Duration) -> anyhow::Result<(String, TcpStream)> {
     tokio::time::timeout(timeout, callback(listener))
         .await
         .context("Sign-in timed out. Try again.")?
@@ -91,12 +92,19 @@ async fn bind(address: &str) -> anyhow::Result<TcpListener> {
         })
 }
 
-async fn callback(listener: TcpListener) -> anyhow::Result<String> {
-    let (mut stream, _) = listener.accept().await?;
-    let mut request = String::new();
-    BufReader::new((&mut stream).take(8192))
-        .read_line(&mut request)
-        .await?;
+async fn callback(listener: TcpListener) -> anyhow::Result<(String, TcpStream)> {
+    // A speculative browser connection may never send a request.
+    let (mut stream, request) = loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = String::new();
+        let mut reader = BufReader::new((&mut stream).take(8192));
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut request)).await
+            && request.starts_with("GET /callback?")
+        {
+            break (stream, request);
+        }
+    };
     let code = request
         .strip_prefix("GET /callback?")
         .and_then(|s| s.split_once(' '))
@@ -107,17 +115,39 @@ async fn callback(listener: TcpListener) -> anyhow::Result<String> {
                 .map(|(_, v)| v.into_owned())
         })
         .filter(|s| !s.is_empty());
-    let message = if code.is_some() {
-        "Return to Duma to check whether sign-in succeeded."
+    if let Some(code) = code {
+        return Ok((code, stream));
+    }
+    finish_browser(&mut stream, LoginResult::Failed).await;
+    anyhow::bail!("Google sign-in didn’t finish. Try again.")
+}
+
+pub(crate) enum LoginResult {
+    SignedIn,
+    Failed,
+}
+
+pub(crate) async fn finish_browser(stream: &mut TcpStream, result: LoginResult) {
+    let (heading, detail) = if matches!(result, LoginResult::SignedIn) {
+        (
+            "You’re signed in",
+            "Continue in Duma. You can close this tab.",
+        )
     } else {
-        "Sign-in failed. Please try again in Duma."
+        ("Sign-in didn’t finish", "Switch back to Duma to try again.")
     };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n{message}"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n\
+         <!doctype html><meta charset=utf-8><title>Duma</title>\
+         <script>history.replaceState(null,'','/')</script>\
+         <body style='margin:0;background:#18161e;color:#fffaf0;font:16px system-ui;text-align:center;padding-top:30vh'>\
+         <strong style='color:#ff996b'>Duma</strong><h1>{heading}</h1><p>{detail}</p>"
     );
-    let _ = stream.write_all(response.as_bytes()).await;
-    code.context("Google sign-in didn’t finish. Try again.")
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        stream.write_all(response.as_bytes()),
+    )
+    .await;
 }
 
 // Neither server error bodies nor transport diagnostics belong in logs or the UI.
@@ -474,7 +504,6 @@ enum Credential {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpStream;
 
     #[test]
     fn pkce_matches_rfc_7636_appendix_b() {
@@ -529,6 +558,7 @@ mod tests {
             let listener = bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let browser = async {
+                drop(TcpStream::connect(address).await.unwrap());
                 let mut socket = TcpStream::connect(address).await.unwrap();
                 let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: {address}\r\n\r\n");
                 socket.write_all(request.as_bytes()).await.unwrap();
@@ -536,12 +566,14 @@ mod tests {
                 socket.read_to_string(&mut page).await.unwrap();
                 page
             };
-            let (code, page) = tokio::join!(receive(listener, Duration::from_secs(2)), browser);
-            assert_eq!(
-                page.contains("Return to Duma to check whether sign-in succeeded."),
-                success
-            );
-            assert_eq!(code.ok().as_deref(), success.then_some("a+b"));
+            let callback = async {
+                let (code, mut stream) = receive(listener, Duration::from_secs(2)).await.ok()?;
+                finish_browser(&mut stream, LoginResult::SignedIn).await;
+                Some(code)
+            };
+            let (code, page) = tokio::join!(callback, browser);
+            assert_eq!(page.contains("You’re signed in"), success);
+            assert_eq!(code.as_deref(), success.then_some("a+b"));
             assert!(!page.contains(query));
         }
     }

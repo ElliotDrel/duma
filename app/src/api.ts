@@ -7,7 +7,6 @@ export type InputDevice = { id: string; name: string; is_default: boolean };
 export type Settings = {
   hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
   microphone: string | null;
-  tested_microphone: string | null;
   capture: { save_audio: boolean; excluded_apps: string[] };
 };
 
@@ -33,7 +32,7 @@ export type UiEvent =
   | { type: "idle" };
 
 export const api = {
-  inputDevices: () => invoke<[InputDevice[], boolean]>("input_devices"),
+  inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: () => invoke<Status>("status"),
   settings: () => invoke<Settings>("get_settings"),
@@ -41,7 +40,7 @@ export const api = {
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
   setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),
-  restart: () => invoke<void>("restart"),
+  requestMicrophone: () => invoke<void>("request_microphone"),
   requestAccessibility: () => invoke<void>("request_accessibility"),
 };
 

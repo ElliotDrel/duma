@@ -19,6 +19,8 @@ pub(super) trait Ports: Clone + Send + 'static {
     ) -> impl Future<Output = Transcript> + Send;
     fn backend(&self) -> &impl Backend;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
+    fn connect_keys(&mut self) {}
+    fn disconnect_keys(&mut self) {}
     fn running(&self) -> bool;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
@@ -33,6 +35,8 @@ pub(super) trait Ports: Clone + Send + 'static {
 pub(super) struct Native {
     pub hotkeys: Option<Hotkeys>,
     pub client: Http,
+    pub events: std::sync::mpsc::Sender<duma_platform::hotkeys::HotkeyEvent>,
+    pub ui: super::UiSink,
 }
 
 impl Ports for Native {
@@ -43,10 +47,14 @@ impl Ports for Native {
 
     #[cfg(feature = "audio")]
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
+        let ui = std::sync::Arc::clone(&self.ui);
         let recording = duma_platform::audio::start(
             device,
             transcribe::SAMPLE_RATE,
             Box::new(move |samples| {
+                ui(super::UiEvent::Level {
+                    peak: duma_platform::audio::level(samples),
+                });
                 let _ = chunks.send(transcribe::to_pcm16(samples));
             }),
         )?;
@@ -77,6 +85,12 @@ impl Ports for Native {
         self.hotkeys
             .as_ref()
             .map_or_default(|keys| keys.set_bindings(bindings))
+    }
+    fn connect_keys(&mut self) {
+        self.hotkeys = Hotkeys::start(self.events.clone()).ok();
+    }
+    fn disconnect_keys(&mut self) {
+        self.hotkeys = None;
     }
     fn running(&self) -> bool {
         self.hotkeys.as_ref().is_some_and(Hotkeys::is_running)

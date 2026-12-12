@@ -14,10 +14,10 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 Open Settings from the menu bar on macOS or the system tray on Windows. Duma opens it automatically on first run.
 
-1. Choose **Sign in with Google**. Finish in your browser and return to Settings. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
-2. Select an input or keep **System default**, then choose **Test microphone**. Allow microphone access if prompted. The one-second test stays on your computer and is discarded.
-3. On macOS, grant Accessibility access. Choose **Restart Duma** if shortcuts are still off.
-4. Hold the **Dictate** shortcut, speak, then release. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel.
+1. Choose **Sign in with Google**. Finish in your browser. Duma returns to the foreground and shows your account or an error. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
+2. Select an input or keep **System default**, then choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.
+3. On macOS, grant Accessibility access. Duma reconnects shortcuts automatically. Wait for **Ready to dictate** and check the shortcut shown there.
+4. Hold the **Dictate** shortcut, watch the bars respond to your voice, then release to paste. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel.
 
 Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 

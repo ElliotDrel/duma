@@ -41,10 +41,12 @@ fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult
 
 #[tauri::command]
 async fn sign_in(app: AppHandle, engine: State<'_, Engine>) -> CommandResult<()> {
-    engine
+    let result = engine
         .sign_in(|url| app.opener().open_url(url, None::<&str>).map_err(Into::into))
         .await
-        .map_err(err)
+        .map_err(err);
+    show_main(&app);
+    result
 }
 
 #[tauri::command]
@@ -59,19 +61,28 @@ fn set_shortcut_mode(engine: State<'_, Engine>, mode: ShortcutMode) -> CommandRe
 }
 
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects an owned AppHandle"
-)]
-fn restart(app: AppHandle) {
-    app.request_restart();
+fn request_microphone() -> CommandResult<()> {
+    #[cfg(target_os = "macos")]
+    if audio::permission() == "prompt" {
+        audio::request_microphone();
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+        .status();
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer.exe")
+        .arg("ms-settings:privacy-microphone")
+        .status();
+    result.map(|_| ()).map_err(err)
 }
 
 #[tauri::command]
-async fn input_devices() -> CommandResult<(Vec<InputDevice>, bool)> {
+async fn input_devices() -> CommandResult<(Vec<InputDevice>, &'static str)> {
     tauri::async_runtime::spawn_blocking(|| {
         let devices = audio::input_devices().map_err(err)?;
-        Ok((devices, audio::access_denied()))
+        Ok((devices, audio::permission()))
     })
     .await
     .map_err(err)?
@@ -79,13 +90,16 @@ async fn input_devices() -> CommandResult<(Vec<InputDevice>, bool)> {
 
 #[tauri::command]
 async fn test_microphone(
+    app: AppHandle,
     engine: State<'_, Engine>,
     device: Option<String>,
 ) -> CommandResult<InputDevice> {
     let activity = engine.settings_activity().map_err(err)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _activity = activity;
-        audio::test_microphone(device)
+        audio::test_microphone(device, move |peak| {
+            let _ = app.emit_to("main", "duma-level", peak);
+        })
     })
     .await
     .map_err(err)?
@@ -159,6 +173,10 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
                 show_main(&ui_handle);
                 return;
             }
+            if let UiEvent::Level { peak } = event {
+                let _ = ui_handle.emit_to("overlay", "duma-level", peak);
+                return;
+            }
             overlay::on_event(&ui_handle, &event);
             let _ = ui_handle.emit("duma://ui", &event);
         }
@@ -177,11 +195,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let status = engine
         .status()
         .map_err(|error| format!("reading engine status: {error:#}"))?;
-    let needs_mic = engine
-        .settings()
-        .map_err(|error| format!("reading settings: {error:#}"))?
-        .tested_microphone
-        .is_none();
+    let needs_mic = audio::permission() == "prompt";
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app
@@ -287,7 +301,7 @@ pub fn run() -> tauri::Result<()> {
             request_accessibility,
             input_devices,
             test_microphone,
-            restart,
+            request_microphone,
             set_shortcut_mode,
         ])
         .run(context)

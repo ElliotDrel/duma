@@ -12,6 +12,8 @@ use uuid::Uuid;
 struct Listener {
     errors: Vec<(String, String)>,
     stopped: bool,
+    denied: bool,
+    recoverable: bool,
 }
 
 #[derive(Default)]
@@ -183,8 +185,17 @@ impl Ports for Fake {
     fn running(&self) -> bool {
         !self.world().listener.stopped
     }
+    fn connect_keys(&mut self) {
+        let mut w = self.world();
+        if w.listener.recoverable {
+            w.listener.stopped = false;
+        }
+    }
+    fn disconnect_keys(&mut self) {
+        self.world().listener.stopped = true;
+    }
     fn trusted(&self) -> bool {
-        true
+        !self.world().listener.denied
     }
     fn focus(&self) -> Focus {
         let w = self.world();
@@ -1294,4 +1305,26 @@ fn accepted_command_reports_a_lost_reply() {
             .contains("before replying")
     );
     worker.join().unwrap();
+}
+
+#[test]
+fn granting_accessibility_after_launch_reconnects_saved_shortcuts() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.listener.denied = true;
+        w.listener.stopped = true;
+        w.listener.recoverable = true;
+    });
+    assert!(!rig.engine.status().unwrap().listener_running);
+    {
+        let mut w = rig.fake.world();
+        w.bindings.clear();
+        w.listener.denied = false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig.engine.status().unwrap().listener_running {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let expected = rig.engine.settings().unwrap().hotkeys.bindings(Mode::Idle);
+    assert_eq!(rig.fake.world().bindings, expected);
 }

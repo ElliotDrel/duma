@@ -22,7 +22,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 ## Flows
 
-**Sign in with Google.** The app creates a PKCE verifier and opens Supabase Auth in the system browser with its S256 challenge. Allow `http://127.0.0.1:53682/callback` as a Supabase redirect. A one-request listener waits up to five minutes. The app exchanges the returned code and verifier for a session. Only the rotating refresh token goes into the OS credential store, in separate entries for dev and production. Access tokens stay in memory and refresh within 60 seconds of expiry before a backend call. A rejected refresh clears the session. The next shortcut opens Settings.
+**Sign in with Google.** The app creates a PKCE verifier and opens Supabase Auth in the system browser with its S256 challenge. Allow `http://127.0.0.1:53682/callback` as a Supabase redirect. The local listener waits up to five minutes for the callback and skips empty browser connections. The browser gets a result after the session exchange, then Duma brings Settings forward. The app exchanges the returned code and verifier for a session. Only the rotating refresh token goes into the OS credential store, in separate entries for dev and production. Access tokens stay in memory and refresh within 60 seconds of expiry before a backend call. A rejected refresh clears the session. The next shortcut opens Settings.
 
 **Dictate**
 
