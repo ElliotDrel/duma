@@ -2,6 +2,7 @@
 
 use anyhow::{Result, bail};
 
+use crate::insert::Shortcut;
 use crate::{FieldState, Focus};
 
 /// Stub field handle on unsupported systems.
@@ -50,7 +51,7 @@ pub fn focus() -> Focus {
 pub(crate) fn modifiers_down() -> bool {
     false
 }
-pub(crate) fn send_shortcut(_letter: char) -> Result<()> {
+pub(crate) fn send_shortcut(_shortcut: Shortcut) -> Result<()> {
     bail!("unsupported platform")
 }
 pub(crate) fn clipboard_sequence() -> u64 {

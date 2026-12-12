@@ -12,8 +12,8 @@ const CHECK_INTERVAL: Duration = Duration::from_hours(4);
 // A stalled download must not prevent future checks.
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Blocks while a dictation, spell check or paste is in progress. An engine that no longer
-/// answers has nothing in progress, and an update is the way out of that state.
+/// Blocks while a dictation, spell check or paste is in progress. An engine whose thread has
+/// stopped has nothing in progress, so the wait ends and the update can proceed.
 fn wait_for_idle(engine: &Engine) {
     while engine.status().is_ok_and(|status| status.busy) {
         thread::sleep(Duration::from_millis(500));
