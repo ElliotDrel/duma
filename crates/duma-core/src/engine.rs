@@ -7,8 +7,8 @@ mod tests;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
+use crate::backend::{self, Backend, Http, Session};
 use anyhow::{Context, Result};
-use duma_openai::responses::KeyCheck;
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -72,8 +72,7 @@ enum Event {
     RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
-    CheckKey(String, mpsc::Sender<KeyCheck>),
-    Key(String, mpsc::Sender<Result<()>>),
+    Account(Option<(String, String)>, oneshot::Sender<Result<()>>),
     Status(mpsc::Sender<Status>),
 }
 
@@ -135,10 +134,15 @@ pub enum Level {
 
 pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
-/// Public readiness information. The key is masked before leaving the engine.
+/// Public readiness information.
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent readiness flags for Settings"
+)]
 pub struct Status {
-    pub api_key: Option<String>,
+    pub signed_in: bool,
+    pub email: Option<String>,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
     pub listener_running: bool,
@@ -178,6 +182,7 @@ pub fn microphone_message(error: &str) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct Engine {
     events: UnboundedSender<Event>,
+    sign_in: Arc<backend::SignIn>,
     log: EventLog,
 }
 
@@ -186,7 +191,7 @@ struct State {
     paths: Paths,
     settings: Settings,
     settings_warning: Option<String>,
-    key: Option<String>,
+    session: Arc<Session>,
     shortcut_errors: Vec<(String, String)>,
     shortcut_mode: ShortcutMode,
     ui: UiSink,
@@ -198,8 +203,8 @@ impl Engine {
     pub fn start(paths: Paths, ui: UiSink, startup: Startup) -> Result<Self> {
         duma_openai::install_crypto_provider();
         Self::spawn(paths, ui, startup, |events, ui| {
-            let client =
-                duma_openai::responses::ResponsesClient::new().context("creating HTTP client")?;
+            let client = Http::new(crate::config::URL, crate::config::KEY)
+                .context("creating HTTP client")?;
             if startup == Startup::Smoke {
                 return Ok(Native {
                     hotkeys: None,
@@ -252,17 +257,23 @@ impl Engine {
         };
         let (events, rx) = unbounded_channel();
         let ports = connect(&events, &ui)?;
+        let refresh = match startup {
+            Startup::Normal => ports.backend().load().unwrap_or_else(|error| {
+                ui(UiEvent::message(
+                    Level::Error,
+                    error.message("Couldn't restore sign-in."),
+                ));
+                None
+            }),
+            Startup::Smoke => None,
+        };
         let state = State {
             paths,
             settings,
             settings_warning,
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
-            key: if startup == Startup::Normal {
-                ports.key()
-            } else {
-                None
-            },
+            session: Session::new(refresh),
             ui,
             log: log.clone(),
         };
@@ -273,8 +284,12 @@ impl Engine {
             .build()?;
         std::thread::Builder::new()
             .name("duma-engine".into())
-            .spawn(move || rt.block_on(state.run(rx, ports)))?;
-        Ok(Self { events, log })
+            .spawn(move || rt.block_on(state.run(rx, ports, startup)))?;
+        Ok(Self {
+            events,
+            log,
+            sign_in: Arc::default(),
+        })
     }
 
     fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> Result<T> {
@@ -293,21 +308,26 @@ impl Engine {
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         self.request(|reply| Event::Configure(settings, reply))?
     }
-    /// Verifies a replacement before overwriting the stored key. Empty clears it.
-    pub fn set_api_key(&self, key: &str) -> Result<&'static str> {
-        let key = key.trim();
-        let message = if key.is_empty() {
-            "Key removed"
-        } else {
-            match self.request(|reply| Event::CheckKey(key.to_owned(), reply))? {
-                KeyCheck::Accepted => "Key works",
-                KeyCheck::Rejected => anyhow::bail!("OpenAI rejected this key"),
-                KeyCheck::Unavailable => "Key saved, but Duma couldn’t check it with OpenAI.",
-            }
-        };
-        self.request(|reply| Event::Key(key.to_owned(), reply))??;
-        Ok(message)
+    /// The verifier and one-time code stay in Rust.
+    pub async fn sign_in(&self, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        if let Some(credentials) = self.sign_in.google("127.0.0.1:53682", open).await? {
+            self.account(Some(credentials)).await?;
+        }
+        Ok(())
     }
+
+    pub async fn sign_out(&self) -> Result<()> {
+        self.account(None).await
+    }
+
+    async fn account(&self, credentials: Option<(String, String)>) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.events
+            .send(Event::Account(credentials, tx))
+            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        rx.await.context("Duma engine stopped before replying")?
+    }
+
     /// Temporarily release registered keys so the Settings window can record them.
     pub fn set_shortcut_mode(&self, mode: ShortcutMode) -> Result<()> {
         self.request(|reply| Event::RecordShortcut(mode, reply))?
@@ -362,9 +382,11 @@ impl State {
                 let _ = reply.send(self.settings.clone());
             }
             Event::Status(reply) => {
+                let account = self.session.account();
                 let _ = reply.send(Status {
                     settings_warning: self.settings_warning.clone(),
-                    api_key: self.key.as_deref().map(crate::secrets::masked),
+                    signed_in: account.signed_in,
+                    email: account.email,
                     accessibility_trusted: ports.trusted(),
                     listener_running: ports.running(),
                     shortcut_errors: self.shortcut_errors.clone(),
@@ -385,37 +407,78 @@ impl State {
                 });
                 let _ = reply.send(result);
             }
-            Event::CheckKey(key, reply) => {
-                let client = ports.clone();
-                tokio::spawn(async move {
-                    let _ = reply.send(client.check_key(&key).await);
-                });
-            }
-            Event::Key(key, reply) => {
-                let result = ports.store_key(&key).map(|()| {
-                    self.key = (!key.is_empty()).then_some(key);
-                    self.log
-                        .event("api_key_changed", json!({"set":self.key.is_some()}));
-                });
-                let _ = reply.send(result);
+            Event::Account(_, reply) => {
+                let _ = reply.send(Err(anyhow::anyhow!("Finish the current run first.")));
             }
             Event::Press(..) | Event::Release(..) => {}
         }
     }
 
-    async fn run(mut self, mut rx: UnboundedReceiver<Event>, ports: impl Ports) {
+    async fn change_account(
+        &mut self,
+        ports: &impl Ports,
+        rx: &mut UnboundedReceiver<Event>,
+        credentials: Option<(String, String)>,
+        reply: oneshot::Sender<Result<()>>,
+    ) {
+        let session = Arc::clone(&self.session);
+        let change = async {
+            if let Some((code, verifier)) = credentials {
+                session
+                    .sign_in(ports.backend(), code, verifier)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message("Sign-in failed, so try again.")))
+            } else {
+                session
+                    .sign_out(ports.backend())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message("Duma couldn’t finish signing out.")))
+            }
+        };
+        tokio::pin!(change);
+        loop {
+            tokio::select! {
+                result = &mut change => {
+                    let _ = reply.send(result);
+                    break;
+                }
+                event = rx.recv() => match event {
+                    Some(event) => self.command(event, ports, Mode::Idle),
+                    None => return,
+                }
+            }
+        }
+    }
+
+    async fn run(mut self, mut rx: UnboundedReceiver<Event>, ports: impl Ports, startup: Startup) {
         self.bind(&ports, Mode::Idle);
+        let signed_in = self.session.account().signed_in;
+        if signed_in {
+            self.session.prefetch(ports.backend());
+        }
         self.log.event(
             "engine_started",
             json!({
-                "data_dir": self.paths.root, "api_key_set": self.key.is_some(),
+                "data_dir": self.paths.root, "signed_in": signed_in,
                 "accessibility_trusted": ports.trusted(),
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             }),
         );
         let mut idle_since = None;
         let mut last: Option<String> = None;
+        let mut last_run = None;
         while let Some(event) = rx.recv().await {
+            if startup == Startup::Smoke {
+                self.command(event, &ports, Mode::Idle);
+                continue;
+            }
+            if let Event::Account(credentials, reply) = event {
+                last = None;
+                last_run = None;
+                self.change_account(&ports, &mut rx, credentials, reply)
+                    .await;
+                continue;
+            }
             let Event::Press(action, at) = event else {
                 self.command(event, &ports, Mode::Idle);
                 continue;
@@ -430,10 +493,13 @@ impl State {
             }
             self.bind(&ports, Mode::Active);
             let mut job = Job::new(at, &self, ports.clone());
+            if matches!(action, Action::Dictate | Action::SpellCheck) {
+                last_run = Some(job.id);
+            }
             let (stop, release) = oneshot::channel();
             let mut stop = (action == Action::Dictate).then_some(stop);
             let result = {
-                let work = job.prepare(action, release, last.as_deref());
+                let work = job.prepare(action, release, last.as_deref(), last_run);
                 tokio::pin!(work);
                 loop {
                     tokio::select! {

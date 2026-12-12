@@ -1,7 +1,5 @@
 //! User settings, stored as JSON in the channel's data folder: the four hotkeys, the microphone, audio
-//! saving and excluded apps. Missing fields fall back to defaults and unknown ones are ignored, so files
-//! written by older versions (with models, prompts, presets and more) still load. Everything else is fixed
-//! in [`crate::config`].
+//! saving and excluded apps. Missing fields fall back to defaults.
 
 use std::path::Path;
 
@@ -69,7 +67,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Reads older formats, preserving malformed files before offering temporary defaults.
+    /// Preserve malformed files before offering temporary defaults.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -80,11 +78,7 @@ impl Settings {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Ok(mut settings) = serde_json::from_slice::<Self>(&bytes) {
-            // Earlier dev builds saved the entire production set on first launch.
-            if Channel::current() == Channel::Dev && settings.hotkeys == Channel::Prod.hotkeys() {
-                settings.hotkeys = Channel::Dev.hotkeys();
-            }
+        if let Ok(settings) = serde_json::from_slice::<Self>(&bytes) {
             return Ok(settings);
         }
         let backup = Self::preserve(path, &bytes)?;
@@ -128,46 +122,6 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn saved_legacy_defaults_follow_the_channel_but_custom_bindings_survive() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let mut old = Settings {
-            hotkeys: Channel::Prod.hotkeys(),
-            ..Settings::default()
-        };
-        old.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).unwrap().hotkeys, Hotkeys::default());
-        old.hotkeys.dictate = "Ctrl+Shift+D".into();
-        old.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).unwrap(), old);
-    }
-
-    #[test]
-    fn old_settings_file_still_loads() {
-        let old = r#"{
-            "hotkeys": { "dictate": "Ctrl+Shift+D", "edit": "Ctrl+Alt+E", "undo": "Ctrl+Alt+Z",
-                         "paste_last": "Ctrl+Alt+P", "cancel": "Escape" },
-            "cleanup": { "model": "x", "reasoning_effort": "none", "verbosity": null, "timeout_ms": 6000 },
-            "presets": [{ "id": "spell-check", "name": "Spell check", "prompt": "Fix it", "hotkey": "Ctrl+Alt+1" }],
-            "vocabulary": ["Duma"],
-            "selection_mode": "instruct",
-            "capture": { "save_audio": false, "watch_edits": true, "watch_seconds": 60,
-                         "log_context_chars": 2000, "model_context_chars": 600, "excluded_apps": ["Vault"] },
-            "openai_store": false,
-            "microphone": "USB Mic",
-            "tap_toggle_ms": 300,
-            "rules_only_max_words": 0
-        }"#;
-        let settings: Settings = serde_json::from_str(old).unwrap();
-        assert_eq!(settings.hotkeys.dictate, "Ctrl+Shift+D");
-        assert_eq!(settings.hotkeys.paste_last, "Ctrl+Alt+P");
-        assert_eq!(settings.hotkeys.spell_check, Hotkeys::default().spell_check);
-        assert_eq!(settings.microphone.as_deref(), Some("USB Mic"));
-        assert!(!settings.capture.save_audio);
-        assert_eq!(settings.capture.excluded_apps, vec!["Vault"]);
-    }
 
     #[test]
     fn exclusions_match_name_or_id() {

@@ -1,6 +1,6 @@
 # Duma v1 architecture
 
-> **Partly built (checked 2026-12-12).** The code has the v1 actions (dictate, spell check, paste last, cancel) and local setup controls. The cuts under "Removed from the prototype" below are done. Supabase, sign-in, the `token` and `polish` functions and the `runs` table are still planned. The app still uses the user's own OpenAI key from the OS keychain, and paste last uses this PC's last result in memory. See [findings-2026-12-10.md](findings-2026-12-10.md).
+> **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. End-to-end use requires [Google OAuth and the server secret](../supabase/README.md).
 
 Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
 
@@ -8,7 +8,7 @@ Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the c
 
 1. **Dictate:** hold the hotkey, speak, release. Duma records, transcribes, polishes, and pastes the text at the cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
-3. **Paste last:** press the hotkey to paste your most recent result, from any PC signed into your account.
+3. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
 
 Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit watch.
 
@@ -22,44 +22,44 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 ## Flows
 
+**Sign in with Google.** The app creates a PKCE verifier and opens Supabase Auth in the system browser with its S256 challenge. Allow `http://127.0.0.1:53682/callback` as a Supabase redirect. A one-request listener waits up to five minutes. The app exchanges the returned code and verifier for a session. Only the rotating refresh token goes into the OS credential store, in separate entries for dev and production. Access tokens stay in memory and refresh within 60 seconds of expiry before a backend call. A rejected refresh clears the session. The next shortcut opens Settings.
+
 **Dictate**
 
-1. Key down: the app asks `token` for a short-lived OpenAI client secret (cached until near expiry) and opens the transcription socket.
-2. While the key is held, audio streams to OpenAI. No partial text is shown or sent back to the UI.
-3. Key up: the app commits the audio and waits for the full transcript.
-4. The app sends the transcript to `polish`. The function saves the transcript, polishes it, saves the result, and returns the text.
-5. The app pastes the text into the focused field.
+1. A stored refresh token counts as signed in, even offline. After binding shortcuts at startup, Duma refreshes in the background to learn the email and prefetch a short-lived client secret from `token`. Duma also prefetches after sign-in. It reuses the secret until 60 seconds before expiry or until a connection fails before the session is ready.
+2. Key down starts recording immediately. Audio queues while the app obtains a fresh secret if needed and opens the realtime transcription WebSocket with that secret as its bearer token.
+3. While the key is held, audio streams to OpenAI. On release Duma commits the audio and waits for the final transcript. If transcription fails, the run ends. There is no file upload.
+4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
+5. Duma checks the result and pastes it at the cursor. If polish fails or the guard rejects the output, it applies simple local cleanup to the spoken words and pastes those.
 
-**Spell check:** the app copies the selection, sends it to `polish` with mode `spellcheck`, and pastes the result over the selection. Saved as a run like a dictation.
+**Spell check.** Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
 
-**Paste last:** the app fetches the user's newest run and pastes it. Offline, it falls back to this PC's last result in memory.
+**Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
 There is no local database and no sync. The app reads the cloud on demand.
 
 ## Data
 
-- **One `run_id` ties everything together.** The app creates it (UUID v7) at key-down. It names the local audio file, tags every local log line, and is the primary key of the cloud row. Any run can be reprocessed from its audio by that id.
+- **Run ID.** At key-down Duma creates a UUID v7. It identifies the local run log entry, the optional audio file and the request to `polish`.
 - **Cloud (`runs` table, per run):** run id, user, mode (`dictate` / `spellcheck`), transcript or input text, polished text, app name, model, stage timings, error, created at. Row-level security: users read only their own runs.
-- **Local only:** `audio/{run_id}.wav` and the JSONL event log (`run_id` on every line), in the app data folder. Audio never goes anywhere except OpenAI for transcription.
-- **Never:** the OpenAI key on a user's machine.
+- **Local only.** Settings, optional `audio/{run_id}.wav` files and the JSONL event log live in the app data folder. Logs can contain transcripts, output and field context. Excluded apps contribute no field text or window title. Audio goes only to OpenAI for live transcription.
+- **Credentials.** The OpenAI API key stays on the backend. Duma keeps session credentials out of Settings and logs.
 
 ## Paying for users' AI
 
-The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. The OpenAI project's monthly budget limit is the spending guard. No invite list or per-user caps in v1; add them as issues if spend becomes a problem.
+Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) on the OpenAI project before broadening access. Alerts alone do not stop requests, and enforcement can lag. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. There is no invite list or per-user cap in v1.
 
 ## Speed
 
-Measured with `crates/duma-core/examples/bench.rs` on a pre-recorded clip, not live speech. Today: transcript 0.33-0.54 s after release, polish 1.15-2.0 s. Polish is the bottleneck. v1 levers: a stable cacheable prompt prefix, a warm connection to `polish`, and the `polish` function hosted near OpenAI (US East).
+Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. We measure release-to-text latency by hand for now. There’s no automated latency check.
 
-## Non-negotiables (to be guarded by CI; none are guarded yet)
+## Non-negotiables
 
 - Text lands in the field the user was in, never anywhere else.
 - The user's clipboard is restored after a paste.
-- No secret in the app, the repo, or the logs.
-- Release-to-text latency does not regress beyond the bench budget.
+- No OpenAI API key on the computer or in the repo. The only credential the app stores is the refresh token in the OS credential store. No secret in any log.
+- Measure release-to-text latency and guard against regressions.
 
 ## Removed from the prototype
 
-Done 2026-12-10: threads and versions, voice edit, presets (spell check is now one built-in action with its own hotkey), undo, edit watch, vocabulary, selection modes, hands-free tap-to-toggle recording, the local SQLite store, the Threads and Presets screens, and most of the Settings page. Settings cover the OpenAI key, four hotkeys, microphone selection and testing, launch at login, audio saving and excluded apps. The OS manages launch at login. The models, prompts and timeouts are constants in `crates/duma-core/src/config.rs` and `prompts.rs`.
-
-Still to remove: the user-supplied API key in the keychain, once the backend exists to replace it.
+Done 2026-12-10: threads and versions, voice edit, presets (spell check is now one built-in action with its own hotkey), undo, edit watch, vocabulary, selection modes, hands-free tap-to-toggle recording, the local SQLite store, the Threads and Presets screens, and most of the Settings page. Settings cover Google sign-in, four hotkeys, microphone selection and testing, launch at login, audio saving and excluded apps. The OS manages launch at login.

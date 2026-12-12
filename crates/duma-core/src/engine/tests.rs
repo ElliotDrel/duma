@@ -1,12 +1,12 @@
 //! The actual engine, driven by shortcut events. Nothing talks to a device or a service.
 use super::*;
-use duma_openai::file_transcribe::FileTranscript;
-use duma_openai::responses::{ResponseOutcome, ResponseRequest};
+use crate::backend::Error;
 use duma_openai::transcribe::Transcript;
 use duma_platform::{FieldState, Focus, InsertReport, PasteOutcome};
 use std::sync::Mutex;
 use std::time::Duration;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 #[derive(Default)]
 struct Listener {
@@ -19,8 +19,18 @@ struct World {
     bindings: Vec<(String, String)>,
     listener: Listener,
     keychain: Option<String>,
-    check: Option<KeyCheck>,
-    checked: Vec<String>,
+    refreshes: usize,
+    secrets: usize,
+    prefetched: Option<mpsc::Sender<()>>,
+    recordings: usize,
+    credential_reads: usize,
+    refresh_error: Option<Error>,
+    refresh_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
+    cleared: Option<mpsc::Sender<()>>,
+    token_error: Option<Error>,
+    first_access_ttl: Option<i64>,
+    secret_ttl: Option<i64>,
+    newest: Option<Result<(Uuid, String), Error>>,
     reads: usize,
     observed: usize,
     unverified: bool,
@@ -28,16 +38,14 @@ struct World {
     selection: String,
     app: String,
     switch_to: Option<String>,
-    requests: Vec<ResponseRequest>,
+    requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
-    model_failure: bool,
     microphone_error: Option<String>,
-    model_status: Option<u16>,
+    model_error: Option<Error>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
-    fallback: FileTranscript,
 }
 
 #[derive(Clone, Default)]
@@ -48,12 +56,108 @@ impl Fake {
     }
 }
 
+impl Backend for Fake {
+    fn load(&self) -> Result<Option<String>, Error> {
+        let mut w = self.world();
+        w.credential_reads += 1;
+        Ok(w.keychain.clone())
+    }
+    fn save(&self, token: Option<&str>) -> Result<(), Error> {
+        let mut w = self.world();
+        w.keychain = token.map(str::to_owned);
+        if token.is_none()
+            && let Some(done) = w.cleared.take()
+        {
+            done.send(()).unwrap();
+        }
+        Ok(())
+    }
+    async fn send(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        if path == "/functions/v1/polish" {
+            self.pause(Block::Model).await;
+        }
+        if path == "/auth/v1/token?grant_type=refresh_token" {
+            let wait = self.world().refresh_wait.take();
+            if let Some((started, resume)) = wait {
+                assert_eq!(self.world().bindings.len(), 3);
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
+        }
+        let mut w = self.world();
+        if path.starts_with("/auth/v1/token?") {
+            assert_eq!(bearer, None);
+            if path == "/auth/v1/token?grant_type=refresh_token" {
+                assert_eq!(body.unwrap()["refresh_token"], json!(w.keychain));
+                w.refreshes += 1;
+                if let Some(error) = w.refresh_error {
+                    return Err(error);
+                }
+            } else {
+                assert_eq!(path, "/auth/v1/token?grant_type=pkce");
+                assert_eq!(
+                    body.unwrap(),
+                    json!({"auth_code":"code","code_verifier":"verifier"})
+                );
+            }
+            return Ok(
+                json!({"access_token": format!("fake-access-{}",w.refreshes),
+                "refresh_token":format!("fake-rotated-{}",w.refreshes),
+                "expires_in":w.first_access_ttl.take().unwrap_or(3600),"user":{"email":"duma@example.com"}}),
+            );
+        }
+        assert_eq!(bearer.unwrap(), format!("fake-access-{}", w.refreshes));
+        match path {
+            "/functions/v1/token" => {
+                assert!(body.is_none());
+                w.secrets += 1;
+                if let Some(done) = w.prefetched.take() {
+                    done.send(()).unwrap();
+                }
+                if let Some(error) = w.token_error.take() {
+                    return Err(error);
+                }
+                Ok(json!({"value": format!("fake-secret-{}",w.secrets),
+                    "expires_at": time::OffsetDateTime::now_utc().unix_timestamp() + w.secret_ttl.take().unwrap_or(600)}))
+            }
+            "/functions/v1/polish" => {
+                w.requests.push(body.unwrap());
+                if let Some(app) = w.switch_to.take() {
+                    w.app = app;
+                }
+                if let Some(error) = w.model_error {
+                    return Err(error);
+                }
+                Ok(json!({"text":w.answer, "model":"server-model"}))
+            }
+            "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
+                assert!(body.is_none());
+                match w.newest.clone() {
+                    Some(result) => {
+                        let (id, output) = result?;
+                        Ok(json!([{"id":id, "mode":"dictate", "input":"hello", "output":output}]))
+                    }
+                    None => Ok(json!([])),
+                }
+            }
+            "/auth/v1/logout?scope=local" => Ok(Value::Null),
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl Ports for Fake {
     fn record(
         &self,
         _device: Option<String>,
         chunks: UnboundedSender<Vec<i16>>,
     ) -> Result<ports::Stop> {
+        self.world().recordings += 1;
         if let Some(error) = self.world().microphone_error.clone() {
             anyhow::bail!(error);
         }
@@ -63,46 +167,14 @@ impl Ports for Fake {
         }))
     }
 
-    async fn live(&self, _key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+    async fn live(&self, secret: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+        assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
         assert_eq!(audio.recv().await, Some(vec![1, 2]));
         self.pause(Block::Live).await;
         self.world().live.clone()
     }
-    async fn fallback(&self, _key: &str, wav: Vec<u8>) -> FileTranscript {
-        assert!(wav.starts_with(b"RIFF"));
-        self.pause(Block::Fallback).await;
-        self.world().fallback.clone()
-    }
-
-    async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome {
-        self.pause(Block::Model).await;
-        let mut w = self.world();
-        assert_eq!(w.keychain.as_deref(), Some(key));
-        w.requests.push(request.clone());
-        if let Some(app) = w.switch_to.take() {
-            w.app = app;
-        }
-        ResponseOutcome {
-            text: w.answer.clone(),
-            error: w.model_failure.then(|| "model failed".into()),
-            attempts: vec![duma_openai::responses::Attempt {
-                http_status: w.model_status,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-    }
-    fn check_key(&self, key: &str) -> impl Future<Output = KeyCheck> + Send {
-        let mut w = self.world();
-        w.checked.push(key.to_owned());
-        std::future::ready(w.check.unwrap_or(KeyCheck::Accepted))
-    }
-    fn key(&self) -> Option<String> {
-        self.world().keychain.clone()
-    }
-    fn store_key(&self, key: &str) -> Result<()> {
-        self.world().keychain = Some(key.to_owned());
-        Ok(())
+    fn backend(&self) -> &impl Backend {
+        self
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.world().bindings = bindings.to_vec();
@@ -191,6 +263,9 @@ impl Rig {
         Self::start(tempfile::tempdir().unwrap())
     }
     fn start(dir: TempDir) -> Self {
+        Self::configure(dir, |_| {})
+    }
+    fn configure(dir: TempDir, configure: impl FnOnce(&mut World)) -> Self {
         let fake = Fake::default();
         {
             let mut w = fake.world();
@@ -198,6 +273,7 @@ impl Rig {
             w.app = "Editor".into();
             w.live.text = "hello world".into();
             w.answer = "Hello, world!".into();
+            configure(&mut w);
         }
         let (tx, ui) = mpsc::channel();
         let engine = Engine::spawn(
@@ -276,7 +352,23 @@ fn spell_check_replaces_selection() {
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
     assert_eq!(w.selection.len(), 0);
-    assert_eq!(w.requests[0].input, "<text>\nhelo world\n</text>");
+    assert_eq!(w.requests[0]["text"], "helo world");
+    assert_eq!(w.requests[0]["mode"], "spellcheck");
+    assert_eq!(w.requests[0]["context"], json!({"app_name":"Editor"}));
+}
+
+#[test]
+fn spell_check_rejects_only_selections_over_the_character_limit() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "é".repeat(20_001);
+    rig.press(Action::SpellCheck);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text == "That selection is too long to spell check.")
+    );
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    rig.fake.world().selection.pop();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
 }
 
 #[test]
@@ -335,20 +427,31 @@ fn changed_field_names_the_current_paste_last_shortcut() {
 }
 
 #[test]
-fn k4_readable_field_supplies_prompt_context_and_smart_spacing() {
+fn k4_readable_field_supplies_polish_context_and_smart_spacing() {
     let rig = Rig::new();
     rig.fake.world().before = "Intro".into();
     rig.dictate();
     let w = rig.fake.world();
-    assert!(w.requests[0].input.contains("Intro"));
+    assert_eq!(w.requests[0]["context"]["before_cursor"], "Intro");
+    assert_eq!(w.requests[0]["mode"], "dictate");
+    assert_eq!(w.requests[0]["run_id"], rig.runs()[0]["run_id"]);
     assert_eq!(w.pastes[0].1, " Hello, world!");
+}
+
+#[test]
+fn long_app_names_are_clipped_to_what_the_polish_function_accepts() {
+    let rig = Rig::new();
+    rig.fake.world().app = "a".repeat(250);
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    let sent = rig.fake.world().requests[0]["context"]["app_name"].clone();
+    assert_eq!(sent, json!("a".repeat(200)));
 }
 
 #[test]
 fn failed_spell_check_never_touches_selection() {
     let rig = Rig::new();
     rig.fake.world().selection = "unchanged".into();
-    rig.fake.world().model_failure = true;
+    rig.fake.world().model_error = Some(Error::Other);
     rig.press(Action::SpellCheck);
     assert!(matches!(
         rig.finish(),
@@ -364,27 +467,19 @@ fn failed_spell_check_never_touches_selection() {
 }
 
 #[test]
-fn service_errors_give_recovery_steps_and_keep_raw_evidence() {
-    for (status, advice) in [(401, "change it"), (429, "credit")] {
+fn service_errors_give_recovery_steps() {
+    for (error, advice) in [
+        (Error::Unauthorized, "Sign in again"),
+        (Error::Limited, "usage limit"),
+        (Error::Timeout, "timed out"),
+        (Error::Offline, "internet"),
+    ] {
         let rig = Rig::new();
         rig.fake.world().selection = "helo".into();
-        rig.fake.world().model_failure = true;
-        rig.fake.world().model_status = Some(status);
+        rig.fake.world().model_error = Some(error);
         rig.press(Action::SpellCheck);
-        assert!(
-            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice) && !text.contains("model failed"))
-        );
-        assert_eq!(
-            rig.runs()[0]["evidence"]["model"]["outcome"]["error"],
-            "model failed"
-        );
-    }
-    for (raw, advice) in [("offline", "internet"), ("Timeout: transport", "try again")] {
-        let rig = Rig::new();
-        rig.fake.world().live.error = Some("disconnected".into());
-        rig.fake.world().fallback.error = Some(raw.into());
-        assert!(matches!(rig.dictate(), UiEvent::Message { text, .. } if text.contains(advice)));
-        assert_eq!(rig.runs()[0]["evidence"]["fallback"]["error"], raw);
+        assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice)));
+        assert_eq!(rig.fake.world().pastes.len(), 0);
     }
 }
 
@@ -420,73 +515,269 @@ fn backup_failure_explains_why_nothing_was_pasted() {
 }
 
 #[test]
-fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings() {
+fn credentials_stay_out_of_logs_settings_and_status() {
     let rig = Rig::new();
-    assert_eq!(
-        rig.engine.status().unwrap().api_key.as_deref(),
-        Some("••••")
-    );
-    rig.engine
-        .set_api_key("  fake-replacement-key-0001  ")
-        .unwrap();
-    assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement-key-0001"));
-    assert_eq!(
-        rig.engine.status().unwrap().api_key.as_deref(),
-        Some("fak…0001")
-    );
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    rig.fake.world().live.error = Some("rejected fake-secret-1".into());
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    assert_eq!(
+        rig.runs()[1]["evidence"]["transcript"]["error"],
+        "rejected [redacted]"
+    );
+    rig.fake.world().live.error = Some("Authorization: Bearer fake-secret-2".into());
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    assert_eq!(
+        rig.engine.status().unwrap().email.as_deref(),
+        Some("duma@example.com")
+    );
     rig.engine.log.flush();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
+    let status = json!(rig.engine.status().unwrap()).to_string();
     for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
         let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-        for key in ["fake-credential", "fake-replacement-key-0001"] {
-            assert!(!settings.contains(key) && !lines.contains(key));
+        for key in [
+            "fake-credential",
+            "fake-rotated-",
+            "fake-access-",
+            "fake-secret-",
+            "Authorization:",
+        ] {
+            assert!(!settings.contains(key) && !lines.contains(key) && !status.contains(key));
         }
     }
 }
 
 #[test]
-fn check_each_replacement_once_and_preserve_the_old_key_on_rejection() {
-    let rig = Rig::new();
-    rig.fake.world().check = Some(KeyCheck::Rejected);
-    assert_eq!(
-        rig.engine.set_api_key(" bad ").unwrap_err().to_string(),
-        "OpenAI rejected this key"
-    );
-    assert_eq!(rig.fake.key().as_deref(), Some("fake-credential"));
-    rig.fake.world().check = Some(KeyCheck::Unavailable);
-    assert!(
-        rig.engine
-            .set_api_key("offline")
-            .unwrap()
-            .contains("couldn’t check")
-    );
-    assert_eq!(rig.fake.key().as_deref(), Some("offline"));
-    rig.fake.world().check = Some(KeyCheck::Accepted);
-    assert_eq!(rig.engine.set_api_key(" good ").unwrap(), "Key works");
-    assert_eq!(rig.fake.key().as_deref(), Some("good"));
-    assert_eq!(rig.fake.world().checked, ["bad", "offline", "good"]);
+fn smoke_never_reads_a_saved_credential() {
+    let fake = Fake::default();
+    fake.world().keychain = Some("test-credential".into());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::spawn(
+        Paths {
+            root: dir.path().to_owned(),
+        },
+        Arc::new(|_| {}),
+        Startup::Smoke,
+        |_, _| Ok(fake.clone()),
+    )
+    .unwrap();
+    assert!(engine.status().unwrap().email.is_none());
+    let w = fake.world();
+    assert_eq!((w.credential_reads, w.refreshes, w.secrets), (0, 0, 0));
+    assert_eq!(w.keychain.as_deref(), Some("test-credential"));
 }
 
 #[test]
-fn missing_key_opens_settings_only_for_actions_that_need_it() {
-    let rig = Rig::new();
-    rig.engine.set_api_key("").unwrap();
-    for action in [Action::Dictate, Action::SpellCheck] {
+fn signed_out_opens_settings_without_recording() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| w.keychain = None);
+    for action in [Action::Dictate, Action::SpellCheck, Action::PasteLast] {
         rig.press(action);
         assert!(matches!(rig.next(), UiEvent::ShowSettings));
-        assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("API key")));
+        assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text == backend::SIGN_IN));
     }
-    rig.press(Action::PasteLast);
-    assert!(
-        matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Nothing to paste"))
+    let w = rig.fake.world();
+    assert_eq!(
+        (w.recordings, w.reads, w.refreshes, w.secrets),
+        (0, 0, 0, 0)
     );
 }
 
 #[test]
-fn old_settings_json_is_applied_by_engine() {
+fn expired_access_rotates_the_stored_refresh_token() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.first_access_ttl = Some(-1);
+    });
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.refreshes, 2);
+    assert_eq!(w.keychain.as_deref(), Some("fake-rotated-2"));
+}
+
+#[test]
+fn startup_binds_before_refresh_and_records_while_offline() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.refresh_error = Some(Error::Offline);
+        w.refresh_wait = Some((started, wait));
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    let status = rig.engine.status().unwrap();
+    assert!(status.signed_in && status.email.is_none() && status.busy);
+    assert_eq!(rig.fake.world().recordings, 1);
+    resume.send(()).unwrap();
+    rig.release();
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Check your internet connection"))
+    );
+    assert!(rig.engine.status().unwrap().signed_in);
+    assert_eq!(rig.fake.world().credential_reads, 1);
+    assert_eq!(
+        rig.fake.world().keychain.as_deref(),
+        Some("fake-credential")
+    );
+    rig.fake.world().refresh_error = None;
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert!(rig.engine.status().unwrap().email.is_some());
+}
+
+#[test]
+fn rejected_refresh_clears_session() {
+    let (tx, rx) = mpsc::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.refresh_error = Some(Error::Rejected);
+        w.cleared = Some(tx);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(!rig.engine.status().unwrap().signed_in);
+    assert!(rig.fake.world().keychain.is_none());
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::ShowSettings));
+    assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text == backend::SIGN_IN));
+    assert_eq!(rig.fake.world().recordings, 0);
+}
+
+#[test]
+fn secret_prefetched_once_and_replaced_near_expiry() {
+    for (ttl, expected) in [(600, 1), (60, 2)] {
+        let (tx, rx) = mpsc::channel();
+        let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+            w.secret_ttl = Some(ttl);
+            w.prefetched = Some(tx);
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("secret fetched before key-down");
+        rig.dictate();
+        rig.dictate();
+        assert_eq!(rig.fake.world().secrets, expected);
+    }
+}
+
+#[tokio::test]
+async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.engine.sign_out().await.unwrap();
+    assert!(rig.fake.world().keychain.is_none());
+    assert!(!rig.engine.status().unwrap().signed_in);
+    assert!(rig.engine.status().unwrap().email.is_none());
+    rig.engine
+        .account(Some(("code".into(), "verifier".into())))
+        .await
+        .unwrap();
+    assert!(rig.engine.status().unwrap().signed_in);
+    assert!(rig.engine.status().unwrap().email.is_some());
+    rig.press(Action::PasteLast);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("Nothing to paste"))
+    );
+    rig.dictate();
+    assert_eq!(rig.fake.world().secrets, 2);
+}
+
+#[test]
+fn unauthorized_requests_refresh_access_on_the_next_call() {
+    let (tx, rx) = mpsc::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.token_error = Some(Error::Unauthorized);
+        w.prefetched = Some(tx);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().refreshes, 2);
+    rig.fake.world().model_error = Some(Error::Unauthorized);
+    rig.fake.world().selection = "typo".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    rig.fake.world().newest = Some(Err(Error::Unauthorized));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().refreshes, 3);
+    rig.fake.world().model_error = None;
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().refreshes, 4);
+}
+
+#[test]
+fn paste_last_keeps_local_cleanup_after_failed_polish_and_offline() {
+    let rig = Rig::new();
+    rig.fake.world().model_error = Some(Error::Other);
+    let older = Uuid::now_v7();
+    rig.dictate();
+    let pasted = rig.fake.world().pastes[0].1.clone();
+    for response in [Ok((older, "old".into())), Err(Error::Offline)] {
+        rig.fake.world().newest = Some(response);
+        rig.press(Action::PasteLast);
+        assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == pasted));
+    }
+}
+
+#[test]
+fn paste_last_ignores_same_run_after_unchanged_spell_check() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().selection = "unchanged".into();
+    rig.fake.world().answer = "unchanged".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Message {
+            level: Level::Info,
+            ..
+        }
+    ));
+    let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
+    rig.fake.world().newest = Some(Ok((id, "unchanged".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "Hello, world!"));
+}
+
+#[test]
+fn paste_last_uses_newer_cloud_run() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "cloud".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "cloud"));
+}
+
+#[test]
+fn paste_last_uses_cloud_after_restart() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "previous session".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "previous session"));
+}
+
+#[test]
+fn paste_last_rechecks_dictation_after_restart() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((
+        Uuid::now_v7(),
+        "an unrelated answer invented by the model".into(),
+    )));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "Hello"));
+}
+
+#[test]
+fn paste_last_strips_cloud_wrapper() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "<text>clean</text>".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "clean"));
+}
+
+#[test]
+fn custom_shortcut_and_audio_preference_are_loaded() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("settings.json"),r#"{"hotkeys":{"dictate":"Alt+D","edit":"Alt+E"},"presets":[],"capture":{"save_audio":false}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"hotkeys":{"dictate":"Alt+D"},"capture":{"save_audio":false}}"#,
+    )
+    .unwrap();
     let rig = Rig::start(dir);
     assert_eq!(rig.engine.settings().unwrap().hotkeys.dictate, "Alt+D");
     assert!(
@@ -514,21 +805,6 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
         rig.finish();
     }
     assert_eq!(rig.fake.world().before, "Hello.Hello.");
-}
-
-#[test]
-fn g20_both_requests_use_luna_with_no_reasoning() {
-    let rig = Rig::new();
-    rig.dictate();
-    rig.fake.world().selection = "helo".into();
-    rig.press(Action::SpellCheck);
-    rig.finish();
-    let w = rig.fake.world();
-    assert_eq!(w.requests.len(), 2);
-    for request in &w.requests {
-        assert_eq!(request.body()["model"], "gpt-6-luna");
-        assert_eq!(request.body()["reasoning"]["effort"], "none");
-    }
 }
 
 #[test]
@@ -561,9 +837,21 @@ fn press_made_before_the_previous_run_finished_is_dropped() {
 }
 
 #[test]
+fn rejected_polish_preserves_speech() {
+    let rig = Rig::new();
+    rig.fake.world().answer =
+        "Here is a long, unrelated answer with new information from the model.".into();
+    let spoken = rig.fake.world().live.text.clone();
+    assert!(
+        matches!(rig.dictate(), UiEvent::Done {text,..} if text == crate::text::rules_cleanup(&spoken))
+    );
+    assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
+}
+
+#[test]
 fn failed_polish_still_delivers_the_spoken_words() {
     let rig = Rig::new();
-    rig.fake.world().model_failure = true;
+    rig.fake.world().model_error = Some(Error::Other);
     let spoken = rig.fake.world().live.text.clone();
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     let pasted = rig.fake.world().pastes[0].1.clone();
@@ -592,30 +880,33 @@ impl Rig {
 }
 
 #[test]
-fn a6_live_partial_and_failed_fallback_end_without_polish_or_paste() {
+fn only_live_failures_before_session_ready_replace_the_secret() {
+    for (ready, expected) in [(None, 2), (Some(10), 1)] {
+        let rig = Rig::new();
+        rig.fake.world().live.session_ready_ms = ready;
+        rig.fake.world().live.error = Some("disconnected".into());
+        assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+        rig.fake.world().live.error = None;
+        assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+        assert_eq!(rig.fake.world().secrets, expected);
+    }
+}
+
+#[test]
+fn live_failure_discards_partial_text_without_polish_or_paste() {
     let rig = Rig::new();
     rig.fake.world().live.error = Some("disconnected".into());
-    rig.fake.world().fallback.error = Some("offline".into());
     assert!(matches!(
         rig.dictate(),
-        UiEvent::Message { level: Level::Error, text } if text.ends_with("The audio was saved.")
+        UiEvent::Message { level: Level::Error, text } if text == "Transcription failed, so try again. The audio was saved."
     ));
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_eq!(rig.fake.world().pastes.len(), 0);
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["run"]["outcome"]["stage"], "fallback");
-}
-
-#[test]
-fn a6_successful_fallback_is_the_only_text_sent_to_polish() {
-    let rig = Rig::new();
-    rig.fake.world().live.error = Some("disconnected".into());
-    rig.fake.world().fallback.text = "complete sentence".into();
-    rig.dictate();
-    let w = rig.fake.world();
-    assert!(w.requests[0].input.contains("complete sentence"));
-    assert!(!w.requests[0].input.contains("hello world"));
+    assert_eq!(rows[0]["run"]["outcome"]["stage"], "transcription");
+    assert_eq!(rows[0]["schema"], 3);
+    assert_eq!(rows[0]["evidence"]["transcript"]["error"], "disconnected");
 }
 
 #[test]
@@ -630,7 +921,7 @@ fn a7_excluded_dictation_and_paste_last_never_read_or_log_the_field() {
     assert_eq!((w.reads, w.observed), (0, 0));
     assert_eq!(w.pastes.len(), 2);
     assert_eq!(w.pastes[0].1, "Hello, world!");
-    for data in [w.requests[0].input.clone(), json!(rig.runs()).to_string()] {
+    for data in [w.requests[0].to_string(), json!(rig.runs()).to_string()] {
         assert!(!data.contains("private-value") && !data.contains("sensitive-title"));
     }
 }
@@ -661,7 +952,6 @@ fn a7_recheck_exclusions_when_focus_changes_before_paste() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Block {
     Live,
-    Fallback,
     Model,
 }
 impl Fake {
@@ -706,9 +996,6 @@ fn blocked(stage: Block, action: Action) -> Rig {
     let rig = Rig::new();
     let (tx, rx) = mpsc::channel();
     rig.fake.world().blocked = Some((stage, tx));
-    if stage == Block::Fallback {
-        rig.fake.world().live.error = Some("failed".into());
-    }
     rig.fake.world().selection = "selected".into();
     rig.press(action);
     if action == Action::Dictate {
@@ -723,10 +1010,6 @@ fn blocked(stage: Block, action: Action) -> Rig {
 #[test]
 fn a8_cancel_live_transcription() {
     cancel(&blocked(Block::Live, Action::Dictate));
-}
-#[test]
-fn a8_cancel_fallback() {
-    cancel(&blocked(Block::Fallback, Action::Dictate));
 }
 #[test]
 fn a8_cancel_polishing() {
@@ -754,7 +1037,6 @@ fn a9_failed_audio_write_is_recorded_and_never_reported_saved() {
     std::fs::rename(&audio, rig.dir.path().join("empty")).unwrap();
     std::fs::write(audio, []).unwrap();
     rig.fake.world().live.error = Some("offline".into());
-    rig.fake.world().fallback.error = Some("offline".into());
     assert!(
         matches!(rig.dictate(),UiEvent::Message{text,..} if text.contains("could not be saved") && !text.contains("was saved"))
     );
@@ -768,7 +1050,6 @@ fn a9_disabled_audio_is_not_reported_saved() {
     settings.capture.save_audio = false;
     rig.engine.set_settings(settings).unwrap();
     rig.fake.world().live.error = Some("offline".into());
-    rig.fake.world().fallback.error = Some("offline".into());
     assert!(matches!(rig.dictate(),UiEvent::Message{text,..} if !text.contains("was saved")));
 }
 
@@ -790,7 +1071,7 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
 fn a11_headless_build_only_disables_the_native_microphone() {
     let native = Native {
         hotkeys: None,
-        client: duma_openai::responses::ResponsesClient::new().unwrap(),
+        client: Http::new("http://127.0.0.1", "fake").unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
     assert!(native.record(None, tx).is_err());
@@ -911,12 +1192,11 @@ fn commands_report_a_disconnected_engine() {
     drop(rx);
     let engine = Engine {
         events,
-        log: rig.engine.log,
+        ..rig.engine
     };
     assert!(engine.status().is_err());
     assert!(engine.settings().is_err());
     assert!(engine.set_settings(Settings::default()).is_err());
-    assert!(engine.set_api_key("fake").is_err());
 }
 
 #[test]
@@ -925,7 +1205,7 @@ fn accepted_command_reports_a_lost_reply() {
     let (events, mut rx) = unbounded_channel();
     let engine = Engine {
         events,
-        log: rig.engine.log,
+        ..rig.engine
     };
     let worker = std::thread::spawn(move || drop(rx.blocking_recv().unwrap()));
     assert!(

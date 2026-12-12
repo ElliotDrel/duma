@@ -13,6 +13,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_opener::OpenerExt;
 
 type CommandResult<T> = Result<T, String>;
 
@@ -39,12 +40,16 @@ fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult
 }
 
 #[tauri::command]
-async fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<&'static str> {
-    let engine = engine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || engine.set_api_key(&key))
+async fn sign_in(app: AppHandle, engine: State<'_, Engine>) -> CommandResult<()> {
+    engine
+        .sign_in(|url| app.opener().open_url(url, None::<&str>).map_err(Into::into))
         .await
-        .map_err(err)?
         .map_err(err)
+}
+
+#[tauri::command]
+async fn sign_out(engine: State<'_, Engine>) -> CommandResult<()> {
+    engine.sign_out().await.map_err(err)
 }
 
 #[tauri::command]
@@ -188,7 +193,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     }
     if needs_mic
         || audio::access_denied()
-        || status.api_key.is_none()
+        || !status.signed_in
         || !status.accessibility_trusted
         || !status.listener_running
         || !status.shortcut_errors.is_empty()
@@ -267,7 +272,8 @@ pub fn run() -> tauri::Result<()> {
             status,
             get_settings,
             save_settings,
-            set_api_key,
+            sign_in,
+            sign_out,
             request_accessibility,
             input_devices,
             test_microphone,

@@ -1,0 +1,597 @@
+//! Supabase Auth, the two edge functions and the user's latest run.
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::Url;
+use ring::{
+    digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, oneshot, watch};
+
+use crate::{config, secrets};
+
+pub(crate) const SIGN_IN: &str = "Sign in to Duma in Settings first.";
+const EXCHANGE: &str = "/auth/v1/token?grant_type=pkce";
+const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
+const LOGOUT: &str = "/auth/v1/logout?scope=local";
+const TOKEN: &str = "/functions/v1/token";
+const POLISH: &str = "/functions/v1/polish";
+const NEWEST: &str =
+    "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
+const MARGIN: i64 = 60;
+
+fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SignIn {
+    cancel: Mutex<Option<oneshot::Sender<()>>>,
+    port: Mutex<()>,
+}
+
+impl SignIn {
+    pub(crate) async fn google(
+        &self,
+        address: &str,
+        open: impl FnOnce(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let (cancel, cancelled) = oneshot::channel();
+        // Dropping the previous sender cancels its wait. Let its listener drop before binding.
+        *self.cancel.lock().await = Some(cancel);
+        let _port = self.port.lock().await;
+        tokio::select! {
+            biased;
+            _ = cancelled => Ok(None),
+            result = authorize(address, open) => result.map(Some),
+        }
+    }
+}
+
+async fn authorize(
+    address: &str,
+    open: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<(String, String)> {
+    let mut bytes = [0; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Couldn’t start sign-in."))?;
+    let verifier = URL_SAFE_NO_PAD.encode(bytes);
+    let url = format!(
+        "{}/auth/v1/authorize?provider=google&redirect_to=http://{address}/callback&code_challenge={}&code_challenge_method=s256",
+        config::URL,
+        challenge(&verifier)
+    );
+    let listener = bind(address).await?;
+    open(&url).context("Couldn’t open your browser. Try signing in again.")?;
+    Ok((receive(listener, Duration::from_mins(5)).await?, verifier))
+}
+
+async fn receive(listener: TcpListener, timeout: Duration) -> anyhow::Result<String> {
+    tokio::time::timeout(timeout, callback(listener))
+        .await
+        .context("Sign-in timed out. Try again.")?
+}
+
+async fn bind(address: &str) -> anyhow::Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AddrInUse => anyhow::anyhow!(
+                "Sign-in port 53682 is busy. Close the other sign-in window and try again."
+            ),
+            _ => anyhow::anyhow!("Duma couldn’t open the sign-in port. Try again."),
+        })
+}
+
+async fn callback(listener: TcpListener) -> anyhow::Result<String> {
+    let (mut stream, _) = listener.accept().await?;
+    let mut request = String::new();
+    BufReader::new((&mut stream).take(8192))
+        .read_line(&mut request)
+        .await?;
+    let code = request
+        .strip_prefix("GET /callback?")
+        .and_then(|s| s.split_once(' '))
+        .and_then(|(query, _)| Url::parse(&format!("http://127.0.0.1/?{query}")).ok())
+        .and_then(|url| {
+            url.query_pairs()
+                .find(|(k, _)| k == "code")
+                .map(|(_, v)| v.into_owned())
+        })
+        .filter(|s| !s.is_empty());
+    let message = if code.is_some() {
+        "Return to Duma to check whether sign-in succeeded."
+    } else {
+        "Sign-in failed. Please try again in Duma."
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n{message}"
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    code.context("Google sign-in didn’t finish. Try again.")
+}
+
+// Neither server error bodies nor transport diagnostics belong in logs or the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    SignedOut,
+    Unauthorized,
+    Rejected,
+    Limited,
+    Timeout,
+    Offline,
+    Store,
+    Other,
+}
+impl Error {
+    pub(crate) fn message(self, fallback: &'static str) -> &'static str {
+        match self {
+            Self::SignedOut => SIGN_IN,
+            Self::Unauthorized => "Sign in again in Settings.",
+            Self::Limited => "Duma hit a usage limit. Try again later.",
+            Self::Timeout => "Duma timed out, so try again.",
+            Self::Offline => "Check your internet connection and try again.",
+            Self::Store => "Duma couldn’t access your system credential store.",
+            Self::Rejected | Self::Other => fallback,
+        }
+    }
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Offline
+        } else {
+            Self::Other
+        }
+    }
+}
+
+pub(crate) trait Backend: Clone + Send + Sync + 'static {
+    fn load(&self) -> Result<Option<String>, Error>;
+    fn save(&self, token: Option<&str>) -> Result<(), Error>;
+    fn send(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> impl Future<Output = Result<Value, Error>> + Send;
+}
+
+#[derive(Clone)]
+pub(crate) struct Http {
+    client: reqwest::Client,
+    url: String,
+    key: String,
+}
+
+impl Http {
+    pub(crate) fn new(url: &str, key: &str) -> reqwest::Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(35))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            url: url.trim_end_matches('/').into(),
+            key: key.into(),
+        })
+    }
+}
+
+impl Backend for Http {
+    fn load(&self) -> Result<Option<String>, Error> {
+        secrets::load().map_err(|_| Error::Store)
+    }
+
+    fn save(&self, token: Option<&str>) -> Result<(), Error> {
+        secrets::save(token).map_err(|_| Error::Store)
+    }
+
+    async fn send(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        let url = format!("{}{path}", self.url);
+        let mut request = if path == NEWEST {
+            self.client.get(url)
+        } else {
+            self.client.post(url)
+        };
+        if let Some(token) = bearer {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.header("apikey", &self.key).send().await?;
+        if !response.status().is_success() {
+            return Err(match response.status().as_u16() {
+                401 => Error::Unauthorized,
+                400 | 403 | 422 => Error::Rejected,
+                429 => Error::Limited,
+                408 | 504 => Error::Timeout,
+                _ => Error::Other,
+            });
+        }
+        if path == LOGOUT {
+            return Ok(Value::Null);
+        }
+        Ok(response.json().await?)
+    }
+}
+
+#[derive(Deserialize)]
+struct Auth {
+    access_token: String,
+    refresh_token: String,
+    expires_in: i64,
+    user: User,
+}
+#[derive(Deserialize)]
+struct User {
+    email: String,
+}
+#[derive(Deserialize)]
+struct Token {
+    value: String,
+    expires_at: i64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Polished {
+    pub text: String,
+    pub model: String,
+}
+
+fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+#[derive(Default)]
+struct Cache {
+    refresh: Option<String>,
+    access: Option<Token>,
+    secret: Option<Token>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Account {
+    pub signed_in: bool,
+    pub email: Option<String>,
+}
+
+pub(crate) struct Session {
+    // Status must stay responsive while a token request is in flight.
+    account: watch::Sender<Account>,
+    cache: Mutex<Cache>,
+}
+impl Session {
+    pub(crate) fn new(refresh: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            account: watch::Sender::new(Account {
+                signed_in: refresh.is_some(),
+                email: None,
+            }),
+            cache: Mutex::new(Cache {
+                refresh,
+                ..Cache::default()
+            }),
+        })
+    }
+
+    pub(crate) fn account(&self) -> Account {
+        self.account.borrow().clone()
+    }
+
+    fn clear(&self, backend: &impl Backend, cache: &mut Cache) -> Result<(), Error> {
+        *cache = Cache::default();
+        self.account.send_replace(Account::default());
+        backend.save(None)
+    }
+
+    fn install(
+        &self,
+        backend: &impl Backend,
+        cache: &mut Cache,
+        response: Value,
+    ) -> Result<String, Error> {
+        let auth: Auth = serde_json::from_value(response).map_err(|_| Error::Other)?;
+        backend.save(Some(&auth.refresh_token))?;
+        cache.refresh = Some(auth.refresh_token);
+        self.account.send_replace(Account {
+            signed_in: true,
+            email: Some(auth.user.email),
+        });
+        cache.access = Some(Token {
+            value: auth.access_token.clone(),
+            expires_at: now() + auth.expires_in,
+        });
+        Ok(auth.access_token)
+    }
+
+    pub(crate) async fn sign_in(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+        code: String,
+        verifier: String,
+    ) -> Result<(), Error> {
+        let body = json!({"auth_code":code, "code_verifier":verifier});
+        let mut cache = self.cache.lock().await;
+        let response = backend.send(EXCHANGE, None, Some(body)).await?;
+        cache.secret = None;
+        self.install(backend, &mut cache, response)?;
+        self.prefetch(backend);
+        Ok(())
+    }
+
+    async fn access(&self, backend: &impl Backend, cache: &mut Cache) -> Result<String, Error> {
+        if let Some(token) = &cache.access
+            && token.expires_at > now() + MARGIN
+        {
+            return Ok(token.value.clone());
+        }
+        let token = cache.refresh.as_deref().ok_or(Error::SignedOut)?;
+        let body = json!({"refresh_token":token});
+        match backend.send(REFRESH, None, Some(body)).await {
+            Ok(auth) => self.install(backend, cache, auth),
+            Err(Error::Rejected | Error::Unauthorized) => {
+                self.clear(backend, cache)?;
+                Err(Error::Unauthorized)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn sign_out(&self, backend: &impl Backend) -> Result<(), Error> {
+        let mut cache = self.cache.lock().await;
+        let access = self.access(backend, &mut cache).await;
+        self.clear(backend, &mut cache)?;
+        if let Ok(token) = access {
+            backend.send(LOGOUT, Some(&token), None).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prefetch(self: &Arc<Self>, backend: &impl Backend) {
+        let session = Arc::clone(self);
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            let _ = session.secret(&backend).await;
+        });
+    }
+
+    // A cancelled run must still finish saving a rotated refresh token. Serialize
+    // prefetch and key-down so they never spend the same refresh token twice.
+    async fn credential(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+        kind: Credential,
+    ) -> Result<String, Error> {
+        let session = Arc::clone(self);
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            let mut cache = session.cache.lock().await;
+            if kind == Credential::Realtime
+                && let Some(token) = &cache.secret
+                && token.expires_at > now() + MARGIN
+            {
+                return Ok(token.value.clone());
+            }
+            let access = session.access(&backend, &mut cache).await?;
+            if kind == Credential::Access {
+                return Ok(access);
+            }
+            let response = backend
+                .send(TOKEN, Some(&access), None)
+                .await
+                .inspect_err(|error| {
+                    if *error == Error::Unauthorized {
+                        cache.access = None;
+                    }
+                })?;
+            let secret: Token = serde_json::from_value(response).map_err(|_| Error::Other)?;
+            let value = secret.value.clone();
+            cache.secret = Some(secret);
+            Ok(value)
+        })
+        .await
+        .map_err(|_| Error::Other)?
+    }
+
+    pub(crate) async fn secret(self: &Arc<Self>, backend: &impl Backend) -> Result<String, Error> {
+        self.credential(backend, Credential::Realtime).await
+    }
+
+    pub(crate) async fn forget_secret(&self) {
+        self.cache.lock().await.secret = None;
+    }
+
+    async fn request(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        let access = self.credential(backend, Credential::Access).await?;
+        let result = backend.send(path, Some(&access), body).await;
+        if matches!(result, Err(Error::Unauthorized)) {
+            self.cache.lock().await.access = None;
+        }
+        result
+    }
+
+    pub(crate) async fn polish(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+        body: Value,
+    ) -> Result<Polished, Error> {
+        let response = self.request(backend, POLISH, Some(body)).await?;
+        serde_json::from_value(response).map_err(|_| Error::Other)
+    }
+
+    pub(crate) async fn newest(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+    ) -> Result<Option<(uuid::Uuid, String)>, Error> {
+        let rows = self.request(backend, NEWEST, None).await?;
+        let Some(output) = rows[0]["output"].as_str() else {
+            return Ok(None);
+        };
+        let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
+            .map_err(|_| Error::Other)?;
+        let mut text = crate::text::strip_wrapping(output);
+        // The server saves model output before the originating client validates it.
+        if rows[0]["mode"] == "dictate" {
+            let spoken = rows[0]["input"].as_str().ok_or(Error::Other)?;
+            if crate::text::dictation_guard(spoken, &text).is_err() {
+                text = crate::text::rules_cleanup(spoken);
+            }
+        }
+        Ok((!text.trim().is_empty()).then_some((id, text)))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Credential {
+    Access,
+    Realtime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn pkce_matches_rfc_7636_appendix_b() {
+        assert_eq!(
+            challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_sign_in_rebinds_while_the_first_attempt_is_waiting() {
+        let address = bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let sign_in = SignIn::default();
+        let (opened, waiting) = oneshot::channel();
+        let first = sign_in.google(&address, |_| {
+            opened.send(()).unwrap();
+            Ok(())
+        });
+        let retry = async {
+            waiting.await.unwrap();
+            let (opened, waiting) = oneshot::channel();
+            let second = sign_in.google(&address, |_| {
+                opened.send(()).unwrap();
+                Ok(())
+            });
+            let browser = async {
+                waiting.await.unwrap();
+                let mut socket = TcpStream::connect(&address).await.unwrap();
+                socket
+                    .write_all(b"GET /callback?code=retry HTTP/1.1\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(second, browser).0
+        };
+        let (first, second) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(first, retry) })
+                .await
+                .unwrap();
+        assert!(first.unwrap().is_none());
+        assert_eq!(second.unwrap().unwrap().0, "retry");
+    }
+
+    #[tokio::test]
+    async fn callback_accepts_one_code_and_handles_denial() {
+        for (query, success) in [("code=a%2Bb", true), ("error=access_denied", false)] {
+            let listener = bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let browser = async {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+                socket.write_all(request.as_bytes()).await.unwrap();
+                let mut page = String::new();
+                socket.read_to_string(&mut page).await.unwrap();
+                page
+            };
+            let (code, page) = tokio::join!(receive(listener, Duration::from_secs(2)), browser);
+            assert_eq!(
+                page.contains("Return to Duma to check whether sign-in succeeded."),
+                success
+            );
+            assert_eq!(code.ok().as_deref(), success.then_some("a+b"));
+            assert!(!page.contains(query));
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_port_and_timeout_explain_what_happened() {
+        let listener = bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        assert!(
+            bind(&address)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("busy")
+        );
+        assert!(
+            receive(listener, Duration::from_millis(1))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        assert!(bind(&address).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a deployed Supabase project and a disposable test session"]
+    async fn hosted_backend() {
+        let url = std::env::var("DUMA_TEST_SUPABASE_URL").expect("set DUMA_TEST_SUPABASE_URL");
+        let key = std::env::var("DUMA_TEST_SUPABASE_KEY").expect("set DUMA_TEST_SUPABASE_KEY");
+        let refresh =
+            std::env::var("DUMA_TEST_REFRESH_TOKEN").expect("set DUMA_TEST_REFRESH_TOKEN");
+        duma_openai::install_crypto_provider();
+        let http = Http::new(&url, &key).unwrap();
+        // Use the test session only. Never rotate the desktop credential.
+        let auth: Auth = serde_json::from_value(
+            http.send(REFRESH, None, Some(json!({"refresh_token":refresh})))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let access = Some(auth.access_token.as_str());
+        let token: Token =
+            serde_json::from_value(http.send(TOKEN, access, None).await.unwrap()).unwrap();
+        assert!(token.expires_at > now() && !token.value.is_empty());
+        let body = json!({"run_id":uuid::Uuid::now_v7(),"mode":"dictate","text":"hello world","context":{}});
+        let result: Polished =
+            serde_json::from_value(http.send(POLISH, access, Some(body)).await.unwrap()).unwrap();
+        assert!(!result.text.is_empty() && !result.model.is_empty());
+        let rows = http.send(NEWEST, access, None).await.unwrap();
+        assert_eq!(rows[0]["output"], result.text);
+    }
+}

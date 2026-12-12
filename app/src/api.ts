@@ -12,7 +12,8 @@ export type Settings = {
 };
 
 export type Status = {
-  api_key: string | null;
+  signed_in: boolean;
+  email: string | null;
   settings_warning: string | null;
   accessibility_trusted: boolean;
   listener_running: boolean;
@@ -37,7 +38,8 @@ export const api = {
   status: () => invoke<Status>("status"),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  setApiKey: (key: string) => invoke<string>("set_api_key", { key }),
+  signIn: () => invoke<void>("sign_in"),
+  signOut: () => invoke<void>("sign_out"),
   setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),
   restart: () => invoke<void>("restart"),
   requestAccessibility: () => invoke<void>("request_accessibility"),
