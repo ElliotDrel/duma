@@ -125,10 +125,14 @@ impl Connection {
     /// Starts streaming. Deltas remain local to the session log.
     pub fn start(self) -> LiveSession {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (done_tx, done_rx) = oneshot::channel();
+        let (mut done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
             let mut record = self.record;
-            if let Err(error) = run(self.ws, rx, &mut record, self.started).await {
+            let result = tokio::select! {
+                _ = done_tx.closed() => return,
+                result = run(self.ws, rx, &mut record, self.started) => result,
+            };
+            if let Err(error) = result {
                 record.error.get_or_insert(error.to_string());
             }
             let _ = done_tx.send(record);

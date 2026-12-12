@@ -22,6 +22,7 @@ struct World {
     answer: String,
     model_failure: bool,
     backup_failure: bool,
+    blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
     fallback: FileTranscript,
 }
@@ -49,15 +50,18 @@ impl Microphone for Fake {
 impl Speech for Fake {
     async fn live(&self, _key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         assert_eq!(audio.recv().await, Some(vec![1, 2]));
+        self.pause(Block::Live).await;
         self.world().live.clone()
     }
     async fn fallback(&self, _key: &str, wav: Vec<u8>) -> FileTranscript {
         assert!(wav.starts_with(b"RIFF"));
+        self.pause(Block::Fallback).await;
         self.world().fallback.clone()
     }
 }
 impl Model for Fake {
     async fn complete(&self, _key: &str, request: &ResponseRequest) -> ResponseOutcome {
+        self.pause(Block::Model).await;
         let mut w = self.world();
         w.requests.push(request.clone());
         if let Some(app) = w.switch_to.take() {
@@ -475,4 +479,91 @@ fn a7_recheck_exclusions_when_focus_changes_before_paste() {
     let w = rig.fake.world();
     assert_eq!(w.pastes.len(), 1);
     assert_eq!((w.reads, w.observed), (1, 0));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Live,
+    Fallback,
+    Model,
+}
+impl Fake {
+    async fn pause(&self, stage: Block) {
+        let blocked = self.world().blocked.clone();
+        if let Some((target, entered)) = blocked
+            && stage == target
+        {
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn cancel(rig: &Rig) {
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
+    assert!(!rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
+}
+
+#[test]
+fn a8_save_while_recording_keeps_cancel_and_cancel_saves_wav() {
+    let rig = Rig::new();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.engine.set_settings(rig.engine.settings()).unwrap();
+    assert!(rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
+    cancel(&rig);
+    assert_eq!(
+        std::fs::read_dir(rig.dir.path().join("audio"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+fn blocked(stage: Block, action: Action) -> Rig {
+    let rig = Rig::new();
+    let (tx, rx) = mpsc::channel();
+    rig.fake.world().blocked = Some((stage, tx));
+    if stage == Block::Fallback {
+        rig.fake.world().live.error = Some("failed".into());
+    }
+    rig.fake.world().selection = "selected".into();
+    rig.press(action);
+    if action == Action::Dictate {
+        assert!(matches!(rig.next(), UiEvent::Listening));
+        rig.release();
+    }
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("stage never started");
+    rig
+}
+
+#[test]
+fn a8_cancel_live_transcription() {
+    cancel(&blocked(Block::Live, Action::Dictate));
+}
+#[test]
+fn a8_cancel_fallback() {
+    cancel(&blocked(Block::Fallback, Action::Dictate));
+}
+#[test]
+fn a8_cancel_polishing() {
+    cancel(&blocked(Block::Model, Action::Dictate));
+}
+#[test]
+fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
+    let rig = blocked(Block::Model, Action::SpellCheck);
+    let mut settings = rig.engine.settings();
+    settings.hotkeys.cancel = "Ctrl+K".into();
+    rig.engine.set_settings(settings).unwrap();
+    assert!(
+        rig.fake
+            .world()
+            .bindings
+            .contains(&("cancel".into(), "Ctrl+K".into()))
+    );
+    cancel(&rig);
 }

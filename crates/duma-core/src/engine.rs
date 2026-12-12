@@ -239,7 +239,7 @@ impl State {
         }
     }
 
-    fn command(&mut self, event: Event, ports: &impl Desktop) {
+    fn command(&mut self, event: Event, ports: &impl Desktop, mode: Mode) {
         match event {
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
@@ -259,7 +259,7 @@ impl State {
                     self.settings = settings;
                     self.log
                         .event("settings_changed", json!({"settings":self.settings}));
-                    self.bind(ports, Mode::Idle);
+                    self.bind(ports, mode);
                 });
                 let _ = reply.send(result);
             }
@@ -284,7 +284,7 @@ impl State {
         self.log.event("engine_started",json!({"data_dir":self.paths.root,"api_key_set":self.key.is_some(),"accessibility_trusted":ports.trusted(),"os":std::env::consts::OS,"arch":std::env::consts::ARCH}));
         while let Some(event) = rx.recv().await {
             let Event::Press(action, at) = event else {
-                self.command(event, &ports);
+                self.command(event, &ports, Mode::Idle);
                 continue;
             };
             if action == Action::Cancel {
@@ -301,25 +301,27 @@ impl State {
                 loop {
                     tokio::select! {
                         biased;
-                        event=rx.recv()=>match event {
-                            Some(Event::Press(Action::Cancel,_))=>{
-                                cancelled=true;
-                                if let Some(tx)=stop.take(){let _=tx.send(None);}
+                        event = rx.recv() => match event {
+                            Some(Event::Press(Action::Cancel, _)) => {
+                                cancelled = true;
+                                let Some(tx) = stop.take() else { break None };
+                                let _ = tx.send(None);
                             }
-                            Some(Event::Release(Action::Dictate,at))=>{
-                                if let Some(tx)=stop.take(){let _=tx.send(Some(at));}
+                            Some(Event::Release(Action::Dictate, at)) => {
+                                if let Some(tx) = stop.take() { let _ = tx.send(Some(at)); }
                             }
-                            Some(event)=>self.command(event,&ports),
-                            None=>return,
+                            Some(event) => self.command(event, &ports, Mode::Active),
+                            None => return,
                         },
-                        result=&mut work=> break result,
+                        result = &mut work => break Some(result),
                     }
                 }
             };
             let outcome = match result {
-                _ if cancelled => Outcome::Cancelled,
-                Ok(ready) => job.deliver(ready, &mut self),
-                Err(error) => job.failure(error),
+                None => Outcome::Cancelled,
+                Some(_) if cancelled => Outcome::Cancelled,
+                Some(Ok(ready)) => job.deliver(ready, &mut self),
+                Some(Err(error)) => job.failure(error),
             };
             self.bind(&ports, Mode::Idle);
             job.finish(action, outcome, &self.log);
