@@ -11,6 +11,7 @@ use duma_core::settings::Settings;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 
 type CommandResult<T> = Result<T, String>;
 
@@ -102,8 +103,17 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
             let _ = ui_handle.emit("duma://ui", &event);
         }
     });
-    let engine = Engine::start(Paths::for_channel(Channel::current()), ui, startup)
-        .map_err(|error| format!("starting engine: {error:#}"))?;
+    let paths = Paths::for_channel(Channel::current());
+    // The engine creates settings.json on first launch. Respect the OS setting thereafter.
+    if startup == Startup::Normal
+        && Channel::current() == Channel::Prod
+        && matches!(paths.settings().try_exists(), Ok(false))
+        && let Err(error) = app.autolaunch().enable()
+    {
+        log::error!("enabling launch at login failed: {error}");
+    }
+    let engine =
+        Engine::start(paths, ui, startup).map_err(|error| format!("starting engine: {error:#}"))?;
     let status = engine.status()?;
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
@@ -153,6 +163,9 @@ pub fn run() -> tauri::Result<()> {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }));
+        if Channel::current() == Channel::Prod {
+            builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+        }
     }
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());

@@ -1,3 +1,4 @@
+import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState } from "react";
 import { api, type Settings, type Status } from "./api";
@@ -134,6 +135,31 @@ function ApiKeyField({ onSaved }: { onSaved: () => void }) {
 
 // ---------------------------------------------------------------------------------------------
 
+function LoginToggle() {
+  const [enabled, setEnabled] = useState<boolean>();
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    void isEnabled().then(setEnabled).catch(() => setError(true));
+  }, []);
+  return (
+    <label className="check">
+      <input type="checkbox" checked={enabled ?? false} disabled={enabled === undefined}
+        onChange={async (event) => {
+          const next = event.target.checked;
+          try {
+            await (next ? enable() : disable());
+            setEnabled(next);
+            setError(false);
+          } catch {
+            setError(true);
+          }
+        }} />
+      Start Duma when I log in
+      {error && <span role="alert">Check your system login settings.</span>}
+    </label>
+  );
+}
+
 function lines(list: string[]) {
   return list.join("\n");
 }
@@ -190,6 +216,7 @@ function SettingsPage({
         ))}
       </div>
 
+      {status.channel === "prod" && <LoginToggle />}
       <h2>Data capture</h2>
       <div className="card">
         <label className="check">
