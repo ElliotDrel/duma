@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn log_macros_reach_the_event_log() {
+    fn a_log_record_becomes_a_diagnostic_event() {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
         log::Log::log(

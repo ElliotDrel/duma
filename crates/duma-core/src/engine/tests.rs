@@ -426,18 +426,20 @@ fn k1_user_key_round_trips_through_keychain_and_stays_out_of_logs_and_settings()
         rig.engine.status().unwrap().api_key.as_deref(),
         Some("••••")
     );
-    rig.engine.set_api_key("  fake-replacement  ").unwrap();
-    assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement"));
+    rig.engine
+        .set_api_key("  fake-replacement-key-0001  ")
+        .unwrap();
+    assert_eq!(rig.fake.key().as_deref(), Some("fake-replacement-key-0001"));
     assert_eq!(
         rig.engine.status().unwrap().api_key.as_deref(),
-        Some("••••")
+        Some("fak…0001")
     );
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     rig.engine.log.flush();
     let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
     for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
         let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-        for key in ["fake-credential", "fake-replacement"] {
+        for key in ["fake-credential", "fake-replacement-key-0001"] {
             assert!(!settings.contains(key) && !lines.contains(key));
         }
     }
