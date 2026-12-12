@@ -37,16 +37,9 @@ pub(super) enum Stage {
 #[derive(Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Run {
-    Dictate {
-        audio: Option<String>,
-        outcome: Outcome,
-    },
-    SpellCheck {
-        outcome: Outcome,
-    },
-    PasteLast {
-        outcome: Outcome,
-    },
+    Dictate { audio: Audio, outcome: Outcome },
+    SpellCheck { outcome: Outcome },
+    PasteLast { outcome: Outcome },
 }
 
 #[derive(Serialize)]
@@ -87,6 +80,14 @@ fn capture(desktop: &impl Desktop, settings: &Settings) -> Focus {
     focus
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Audio {
+    Skipped,
+    Saved(std::path::PathBuf),
+    Failed(String),
+}
+
 pub(super) enum Ready {
     Cursor(String),
     Selection(String, Box<Focus>),
@@ -105,7 +106,7 @@ pub(super) struct Job<P> {
     started_at: String,
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
-    audio: Option<String>,
+    audio: Audio,
     evidence: serde_json::Map<String, Value>,
 }
 
@@ -123,7 +124,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             started_at: now_rfc3339(),
             timings: BTreeMap::new(),
             stage: Stage::Key,
-            audio: None,
+            audio: Audio::Skipped,
             evidence: Default::default(),
         }
     }
@@ -161,6 +162,20 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
                 text: output_text.clone(),
                 ms: self.at.elapsed().as_millis(),
             },
+        };
+        let event = if matches!(self.audio, Audio::Failed(_)) {
+            let prefix = match event {
+                UiEvent::Message { text, .. } => text,
+                _ => String::new(),
+            };
+            UiEvent::Message {
+                level: Level::Warning,
+                text: format!("{prefix} The audio could not be saved.")
+                    .trim()
+                    .to_owned(),
+            }
+        } else {
+            event
         };
         let run = match action {
             Action::Dictate => Run::Dictate {
@@ -245,9 +260,10 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         self.evidence.insert("recording".into(), stats);
         if self.settings.capture.save_audio && !samples.is_empty() {
             let path = self.paths.audio().join(format!("{}.wav", self.id));
-            if std::fs::write(&path, wav_bytes(&samples)?).is_ok() {
-                self.audio = Some(path.display().to_string());
-            }
+            self.audio = match wav_bytes(&samples).and_then(|wav| Ok(std::fs::write(&path, wav)?)) {
+                Ok(()) => Audio::Saved(path),
+                Err(error) => Audio::Failed(error.to_string()),
+            };
         }
         let Some(at) = released else {
             bail!("cancelled")
@@ -279,7 +295,10 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         self.evidence.insert("transcript".into(), json!(record));
         if spoken.is_empty() {
             if record.error.is_some() {
-                bail!("Transcription failed; the audio was saved.");
+                bail!(match self.audio {
+                    Audio::Saved(_) => "Transcription failed. The audio was saved.",
+                    _ => "Transcription failed.",
+                });
             }
             bail!("Didn't catch anything.");
         }

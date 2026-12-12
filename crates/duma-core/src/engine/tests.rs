@@ -567,3 +567,28 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     );
     cancel(&rig);
 }
+
+#[test]
+fn a9_failed_audio_write_is_recorded_and_never_reported_saved() {
+    let rig = Rig::new();
+    let audio = rig.dir.path().join("audio");
+    std::fs::rename(&audio, rig.dir.path().join("empty")).unwrap();
+    std::fs::write(audio, []).unwrap();
+    rig.fake.world().live.error = Some("offline".into());
+    rig.fake.world().fallback.error = Some("offline".into());
+    assert!(
+        matches!(rig.dictate(),UiEvent::Message{text,..} if text.contains("could not be saved") && !text.contains("was saved"))
+    );
+    assert!(rig.runs()[0]["run"]["audio"]["failed"].is_string());
+}
+
+#[test]
+fn a9_disabled_audio_is_not_reported_saved() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings();
+    settings.capture.save_audio = false;
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().live.error = Some("offline".into());
+    rig.fake.world().fallback.error = Some("offline".into());
+    assert!(matches!(rig.dictate(),UiEvent::Message{text,..} if !text.contains("was saved")));
+}
