@@ -3,7 +3,20 @@
 
 /// Strips wrappers models sometimes add: a "Here is…:" preamble line and quotes the input did not have.
 pub fn strip_wrapping(output: &str, input: &str) -> String {
-    let mut text = output.trim().to_string();
+    let output = output.trim();
+    if let Some(inner) = output
+        .strip_prefix("<text>")
+        .and_then(|s| s.strip_suffix("</text>"))
+        && !inner.contains("</text>")
+    {
+        return inner
+            .strip_prefix("\r\n")
+            .and_then(|s| s.strip_suffix("\r\n"))
+            .or_else(|| inner.strip_prefix('\n').and_then(|s| s.strip_suffix('\n')))
+            .unwrap_or(inner)
+            .to_owned();
+    }
+    let mut text = output.to_string();
     if let Some((first, rest)) = text.split_once('\n') {
         let lower = first.trim().to_lowercase();
         let preamble = [

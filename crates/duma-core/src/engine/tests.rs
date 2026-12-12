@@ -328,3 +328,24 @@ fn old_settings_json_is_applied_by_engine() {
         0
     );
 }
+
+#[test]
+fn g18_wrapper_never_reaches_selection_or_paste_last() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "helo".into();
+    rig.fake.world().answer = "<text>\nHello.\n</text>".into();
+    for action in [Action::SpellCheck, Action::PasteLast] {
+        rig.press(action);
+        rig.finish();
+    }
+    assert_eq!(rig.fake.world().before, "Hello.Hello.");
+    assert_eq!(crate::text::strip_wrapping("<text>Hi</text>", "hi"), "Hi");
+    for s in [
+        "<text>Hi",
+        "Hi</text>",
+        "a<text>Hi</text>",
+        "<text>a</text><text>b</text>",
+    ] {
+        assert_eq!(crate::text::strip_wrapping(s, "hi"), s);
+    }
+}
