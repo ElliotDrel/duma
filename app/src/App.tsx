@@ -1,8 +1,8 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { useCallback, useEffect, useState } from "react";
-import { Shortcut } from "./Shortcut";
-import { api, type Settings, type Status } from "./api";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { api, type Settings } from "./api";
+import { labels, Shortcut } from "./Shortcut";
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
   const [value, setValue] = useState<T | null>(null);
@@ -27,82 +27,209 @@ function useLoad<T>(name: string, request: () => Promise<T>) {
 
 export function App() {
   const { value: status, load: refresh, retry: statusRetry } = useLoad("status", api.status);
-  const { value: settings, setValue: setSettings, retry: settingsRetry } = useLoad("settings", api.settings);
+  const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
+  const { value: inputs, load: list, retry: inputRetry } = useLoad("microphones", api.inputDevices);
+  const [changing, setChanging] = useState(false);
   const [keyMessage, setKeyMessage] = useState("");
-  const [toast, setToast] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [micError, setMicError] = useState("");
+  const [notice, setNotice] = useState("");
+  const timeout = useRef<number>(undefined);
+  const writes = useRef(Promise.resolve());
 
   useEffect(() => {
+    const onFocus = () => { void refresh(); void list(); };
     const timer = window.setInterval(() => {
       if (document.hasFocus() && !statusRetry) void refresh();
     }, 2000);
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener("focus", refresh);
+      window.removeEventListener("focus", onFocus);
     };
-  }, [refresh, statusRetry]);
+  }, [refresh, list, statusRetry]);
 
-  const save = async (next: Settings) => {
-    try {
-      await api.saveSettings(next);
-      setSettings(next);
-      void refresh();
-      setToast("Saved");
-    } catch (error) {
-      setToast(String(error));
-    }
-    setTimeout(() => setToast(null), 2200);
-  };
+  function saved() {
+    clearTimeout(timeout.current);
+    setNotice("Saved");
+    timeout.current = window.setTimeout(() => setNotice(""), 1800);
+  }
+
+  // Keep blur and click saves in order even when the first write is still pending.
+  function save(next: Settings) {
+    setValue(next);
+    writes.current = writes.current.then(async () => {
+      try {
+        await api.saveSettings(next);
+        saved();
+        void refresh();
+      } catch (error) {
+        clearTimeout(timeout.current);
+        setNotice(`Couldn’t save settings. ${error}`);
+        await reload();
+      }
+    });
+  }
 
   const retry = (statusRetry || settingsRetry) && <>{statusRetry}{settingsRetry}</>;
   if (!status || !settings) return <main>{retry || "Loading…"}</main>;
-  function keySaved(message: string) {
-    setKeyMessage(message);
-    void refresh();
-  }
-  const needsSetup = !status.api_key || !status.accessibility_trusted || !status.listener_running || status.shortcut_errors.length > 0;
+
+  const { microphone, tested_microphone, capture, hotkeys } = settings;
+  const [devices, denied] = inputs ?? [[], false];
+  const selected = devices.find((d) => microphone ? d.id === microphone : d.is_default);
+  const micReady = !denied && !!selected && selected.id === tested_microphone && !micError;
+  const shortcutsReady = status.listener_running && !status.shortcut_errors.length;
+  const setup = !status.api_key || !micReady || !status.accessibility_trusted || !shortcutsReady;
+
+  const key = (
+    <div>
+      {status.api_key && (
+        <div className="row">
+          <span>{status.api_key}</span>
+          <button onClick={() => setChanging(!changing)}>{changing ? "Cancel" : "Change"}</button>
+        </div>
+      )}
+      {(!status.api_key || changing) && (
+        <ApiKeyField onSaved={(message) => {
+          setKeyMessage(message);
+          setChanging(false);
+          void refresh();
+        }} />
+      )}
+      {keyMessage && <small role="status">{keyMessage}</small>}
+    </div>
+  );
+
+  const mic = (
+    <div>
+      <div className="row">
+        <select aria-label="Microphone" value={microphone ?? ""} onFocus={list}
+          onChange={(event) => {
+            setMicError("");
+            save({ ...settings, microphone: event.target.value || null, tested_microphone: null });
+          }}>
+          <option value="">System default</option>
+          {microphone && !selected && <option value={microphone}>Unavailable</option>}
+          {devices.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        <button disabled={testing || status.busy} onClick={async () => {
+          setTesting(true);
+          setMicError("");
+          try {
+            const device = await api.testMicrophone(microphone);
+            save({ ...settings, tested_microphone: device.id });
+            void list();
+          } catch (error) {
+            setMicError(String(error));
+          } finally {
+            setTesting(false);
+          }
+        }}>{testing ? "Testing…" : "Test microphone"}</button>
+      </div>
+      {inputRetry}
+      {micReady && <small role="status">Microphone works · {selected.name}</small>}
+      {(micError || denied) && <small className="error" role="alert">{micError || "Allow microphone access in system privacy settings."}</small>}
+    </div>
+  );
 
   return (
-    <div className="shell">
-      <aside className="nav">
-        <div className="brand">
-          Duma{status.channel === "dev" && <span className="badge">dev</span>}
-        </div>
-        <div className="nav-foot">v{status.version}</div>
-      </aside>
-      <main>
-        {retry}
-        {needsSetup && <Setup status={status} onChange={keySaved} />}
-        <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={keySaved} />
-        <p role="status">{keyMessage}</p>
-      </main>
-      {toast && <div className="toast">{toast}</div>}
+    <main>
+      <header className="row">
+        <h1>Settings{status.channel === "dev" && <span className="badge">dev</span>}</h1>
+        <small role="status">{notice}</small>
+      </header>
+      {retry}
+      {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
+      <fieldset disabled={testing}>
+        {setup && <h2>Finish setting up</h2>}
+        <section className={setup ? "card setup" : "card"}>
+          <Step title="OpenAI key" done={setup ? !!status.api_key : undefined}>{key}</Step>
+          <Step title="Microphone" done={setup ? micReady : undefined}>{mic}</Step>
+          {setup && <>
+            <Step title="Accessibility" done={status.accessibility_trusted}>
+              {!status.accessibility_trusted && <>
+                <small>Allow Duma to read the selected text and paste at your cursor.</small>
+                <button onClick={api.requestAccessibility}>Open Accessibility settings</button>
+              </>}
+            </Step>
+            <Step title="Shortcuts" done={shortcutsReady}>
+              {!status.listener_running && <>
+                <small>Shortcuts are off. Restart after granting Accessibility access.</small>
+                <button disabled={status.busy} onClick={api.restart}>Restart Duma</button>
+              </>}
+              {status.shortcut_errors.map(([name, reason]) =>
+                <small className="error" key={name}>{labels[name]} · {reason}</small>)}
+            </Step>
+          </>}
+        </section>
+
+        <h2>Shortcuts</h2>
+        <section className="card">
+          {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((action) => (
+            <Shortcut key={action} action={action} value={hotkeys[action]}
+              error={status.shortcut_errors.find(([name]) => name === action)?.[1]}
+              save={(value) => save({ ...settings, hotkeys: { ...hotkeys, [action]: value } })} />
+          ))}
+        </section>
+
+        <h2>Preferences</h2>
+        <section className="card">
+          {status.channel === "prod" && <LoginToggle onSaved={saved} />}
+          <label className="check">
+            <input type="checkbox" checked={capture.save_audio}
+              onChange={(event) => save({ ...settings, capture: { ...capture, save_audio: event.target.checked } })} />
+            Keep the audio of every dictation
+          </label>
+          <label>
+            Never read text in these apps (one per line)
+            <textarea rows={2} defaultValue={capture.excluded_apps.join("\n")}
+              onBlur={(event) => {
+                const apps = event.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+                if (apps.join("\n") !== capture.excluded_apps.join("\n")) {
+                  save({ ...settings, capture: { ...capture, excluded_apps: apps } });
+                }
+              }} />
+          </label>
+        </section>
+      </fieldset>
+      <footer className="row">
+        <button onClick={() => void openPath(status.logs_dir)}>Open logs</button>
+        <button onClick={() => void openPath(status.data_dir)}>Open data folder</button>
+        <small>Duma v{status.version}</small>
+      </footer>
+    </main>
+  );
+}
+
+function Step({ title, done, children }: { title: string; done?: boolean; children: ReactNode }) {
+  return (
+    <div className="step">
+      <strong>{done !== undefined && <span aria-label={done ? "Done" : "Required"}>{done ? "✓" : "○"} </span>}{title}</strong>
+      {children}
     </div>
   );
 }
 
-function Setup({ status, onChange }: { status: Status; onChange: (message: string) => void }) {
-  return (
-    <section className="setup">
-      <h2>Finish setting up</h2>
-      {!status.listener_running && <button onClick={() => void api.restart()}>Restart Duma</button>}
-      {status.shortcut_errors.map(([name, reason]) => <p key={name}>{name} · {reason}</p>)}
-      {!status.api_key && (
-        <div className="step">
-          <p>Add your OpenAI API key. It is stored in your system keychain, never in files or logs.</p>
-          <ApiKeyField onSaved={onChange} />
-        </div>
-      )}
-      {!status.accessibility_trusted && (
-        <div className="step">
-          <p>
-            Grant Accessibility access so Duma can read the field you're typing in and paste into it. After enabling
-            Duma in System Settings, return here.
-          </p>
-          <button onClick={() => void api.requestAccessibility()}>Open Accessibility settings</button>
-        </div>
-      )}
-    </section>
+function LoginToggle({ onSaved }: { onSaved: () => void }) {
+  const { value, setValue, retry } = useLoad("login setting", isEnabled);
+  const [error, setError] = useState(false);
+  return retry || (
+    <label className="check">
+      <input type="checkbox" checked={value ?? false} disabled={value === null}
+        onChange={async (event) => {
+          const next = event.target.checked;
+          try {
+            await (next ? enable() : disable());
+            setValue(next);
+            setError(false);
+            onSaved();
+          } catch {
+            setError(true);
+          }
+        }} />
+      Start Duma when I log in
+      {error && <span role="alert">Check your system login settings.</span>}
+    </label>
   );
 }
 
@@ -145,141 +272,3 @@ function ApiKeyField({ onSaved }: { onSaved: (message: string) => void }) {
   );
 }
 
-// ---------------------------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------------------------
-
-function Microphone({ value, save }: { value: string | null; save: (id: string | null) => void }) {
-  const { value: devices, load, retry } = useLoad("microphones", api.inputDevices);
-  useEffect(() => {
-    window.addEventListener("focus", load);
-    return () => window.removeEventListener("focus", load);
-  }, [load]);
-  return (
-    <div>
-      <label className="row">
-        Microphone
-        <select value={value ?? ""} onFocus={load} onChange={(event) => save(event.target.value || null)}>
-          <option value="">System default</option>
-          {value && !devices?.some((device) => device.id === value) && <option value={value}>Unavailable</option>}
-          {devices?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-        </select>
-      </label>
-      {retry}
-    </div>
-  );
-}
-
-function LoginToggle() {
-  const [enabled, setEnabled] = useState<boolean>();
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    void isEnabled().then(setEnabled).catch(() => setError(true));
-  }, []);
-  return (
-    <label className="check">
-      <input type="checkbox" checked={enabled ?? false} disabled={enabled === undefined}
-        onChange={async (event) => {
-          const next = event.target.checked;
-          try {
-            await (next ? enable() : disable());
-            setEnabled(next);
-            setError(false);
-          } catch {
-            setError(true);
-          }
-        }} />
-      Start Duma when I log in
-      {error && <span role="alert">Check your system login settings.</span>}
-    </label>
-  );
-}
-
-function lines(list: string[]) {
-  return list.join("\n");
-}
-function parseLines(text: string) {
-  return text
-    .split(/[\n,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function SettingsPage({
-  settings,
-  status,
-  onSave,
-  onKeySaved,
-}: {
-  settings: Settings;
-  status: Status;
-  onSave: (s: Settings) => Promise<void>;
-  onKeySaved: (message: string) => void;
-}) {
-  const [changing, setChanging] = useState(false);
-  const [draft, setDraft] = useState<Settings>(settings);
-  const [excluded, setExcluded] = useState(lines(settings.capture.excluded_apps));
-  useEffect(() => {
-    setDraft(settings);
-    setExcluded(lines(settings.capture.excluded_apps));
-  }, [settings]);
-
-  const set = <K extends keyof Settings>(key: K, value: Settings[K]) => setDraft({ ...draft, [key]: value });
-  const merged: Settings = {
-    ...draft,
-    capture: { ...draft.capture, excluded_apps: parseLines(excluded) },
-  };
-  const dirty = JSON.stringify(merged) !== JSON.stringify(settings);
-
-  return (
-    <section className="page">
-      <h1>Settings</h1>
-      {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
-
-      {status.api_key && <div className="card">
-        <div className="row">
-          OpenAI key · {status.api_key}
-          <button onClick={() => setChanging(!changing)}>{changing ? "Cancel" : "Change"}</button>
-        </div>
-        {changing && <ApiKeyField onSaved={(message) => { setChanging(false); onKeySaved(message); }} />}
-      </div>}
-
-      <Microphone value={settings.microphone} save={(microphone) => void onSave({ ...settings, microphone })} />
-      <h2>Shortcuts</h2>
-      <div className="card grid2">
-        {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((k) => (
-          <Shortcut key={k} action={k} value={settings.hotkeys[k]}
-            error={status.shortcut_errors.find(([name]) => name === k)?.[1]}
-            save={(value) => void onSave({ ...settings, hotkeys: { ...settings.hotkeys, [k]: value } })} />
-        ))}
-      </div>
-
-      {status.channel === "prod" && <LoginToggle />}
-      <h2>Data capture</h2>
-      <div className="card">
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={draft.capture.save_audio}
-            onChange={(e) => set("capture", { ...draft.capture, save_audio: e.target.checked })}
-          />
-          Keep the audio of every dictation
-        </label>
-        <label>
-          Never read text in these apps (one per line)
-          <textarea rows={3} value={excluded} onChange={(e) => setExcluded(e.target.value)} />
-        </label>
-        <div className="row">
-          <button onClick={() => void openPath(status.logs_dir)}>Open logs</button>
-          <button onClick={() => void openPath(status.data_dir)}>Open data folder</button>
-        </div>
-      </div>
-
-      <div className="savebar">
-        <button className="primary" disabled={!dirty} onClick={() => void onSave(merged)}>
-          Save settings
-        </button>
-      </div>
-    </section>
-  );
-}

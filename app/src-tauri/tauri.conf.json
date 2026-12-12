@@ -15,9 +15,9 @@
         "label": "main",
         "create": false,
         "url": "index.html",
-        "width": 1040,
-        "height": 720,
-        "minWidth": 760,
+        "width": 560,
+        "height": 700,
+        "minWidth": 420,
         "minHeight": 520,
         "visible": false
       }
