@@ -217,6 +217,7 @@ impl<P: Ports> Job<P> {
         self.ports.read(&mut focus);
         self.note_focus(&focus);
         let source = self.selection(&mut focus)?;
+        ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
             source.chars().count() <= 20_000,
             "That selection is too long to spell check."

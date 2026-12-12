@@ -154,7 +154,7 @@ pub(crate) async fn finish_browser(stream: &mut TcpStream, result: LoginResult) 
 pub(crate) enum Error {
     SignedOut,
     Unauthorized,
-    Rejected,
+    Rejected(u16),
     Limited,
     Timeout,
     Offline,
@@ -170,7 +170,7 @@ impl Error {
             Self::Timeout => "Duma timed out, so try again.",
             Self::Offline => "Check your internet connection and try again.",
             Self::Store => "Duma couldn’t access your system credential store.",
-            Self::Rejected | Self::Other => fallback,
+            Self::Rejected(_) | Self::Other => fallback,
         }
     }
 }
@@ -250,7 +250,7 @@ impl Backend for Http {
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
                 401 => Error::Unauthorized,
-                400 | 403 | 422 => Error::Rejected,
+                status @ (400 | 403 | 422) => Error::Rejected(status),
                 429 => Error::Limited,
                 408 | 504 => Error::Timeout,
                 _ => Error::Other,
@@ -377,7 +377,7 @@ impl Session {
         let body = json!({"refresh_token":token});
         match backend.send(REFRESH, None, Some(body)).await {
             Ok(auth) => self.install(backend, cache, auth),
-            Err(Error::Rejected | Error::Unauthorized) => {
+            Err(Error::Rejected(_) | Error::Unauthorized) => {
                 self.clear(backend, cache)?;
                 Err(Error::Unauthorized)
             }

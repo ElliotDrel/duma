@@ -360,19 +360,35 @@ fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
 #[test]
 fn spell_check_replaces_selection() {
     let rig = Rig::new();
-    rig.fake.world().selection = "helo world".into();
+    rig.fake.world().selection = "  helo world\r\n".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
     assert_eq!(w.selection.len(), 0);
-    assert_eq!(w.requests[0]["text"], "helo world");
+    assert_eq!(w.requests[0]["text"], "  helo world\r\n");
     assert_eq!(w.requests[0]["mode"], "spellcheck");
     assert_eq!(w.requests[0]["context"], json!({"app_name":"Editor"}));
 }
 
 #[test]
-fn spell_check_rejects_only_selections_over_the_character_limit() {
+fn spell_check_stops_blank_selections_before_polish() {
+    let rig = Rig::new();
+    let blank = " \t\r\n\u{85}\u{2003}";
+    rig.fake.world().selection = blank.into();
+    rig.press(Action::SpellCheck);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text == "Select some text first.")
+    );
+    let w = rig.fake.world();
+    assert!(w.requests.is_empty());
+    assert!(w.pastes.is_empty());
+    assert_eq!(w.selection, blank);
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "selection");
+}
+
+#[test]
+fn spell_check_counts_characters_at_the_selection_limit() {
     let rig = Rig::new();
     rig.fake.world().selection = "é".repeat(20_001);
     rig.press(Action::SpellCheck);
@@ -465,7 +481,7 @@ fn long_app_names_are_clipped_to_what_the_polish_function_accepts() {
 fn failed_spell_check_never_touches_selection() {
     let rig = Rig::new();
     rig.fake.world().selection = "unchanged".into();
-    rig.fake.world().model_error = Some(Error::Other);
+    rig.fake.world().model_error = Some(Error::Rejected(403));
     rig.press(Action::SpellCheck);
     assert!(matches!(
         rig.finish(),
@@ -476,6 +492,7 @@ fn failed_spell_check_never_touches_selection() {
     ));
     let w = rig.fake.world();
     assert_eq!(w.selection, "unchanged");
+    assert_eq!(rig.runs()[0]["evidence"]["polish_error"], "Rejected(403)");
     assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "spell_check");
     assert_eq!(w.pastes.len(), 0);
 }
@@ -641,7 +658,7 @@ fn startup_binds_before_refresh_and_records_while_offline() {
 fn rejected_refresh_clears_session() {
     let (tx, rx) = mpsc::channel();
     let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
-        w.refresh_error = Some(Error::Rejected);
+        w.refresh_error = Some(Error::Rejected(400));
         w.cleared = Some(tx);
     });
     rx.recv_timeout(Duration::from_secs(3)).unwrap();

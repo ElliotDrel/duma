@@ -218,6 +218,26 @@ Deno.test("Rust prompt bytes and whitespace rules stay stable", async () => {
   assert.equal(calls[2].body.input, "<text>\n  A\r\nB \n</text>");
 });
 
+Deno.test("desktop spell check accepts app-only context and rejects blank selections", async () => {
+  const body = {
+    run_id: run.run_id,
+    mode: "spellcheck",
+    text: "  helo world\r\n",
+    context: { app_name: "TextEdit" },
+    timings: { focus_ready: 5, polish_sent: 5 },
+  };
+  const result = await invoke(polish, { body });
+  assert.equal(result.status, 200);
+  assert.equal(result.calls[1].body.app_name, "TextEdit");
+  assert.equal(result.calls[2].body.input, "<text>\n  helo world\r\n\n</text>");
+
+  const blank = await invoke(polish, {
+    body: { ...body, text: " \t\r\n\u0085\u2003" },
+  });
+  expectError(blank, 400, "bad_request");
+  assert.equal(blank.calls.length, 1);
+});
+
 Deno.test("validate before writing and count Unicode characters at both limits", async () => {
   const text = "📝".repeat(20000);
   const before_cursor = "📝".repeat(600);
