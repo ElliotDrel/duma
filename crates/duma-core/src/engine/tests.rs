@@ -380,3 +380,51 @@ fn failed_polish_never_pastes_raw_speech_over_a_selection() {
     assert!(rig.fake.world().pastes.is_empty());
     assert_eq!(rig.fake.world().selection, "keep me");
 }
+
+impl Rig {
+    fn runs(&self) -> Vec<Value> {
+        self.engine.log.flush();
+        let mut rows = Vec::new();
+        for entry in std::fs::read_dir(self.dir.path().join("logs")).unwrap() {
+            let data = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in data.lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                if row["event"] == "run_completed" {
+                    assert!(uuid::Uuid::parse_str(row["run_id"].as_str().unwrap()).is_ok());
+                    rows.push(row);
+                }
+            }
+        }
+        rows
+    }
+}
+
+#[test]
+fn a6_live_partial_and_failed_fallback_end_without_polish_or_paste() {
+    let rig = Rig::new();
+    rig.fake.world().live.error = Some("disconnected".into());
+    rig.fake.world().fallback.error = Some("offline".into());
+    assert!(matches!(
+        rig.dictate(),
+        UiEvent::Message {
+            level: Level::Error,
+            ..
+        }
+    ));
+    assert!(rig.fake.world().requests.is_empty());
+    assert!(rig.fake.world().pastes.is_empty());
+    let rows = rig.runs();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["run"]["outcome"]["stage"], "fallback");
+}
+
+#[test]
+fn a6_successful_fallback_is_the_only_text_sent_to_polish() {
+    let rig = Rig::new();
+    rig.fake.world().live.error = Some("disconnected".into());
+    rig.fake.world().fallback.text = "complete sentence".into();
+    rig.dictate();
+    let w = rig.fake.world();
+    assert!(w.requests[0].input.contains("complete sentence"));
+    assert!(!w.requests[0].input.contains("hello world"));
+}

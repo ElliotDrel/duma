@@ -247,7 +247,11 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .await
             .expect("one live transcription was started")?;
         self.mark("transcript_done");
-        let mut spoken = record.text.trim().to_owned();
+        let mut spoken = if record.error.is_none() {
+            record.text.trim().to_owned()
+        } else {
+            String::new()
+        };
         if record.error.is_some() && !record.too_short {
             self.stage = Stage::Fallback;
             self.working("Retrying transcription");

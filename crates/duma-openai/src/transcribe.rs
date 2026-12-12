@@ -131,10 +131,6 @@ impl Connection {
             if let Err(error) = run(self.ws, rx, &mut record, self.started).await {
                 record.error.get_or_insert(error.to_string());
             }
-            if record.text.is_empty() && record.error.is_some() {
-                record.text = record.deltas.iter().map(|(_, d)| d.as_str()).collect();
-                record.text_from_deltas = !record.text.is_empty();
-            }
             let _ = done_tx.send(record);
         });
         LiveSession { tx, done: done_rx }
@@ -258,8 +254,6 @@ impl LiveSession {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Transcript {
     pub text: String,
-    /// The final event never arrived; `text` is the concatenated partial transcripts.
-    pub text_from_deltas: bool,
     pub error: Option<String>,
     pub item_id: Option<String>,
     pub connect_ms: u64,
