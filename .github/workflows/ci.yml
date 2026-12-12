@@ -75,15 +75,19 @@ jobs:
         env:
           DUMA_DATA_DIR: ${{ runner.temp }}/duma-bundle-smoke
         run: |
-          pnpm tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
-          cd ../target/release/bundle/macos
-          codesign --verify --strict Duma.app
-          ./Duma.app/Contents/MacOS/duma --startup-smoke
-          ditto -c -k --keepParent Duma.app "$RUNNER_TEMP/Duma.zip"
+          pnpm tauri build --ci --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+          image="$RUNNER_TEMP/Duma.dmg"
+          mv ../target/release/bundle/dmg/*.dmg "$image"
+          volume="$RUNNER_TEMP/duma-volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
+          trap 'hdiutil detach "$volume"' EXIT
+          test "$(readlink "$volume/Applications")" = /Applications
+          codesign --verify --strict "$volume/Duma.app"
+          "$volume/Duma.app/Contents/MacOS/duma" --startup-smoke
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
         with:
           name: Duma-mac-${{ github.sha }}
-          path: ${{ runner.temp }}/Duma.zip
+          path: ${{ runner.temp }}/Duma.dmg
           if-no-files-found: error
           retention-days: 7

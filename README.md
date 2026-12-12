@@ -8,7 +8,7 @@ Duma streams microphone audio to OpenAI for live transcription using a short-liv
 
 ## Install
 
-There are no published installers yet. Run from source below or use the Mac test build from a trusted [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain). The artifact is available for seven days and contains `Duma.zip`. Transfer that zip over SSH, quit Duma, extract with `ditto -x -k` into a temporary folder and replace the app in Applications. The test build uses production data and shortcuts. It is ad-hoc signed for testing, so macOS may ask for permissions again. It is not a notarized installer.
+There are no published installers yet. For the Apple Silicon test build, sign in to GitHub and download the Mac artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) within seven days. Unzip the download, open `Duma.dmg`, drag Duma to Applications, then open Duma from Applications. This test build uses production data and shortcuts. It is ad-hoc signed and not notarized, so macOS may block it or ask for permissions again.
 
 ## First run
 
