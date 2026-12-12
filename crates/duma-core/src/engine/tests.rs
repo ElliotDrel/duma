@@ -323,6 +323,9 @@ impl Rig {
         self.release();
         self.finish()
     }
+    fn reserve_restart(&self) -> Option<OwnedRwLockWriteGuard<()>> {
+        self.engine.try_reserve_restart(Duration::ZERO).unwrap()
+    }
 }
 
 #[test]
@@ -820,6 +823,66 @@ fn status_reports_busy_only_while_a_run_is_active() {
 }
 
 #[test]
+fn restart_waits_for_a_quiet_engine_and_never_interrupts_work() {
+    let rig = Rig::new();
+    let quiet = Duration::MAX;
+    assert!(rig.engine.try_reserve_restart(quiet).unwrap().is_none());
+    rig.press(Action::Dictate);
+    assert!(rig.reserve_restart().is_none());
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert!(rig.engine.try_reserve_restart(quiet).unwrap().is_none());
+    assert!(rig.reserve_restart().is_some());
+
+    let spell = blocked(Block::Model, Action::SpellCheck);
+    assert!(spell.reserve_restart().is_none());
+    cancel(&spell);
+}
+
+#[tokio::test]
+async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
+    let rig = Rig::new();
+    let engine = &rig.engine;
+    let restart = rig.reserve_restart().unwrap();
+    assert!(rig.reserve_restart().is_none());
+    for action in [Action::Dictate, Action::SpellCheck, Action::PasteLast] {
+        rig.press(action);
+    }
+    assert!(engine.set_settings(engine.settings().unwrap()).is_err());
+    assert!(engine.set_shortcut_mode(ShortcutMode::Record).is_err());
+    assert!(engine.sign_out().await.is_err());
+    assert!(
+        engine
+            .sign_in(|_| panic!("unexpected browser launch"))
+            .await
+            .is_err()
+    );
+    assert!(engine.settings_activity().is_err());
+    // The status reply is ordered after all three presses.
+    assert!(engine.status().unwrap().signed_in);
+    assert_eq!(rig.fake.world().recordings, 0);
+    assert!(rig.ui.try_recv().is_err());
+
+    drop(restart);
+    engine.set_settings(engine.settings().unwrap()).unwrap();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+}
+
+#[test]
+fn restart_defers_to_settings_even_when_no_job_is_running() {
+    let rig = Rig::new();
+    let engine = &rig.engine;
+    let operation = engine.settings_activity().unwrap();
+    assert!(rig.reserve_restart().is_none());
+    drop(operation);
+    engine.set_shortcut_mode(ShortcutMode::Record).unwrap();
+    assert!(rig.reserve_restart().is_none());
+    engine.set_shortcut_mode(ShortcutMode::Global).unwrap();
+    assert!(rig.reserve_restart().is_some());
+}
+
+#[test]
 fn press_made_before_the_previous_run_finished_is_dropped() {
     let rig = Rig::new();
     let during_run = Instant::now();
@@ -1195,6 +1258,7 @@ fn commands_report_a_disconnected_engine() {
         ..rig.engine
     };
     assert!(engine.status().is_err());
+    assert!(engine.try_reserve_restart(Duration::ZERO).is_err());
     assert!(engine.settings().is_err());
     assert!(engine.set_settings(Settings::default()).is_err());
 }
