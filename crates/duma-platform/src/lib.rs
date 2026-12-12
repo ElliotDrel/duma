@@ -144,7 +144,7 @@ fn save_clipboard() -> Result<ClipboardSnapshot> {
 }
 
 fn capture_clipboard<T>(capture: impl FnOnce() -> Result<T>) -> Result<T> {
-    capture().context("The clipboard could not be saved, so nothing was pasted")
+    capture().context("The clipboard could not be saved, so Duma left it untouched")
 }
 
 /// Runs the write after a successful clear and reports any failure to put the old contents back.
@@ -192,11 +192,11 @@ mod tests {
     use super::{capture_clipboard, replace_clipboard, utf16_len, utf16_to_byte};
 
     #[test]
-    fn clipboard_capture_error_explains_why_nothing_was_pasted() {
+    fn clipboard_capture_error_says_the_clipboard_was_left_untouched() {
         let error = capture_clipboard::<()>(|| anyhow::bail!("clipboard locked")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "The clipboard could not be saved, so nothing was pasted"
+            "The clipboard could not be saved, so Duma left it untouched"
         );
         assert_eq!(error.root_cause().to_string(), "clipboard locked");
     }

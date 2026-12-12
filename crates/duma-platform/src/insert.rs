@@ -154,7 +154,14 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
     wait_modifiers(&mut wait_ms)?;
     let backup = save_clipboard()?;
     let before = clipboard_sequence();
-    send_copy()?;
+    if let Err(error) = send_copy() {
+        // A shortcut that failed part way may still have copied, so put the clipboard back.
+        let sequence = clipboard_sequence();
+        if sequence != before {
+            backup.restore_if_current(sequence)?;
+        }
+        return Err(error);
+    }
     let started = Instant::now();
     let mut copied = None;
     let mut copied_sequence = None;
