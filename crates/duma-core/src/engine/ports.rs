@@ -1,29 +1,23 @@
 //! Only the operations that touch hardware, the desktop or the network.
 use anyhow::Result;
-use duma_openai::file_transcribe::FileTranscript;
-use duma_openai::responses::{KeyCheck, ResponseOutcome, ResponseRequest, ResponsesClient};
 #[cfg(feature = "audio")]
 use duma_openai::transcribe;
-use duma_openai::transcribe::{Connection, TranscribeConfig, Transcript};
+use duma_openai::transcribe::{Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::config;
+use crate::backend::{Backend, Http};
 
 pub(super) type Stop = Box<dyn FnOnce() -> Result<(Vec<f32>, Value)>>;
 pub(super) trait Ports: Clone + Send + 'static {
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop>;
     fn live(
         &self,
-        key: &str,
+        secret: &str,
         audio: UnboundedReceiver<Vec<i16>>,
     ) -> impl Future<Output = Transcript> + Send;
-    async fn fallback(&self, key: &str, wav: Vec<u8>) -> FileTranscript;
-    async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome;
-    fn key(&self) -> Option<String>;
-    fn check_key(&self, key: &str) -> impl Future<Output = KeyCheck> + Send;
-    fn store_key(&self, key: &str) -> Result<()>;
+    fn backend(&self) -> &impl Backend;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
     fn running(&self) -> bool;
     fn trusted(&self) -> bool;
@@ -38,7 +32,7 @@ pub(super) trait Ports: Clone + Send + 'static {
 #[derive(Clone)]
 pub(super) struct Native {
     pub hotkeys: Option<Hotkeys>,
-    pub client: ResponsesClient,
+    pub client: Http,
 }
 
 impl Ports for Native {
@@ -62,11 +56,8 @@ impl Ports for Native {
         }))
     }
 
-    async fn live(&self, key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
-        let client = self.client.clone();
-        let warm_key = key.to_owned();
-        tokio::spawn(async move { client.warm(&warm_key, config::POLISH.model).await });
-        let connection = match Connection::open(key, &TranscribeConfig::default()).await {
+    async fn live(&self, secret: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+        let connection = match Connection::open(secret).await {
             Ok(connection) => connection,
             Err(record) => return record,
         };
@@ -78,25 +69,9 @@ impl Ports for Native {
         }
         session.finish().await
     }
-    async fn fallback(&self, key: &str, wav: Vec<u8>) -> FileTranscript {
-        self.client
-            .transcribe_wav(key, config::FALLBACK_TRANSCRIPTION_MODEL, wav, None)
-            .await
-    }
 
-    async fn complete(&self, key: &str, request: &ResponseRequest) -> ResponseOutcome {
-        self.client.create(key, request).await
-    }
-
-    async fn check_key(&self, key: &str) -> KeyCheck {
-        self.client.check_key(key).await
-    }
-
-    fn key(&self) -> Option<String> {
-        crate::secrets::api_key()
-    }
-    fn store_key(&self, key: &str) -> Result<()> {
-        crate::secrets::set_api_key(key)
+    fn backend(&self) -> &impl Backend {
+        &self.client
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.hotkeys

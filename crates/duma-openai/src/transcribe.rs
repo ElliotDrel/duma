@@ -4,16 +4,13 @@
 //! `session.updated`) while the user starts speaking; audio is streamed as it arrives and committed
 //! once at the end. The final transcript is `conversation.item.input_audio_transcription.completed`.
 //! Docs: <https://developers.openai.com/api/docs/guides/realtime-transcription>
-//!
-//! Every outcome, including failures, returns a [`Transcript`] record so nothing is lost from the log.
-//! The caller keeps its own copy of the audio and uses `/v1/audio/transcriptions` when `error` is set.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -26,69 +23,23 @@ pub const SAMPLE_RATE: u32 = 24_000;
 const URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-/// After commit, how long to wait for the final transcript before the caller falls back to file transcription.
+/// After commit, how long to wait for the final transcript.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct TranscribeConfig {
-    pub model: String,
-    /// `minimal`, `low`, `medium`, `high`, `xhigh`. `None` keeps the model default.
-    pub delay: Option<String>,
-    pub languages: Vec<String>,
-    /// Literal terms the speaker is likely to say (names, jargon).
-    pub keywords: Vec<String>,
-    pub prompt: Option<String>,
-}
-
-impl Default for TranscribeConfig {
-    fn default() -> Self {
-        Self {
-            model: "gpt-live-transcribe".into(),
-            delay: Some("low".into()),
-            languages: Vec::new(),
-            keywords: Vec::new(),
-            prompt: None,
+fn session_update() -> Value {
+    json!({
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": { "input": {
+                "format": { "type": "audio/pcm", "rate": SAMPLE_RATE },
+                "transcription": {"model":"gpt-live-transcribe", "delay":"low"},
+                "turn_detection": Value::Null
+            }}
         }
-    }
-}
-
-impl TranscribeConfig {
-    pub fn session_update(&self) -> Value {
-        let mut transcription = json!({ "model": self.model });
-        if let Some(delay) = self.delay.as_deref().filter(|d| !d.is_empty()) {
-            transcription["delay"] = json!(delay);
-        }
-        if !self.languages.is_empty() {
-            transcription["languages"] = json!(self.languages);
-        }
-        // Keywords must be single-line and free of `<` / `>` or the update is rejected.
-        let keywords: Vec<&str> = self
-            .keywords
-            .iter()
-            .map(|k| k.trim())
-            .filter(|k| !k.is_empty() && !k.contains(['<', '>', '\r', '\n']))
-            .collect();
-        if !keywords.is_empty() {
-            transcription["keywords"] = json!(keywords);
-        }
-        if let Some(prompt) = self.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-            transcription["prompt"] = json!(prompt);
-        }
-        json!({
-            "type": "session.update",
-            "session": {
-                "type": "transcription",
-                "audio": { "input": {
-                    "format": { "type": "audio/pcm", "rate": SAMPLE_RATE },
-                    "transcription": transcription,
-                    "turn_detection": Value::Null
-                }}
-            }
-        })
-    }
+    })
 }
 
 /// An open socket whose transcription session has been configured and acknowledged.
@@ -104,14 +55,14 @@ impl Connection {
     /// rather than mid-dictation.
     #[expect(
         clippy::result_large_err,
-        reason = "the caller logs the full failed session, including timings and server events"
+        reason = "the caller logs the full failed session, including timings"
     )]
-    pub async fn open(api_key: &str, config: &TranscribeConfig) -> Result<Self, Transcript> {
+    pub async fn open(client_secret: &str) -> Result<Self, Transcript> {
         let started = Instant::now();
         let mut record = Transcript::default();
         match timeout(
             CONNECT_TIMEOUT,
-            open_inner(api_key, config, &mut record, started),
+            open_inner(client_secret, &mut record, started),
         )
         .await
         {
@@ -125,7 +76,7 @@ impl Connection {
         }
     }
 
-    /// Starts streaming. Deltas remain local to the session log.
+    /// Starts streaming.
     pub fn start(self) -> LiveSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let (mut done_tx, done_rx) = oneshot::channel();
@@ -144,38 +95,32 @@ impl Connection {
     }
 }
 
-async fn open_inner(
-    api_key: &str,
-    config: &TranscribeConfig,
-    record: &mut Transcript,
-    started: Instant,
-) -> Result<Ws> {
+fn handshake(client_secret: &str) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
     let mut request = URL.into_client_request()?;
-    request.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {}", api_key.trim()).parse()?,
-    );
+    let mut bearer = format!("Bearer {client_secret}")
+        .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
+    bearer.set_sensitive(true);
+    request.headers_mut().insert("Authorization", bearer);
+    Ok(request)
+}
+
+async fn open_inner(client_secret: &str, record: &mut Transcript, started: Instant) -> Result<Ws> {
+    let request = handshake(client_secret)?;
     let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
         .context("connecting to the realtime transcription socket")?;
     record.connect_ms = ms(started);
-    let update = config.session_update();
+    let update = session_update();
     ws.send(Message::text(update.to_string())).await?;
-    record.client_events.push((ms(started), update));
     while let Some(message) = ws.next().await {
-        let event = parse(message?, record, started)?;
+        let event = parse(message?)?;
         match event["type"].as_str() {
             Some("session.updated") => {
                 record.session_ready_ms = Some(ms(started));
-                record.server_events.push((ms(started), event));
                 return Ok(ws);
             }
-            Some("error") => {
-                let message = error_text(&event);
-                record.server_events.push((ms(started), event));
-                bail!("transcription session rejected: {message}");
-            }
-            _ => record.server_events.push((ms(started), event)),
+            Some("error") => bail!("transcription session rejected"),
+            _ => {}
         }
     }
     bail!("socket closed before the session was ready")
@@ -185,33 +130,10 @@ fn ms(started: Instant) -> u128 {
     started.elapsed().as_millis()
 }
 
-fn error_text(event: &Value) -> String {
-    let error = &event["error"];
-    format!(
-        "{} ({})",
-        error["message"].as_str().unwrap_or("unknown error"),
-        error["code"]
-            .as_str()
-            .or(error["type"].as_str())
-            .unwrap_or("no code")
-    )
-}
-
-/// Turns a socket message into a JSON event. Close frames and unparseable text are recorded and become errors or `Null`.
-fn parse(message: Message, record: &mut Transcript, started: Instant) -> Result<Value> {
+fn parse(message: Message) -> Result<Value> {
     match message {
-        Message::Text(text) => Ok(serde_json::from_str(&text).unwrap_or_else(|_| {
-            record.server_events.push((
-                ms(started),
-                json!({ "type": "duma.unparseable", "raw": text.as_str() }),
-            ));
-            Value::Null
-        })),
-        Message::Close(frame) => {
-            let detail = frame.map_or_default(|f| format!("{} {}", u16::from(f.code), f.reason));
-            record.close = Some(detail.clone());
-            Err(anyhow!("server closed the socket: {detail}"))
-        }
+        Message::Text(text) => Ok(serde_json::from_str(&text)?),
+        Message::Close(_) => bail!("server closed the socket"),
         _ => Ok(Value::Null),
     }
 }
@@ -255,6 +177,7 @@ impl LiveSession {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Transcript {
     pub text: String,
+    #[serde(skip)]
     pub error: Option<String>,
     pub item_id: Option<String>,
     pub connect_ms: u128,
@@ -269,14 +192,6 @@ pub struct Transcript {
     pub audio_bytes_sent: usize,
     /// The audio was too short to commit (< 100 ms), so no request was made.
     pub too_short: bool,
-    pub close: Option<String>,
-    /// Partial transcripts with milliseconds since the socket opened.
-    pub deltas: Vec<(u128, String)>,
-    /// Client events except audio appends.
-    pub client_events: Vec<(u128, Value)>,
-    /// Every non-delta server event, verbatim.
-    pub server_events: Vec<(u128, Value)>,
-    pub usage: Option<Value>,
 }
 
 impl Transcript {
@@ -330,7 +245,6 @@ async fn run(
                     out.commit_sent_ms = Some(ms(started));
                     deadline.as_mut().reset(tokio::time::Instant::now() + COMPLETION_TIMEOUT);
                     send(&mut sink, &commit).await?;
-                    out.client_events.push((ms(started), commit));
                 }
                 None => {
                     let _ = sink.close().await;
@@ -343,13 +257,10 @@ async fn run(
                     Some(Err(e)) => return Err(e).context("realtime socket error"),
                     None => bail!("realtime socket closed before the final transcript"),
                 };
-                let event = parse(message, out, started)?;
+                let event = parse(message)?;
                 match event["type"].as_str().unwrap_or_default() {
                     "conversation.item.input_audio_transcription.delta" => {
-                        let delta = event["delta"].as_str().unwrap_or_default();
                         out.first_delta_ms.get_or_insert(ms(started));
-                        out.deltas.push((ms(started), delta.to_string()));
-                        continue;
                     }
                     "input_audio_buffer.committed" => {
                         out.committed_ms = Some(ms(started));
@@ -359,28 +270,14 @@ async fn run(
                         let item = event["item_id"].as_str();
                         if committed_at.is_some() && (out.item_id.is_none() || item == out.item_id.as_deref()) {
                             out.text = event["transcript"].as_str().unwrap_or_default().to_string();
-                            out.usage = event.get("usage").cloned();
                             out.final_ms = Some(ms(started));
                             out.commit_to_final_ms = committed_at.map(ms);
-                            out.server_events.push((ms(started), event));
                             let _ = sink.close().await;
                             return Ok(());
                         }
                     }
-                    "conversation.item.input_audio_transcription.failed" => {
-                        let message = error_text(&event);
-                        out.server_events.push((ms(started), event));
-                        bail!("transcription failed: {message}");
-                    }
-                    "error" => {
-                        let message = error_text(&event);
-                        out.server_events.push((ms(started), event));
-                        bail!("realtime API error: {message}");
-                    }
+                    "conversation.item.input_audio_transcription.failed" | "error" => bail!("transcription failed"),
                     _ => {}
-                }
-                if !event.is_null() {
-                    out.server_events.push((ms(started), event));
                 }
             }
             () = &mut deadline => bail!("timed out waiting for the final transcript"),
@@ -407,18 +304,24 @@ mod tests {
 
     #[test]
     fn session_update_matches_documented_shape() {
-        let config = TranscribeConfig {
-            keywords: vec!["Duma".into(), "bad<kw>".into(), " ".into()],
-            ..Default::default()
-        };
-        let update = config.session_update();
+        let update = session_update();
         assert_eq!(update["session"]["type"], "transcription");
         let input = &update["session"]["audio"]["input"];
         assert_eq!(input["format"]["rate"], 24_000);
         assert_eq!(input["transcription"]["model"], "gpt-live-transcribe");
-        assert_eq!(input["transcription"]["keywords"], json!(["Duma"]));
+        assert_eq!(input["transcription"]["delay"], "low");
         assert!(input["turn_detection"].is_null());
         assert!(input["transcription"].get("prompt").is_none());
+    }
+
+    #[test]
+    fn secret_is_only_in_the_sensitive_authorization_header() {
+        let request = handshake("test-secret").unwrap();
+        assert_eq!(request.uri(), URL);
+        let bearer = &request.headers()["Authorization"];
+        assert_eq!(bearer, "Bearer test-secret");
+        assert!(bearer.is_sensitive());
+        assert!(!format!("{request:?}").contains("test-secret"));
     }
 
     #[test]

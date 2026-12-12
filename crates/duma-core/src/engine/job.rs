@@ -13,19 +13,17 @@ use uuid::Uuid;
 
 use super::ports::Ports;
 use super::{Action, Level, State, UiEvent};
-use crate::config::{self, ModelConfig};
 use crate::log::now_rfc3339;
-use crate::prompts::{self, PromptContext};
 use crate::settings::Settings;
 use crate::text;
+use crate::{backend, config};
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
-    Key,
+    SignIn,
     Microphone,
     Transcription,
-    Fallback,
     Selection,
     Polish,
     SpellCheck,
@@ -100,7 +98,7 @@ impl<P: Ports> Job<P> {
             at,
             started_at: now_rfc3339(),
             timings: BTreeMap::new(),
-            stage: Stage::Key,
+            stage: Stage::SignIn,
             audio: Audio::Skipped,
             evidence: serde_json::Map::new(),
         }
@@ -150,7 +148,7 @@ impl<P: Ports> Job<P> {
                 };
                 match (audio, stage) {
                     (Audio::Failed(_), _) => message.push_str(" The audio could not be saved."),
-                    (Audio::Saved(_), Stage::Transcription | Stage::Fallback) => {
+                    (Audio::Saved(_), Stage::Transcription) => {
                         message.push_str(" The audio was saved.");
                     }
                     _ => {}
@@ -190,18 +188,23 @@ impl<P: Ports> Job<P> {
         release: oneshot::Receiver<Option<Instant>>,
         last: Option<&str>,
     ) -> Result<Ready> {
+        if self.snapshot.session.email().is_none() {
+            (self.snapshot.ui)(UiEvent::ShowSettings);
+            bail!(backend::SIGN_IN);
+        }
         if action == Action::PasteLast {
             self.stage = Stage::LastResult;
-            return last
-                .map(|text| Ready::Paste(text.to_string(), None))
-                .ok_or_else(|| anyhow!("Nothing to paste yet."));
+            let newest = self.snapshot.session.newest(self.ports.backend()).await;
+            let text = match newest {
+                Ok(Some(text)) => return Ok(Ready::Paste(text, None)),
+                _ if let Some(text) = last => text,
+                Err(error) => bail!(error.message("Nothing to paste yet.")),
+                Ok(None) => bail!("Nothing to paste yet."),
+            };
+            return Ok(Ready::Paste(text.to_owned(), None));
         }
-        let Some(key) = self.snapshot.key.take() else {
-            (self.snapshot.ui)(UiEvent::ShowSettings);
-            bail!("Add your OpenAI API key in Duma's settings first.");
-        };
         if action == Action::Dictate {
-            return self.dictate(key, release).await;
+            return self.dictate(release).await;
         }
         self.stage = Stage::Selection;
         let mut focus = self.ports.focus();
@@ -213,20 +216,14 @@ impl<P: Ports> Job<P> {
         let source = self.selection(&mut focus)?;
         self.stage = Stage::SpellCheck;
         self.working("Spell check");
-        let output = self
-            .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
-            .await?;
+        let output = self.polish("spellcheck", &source, &focus, None).await?;
         if output == source {
             return Ok(Ready::Unchanged);
         }
         Ok(Ready::Paste(output, Some(Box::new(focus))))
     }
 
-    async fn dictate(
-        &mut self,
-        key: String,
-        release: oneshot::Receiver<Option<Instant>>,
-    ) -> Result<Ready> {
+    async fn dictate(&mut self, release: oneshot::Receiver<Option<Instant>>) -> Result<Ready> {
         self.stage = Stage::Microphone;
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = self
@@ -238,9 +235,12 @@ impl<P: Ports> Job<P> {
         let settings = self.snapshot.settings.clone();
         let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
         let speech = self.ports.clone();
-        let live_key = key.clone();
+        let session = std::sync::Arc::clone(&self.snapshot.session);
         let mut live = JoinSet::new();
-        live.spawn(async move { speech.live(&live_key, rx).await });
+        live.spawn(async move {
+            let secret = session.secret(speech.backend()).await?;
+            Ok::<_, backend::Error>(speech.live(&secret, rx).await)
+        });
         (self.snapshot.ui)(UiEvent::Listening);
         let released = release.await?;
         let (samples, stats) = stop()?;
@@ -258,32 +258,17 @@ impl<P: Ports> Job<P> {
             .insert("key_released", at.duration_since(self.at).as_millis());
         self.stage = Stage::Transcription;
         self.working("Transcribing");
+        let failure = "Transcription failed, so try again.";
         let record = live
             .join_next()
             .await
-            .expect("one live transcription was started")?;
+            .expect("one live transcription was started")
+            .map_err(|_| anyhow!(failure))?
+            .map_err(|error| anyhow!(error.message(failure)))?;
         self.mark("transcript_done");
         self.evidence.insert("transcript".into(), json!(record));
-        let spoken = if record.error.is_none() {
-            record.text
-        } else if record.too_short {
-            String::new()
-        } else {
-            self.stage = Stage::Fallback;
-            self.working("Retrying transcription");
-            let fallback = self.ports.fallback(&key, wav_bytes(&samples)?).await;
-            self.mark("fallback_transcript_done");
-            self.evidence.insert("fallback".into(), json!(fallback));
-            if let Some(error) = fallback.error {
-                bail!(request_message(
-                    fallback.http_status,
-                    &error,
-                    "Transcription failed, so try again."
-                ));
-            }
-            fallback.text
-        };
-        let spoken = spoken.trim();
+        ensure!(record.error.is_none(), failure);
+        let spoken = record.text.trim();
         ensure!(!spoken.is_empty(), "Didn't catch anything.");
         let focus = focus.await?;
         self.note_focus(&focus);
@@ -291,15 +276,10 @@ impl<P: Ports> Job<P> {
             focus.state.text.as_deref().map(|t| {
                 text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
             });
-        let context = PromptContext {
-            app_name: focus.app.app_name,
-            window_title: focus.app.window_title,
-            before_cursor,
-        };
         self.stage = Stage::Polish;
         self.working("Cleaning up");
         let polished = self
-            .model(&key, config::POLISH, prompts::dictation(spoken, &context))
+            .polish("dictate", spoken, &focus, before_cursor.as_deref())
             .await
             .ok();
         // The user already spoke. A failed or rejected polish still delivers their words.
@@ -314,7 +294,7 @@ impl<P: Ports> Job<P> {
             None => text::rules_cleanup(spoken),
         };
         Ok(Ready::Paste(
-            text::join_with_before(context.before_cursor.as_deref(), &output),
+            text::join_with_before(before_cursor.as_deref(), &output),
             None,
         ))
     }
@@ -350,26 +330,37 @@ impl<P: Ports> Job<P> {
         bail!("Select some text first.")
     }
 
-    async fn model(
+    async fn polish(
         &mut self,
-        key: &str,
-        model: ModelConfig,
-        prompt: (String, String),
+        mode: &str,
+        text: &str,
+        focus: &Focus,
+        before: Option<&str>,
     ) -> Result<String> {
-        let request = model.request(prompt);
-        self.mark("model_sent");
-        let outcome = self.ports.complete(key, &request).await;
-        self.mark("model_done");
-        self.evidence.insert(
-            "model".into(),
-            json!({"prompt_hash":prompts::hash(&request.instructions),"outcome":outcome}),
-        );
-        let output = text::strip_wrapping(&outcome.text);
-        let failure = "Spell check failed, so try again.";
-        if let Some(error) = outcome.error {
-            let status = outcome.attempts.last().and_then(|a| a.http_status);
-            bail!(request_message(status, &error, failure));
+        let mut context = json!({
+            "app_name": focus.app.app_name,
+            "window_title": focus.app.window_title,
+            "before_cursor": before,
+        });
+        if let Some(fields) = context.as_object_mut() {
+            fields.retain(|_, value| !value.is_null());
         }
+        self.mark("polish_sent");
+        let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        let result = self
+            .snapshot
+            .session
+            .polish(self.ports.backend(), body)
+            .await;
+        self.mark("polish_done");
+        let failure = "Spell check failed, so try again.";
+        let polished = result.map_err(|error| {
+            self.evidence
+                .insert("polish_error".into(), json!(format!("{error:?}")));
+            anyhow!(error.message(failure))
+        })?;
+        self.evidence.insert("model".into(), json!(polished.model));
+        let output = text::strip_wrapping(&polished.text);
         ensure!(!output.trim().is_empty(), failure);
         Ok(output)
     }
@@ -408,22 +399,6 @@ impl<P: Ports> Job<P> {
             .paste(text, (!private).then_some(original.unwrap_or(&now)))?;
         self.mark("paste_finished");
         Ok(report)
-    }
-}
-
-fn request_message(status: Option<u16>, error: &str, fallback: &'static str) -> &'static str {
-    let error = error.to_ascii_lowercase();
-    match status {
-        Some(401) => "OpenAI rejected your key, so change it in Settings.",
-        Some(429) => "OpenAI hit a usage limit, so check your credit or try again later.",
-        Some(408 | 504) => "OpenAI timed out, so try again.",
-        None if error.contains("timeout") || error.contains("timed out") => {
-            "OpenAI timed out, so try again."
-        }
-        None if error.contains("connect") || error.contains("offline") || error.contains("dns") => {
-            "Check your internet connection and try OpenAI again."
-        }
-        _ => fallback,
     }
 }
 

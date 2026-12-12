@@ -29,8 +29,6 @@ export function App() {
   const { value: status, load: refresh, retry: statusRetry, failed: statusFailed } = useLoad("status", api.status);
   const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
-  const [changing, setChanging] = useState(false);
-  const [keyMessage, setKeyMessage] = useState("");
   const [testing, setTesting] = useState(false);
   const [micError, setMicError] = useState("");
   const [notice, setNotice] = useState("");
@@ -82,26 +80,7 @@ export function App() {
   const selected = devices.find((d) => microphone ? d.id === microphone : d.is_default);
   const micReady = !testing && !inputRetry && !denied && !!selected && selected.id === tested_microphone && !micError;
   const shortcutsReady = status.listener_running && !status.shortcut_errors.length;
-  const setup = !status.api_key || !micReady || !status.accessibility_trusted || !shortcutsReady;
-
-  const key = (
-    <div>
-      {status.api_key && (
-        <div className="row">
-          <span>{status.api_key}</span>
-          <button onClick={() => { setChanging(!changing); setKeyMessage(""); }}>{changing ? "Cancel" : "Change"}</button>
-        </div>
-      )}
-      {(!status.api_key || changing) && (
-        <ApiKeyField onSaved={(message) => {
-          setKeyMessage(message);
-          setChanging(false);
-          void refresh();
-        }} />
-      )}
-      {keyMessage && <small role="status">{keyMessage}</small>}
-    </div>
-  );
+  const setup = !status.email || !micReady || !status.accessibility_trusted || !shortcutsReady;
 
   const mic = (
     <div>
@@ -146,7 +125,9 @@ export function App() {
       <fieldset disabled={testing}>
         {setup && <h2>Finish setting up</h2>}
         <section className={setup ? "card setup" : "card"}>
-          <Step title="OpenAI key" done={setup ? !!status.api_key : undefined}>{key}</Step>
+          <Step title="Sign in" done={setup ? !!status.email : undefined}>
+            <Account email={status.email} busy={status.busy} refresh={refresh} />
+          </Step>
           <Step title="Microphone" done={setup ? micReady : undefined}>{mic}</Step>
           {setup && <>
             <Step title="Accessibility" done={status.accessibility_trusted}>
@@ -236,41 +217,31 @@ function LoginToggle({ onSaved }: { onSaved: () => void }) {
   );
 }
 
-function ApiKeyField({ onSaved }: { onSaved: (message: string) => void }) {
-  const [checking, setChecking] = useState(false);
-  const [key, setKey] = useState("");
-  const [error, setError] = useState<string | null>(null);
+function Account({ email, busy, refresh }: { email: string | null; busy: boolean; refresh: () => Promise<void> }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  async function changeAccount() {
+    setPending(true);
+    setError("");
+    try {
+      await (email ? api.signOut() : api.signIn());
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      await refresh();
+      setPending(false);
+    }
+  }
+
   return (
     <div className="row">
-      <input
-        type="password"
-        aria-label="OpenAI API key"
-        disabled={checking}
-        placeholder="sk-…"
-        value={key}
-        onChange={(e) => setKey(e.target.value)}
-        autoComplete="off"
-        spellCheck={false}
-      />
-      <button
-        disabled={!key.trim() || checking}
-        onClick={async () => {
-          try {
-            setChecking(true);
-            const message = await api.setApiKey(key);
-            setKey("");
-            setError(null);
-            onSaved(message);
-          } catch (e) {
-            setError(String(e));
-          } finally {
-            setChecking(false);
-          }
-        }}
-      >
-        {checking ? "Checking…" : "Save key"}
+      {email && <span>{email}</span>}
+      <button disabled={busy || pending} onClick={changeAccount}>
+        {email ? "Sign out" : "Sign in with Google"}
       </button>
-      {error && <span className="error" role="alert">{error}</span>}
+      {pending && <small role="status">{email ? "Signing out…" : "Finish signing in in your browser."}</small>}
+      {error && <small className="error" role="alert">{error}</small>}
     </div>
   );
 }

@@ -29,8 +29,7 @@ panic = "unwind"
 
 # One table for every crate. These crates are private parts of one app, not published
 # libraries, so the library-only lints (missing_docs, exhaustive_enums) are left off.
-# print_stdout and print_stderr are off because the startup smoke check and the bench
-# example report on the console.
+# The startup smoke check reports on the console.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 missing_debug_implementations = "warn"

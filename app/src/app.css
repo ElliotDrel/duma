@@ -56,7 +56,7 @@ button:hover, select:hover, .shortcut[aria-pressed=true] { border-color: var(--a
 button:disabled { opacity: .6; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 input[type=checkbox] { margin: 0; accent-color: var(--accent); }
-input[type=password], select { flex: 1; width: 0; }
+select { flex: 1; width: 0; }
 textarea { width: 100%; margin-top: 5px; resize: vertical; line-height: 1.4; display: block; }
 label { display: block; }
 .check, .row { display: flex; gap: 8px; align-items: center; }
@@ -75,7 +75,8 @@ label { display: block; }
 .step strong { font-size: 13px; font-weight: 500; }
 .step small { margin: 4px 0; }
 .step .row { flex-wrap: wrap; }
-.step select, .step input { min-width: 100px; }
+.step .row span { overflow-wrap: anywhere; }
+.step select { min-width: 100px; }
 .step .row .error { width: 100%; }
 .shortcut { min-width: 122px; font-size: 13px; }
 .error { font-size: 13px; color: #b8402e; overflow-wrap: anywhere; }
