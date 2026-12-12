@@ -2,7 +2,9 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-**Prototype, not released.** Duma supports dictation, spell check for a selection, paste last and cancel, as described in [the v1 architecture](docs/architecture.md). It runs on one computer with your own OpenAI key (kept in the system keychain) and sends your audio and text to OpenAI for processing. Paste last uses this computer's last result, kept in memory. The cloud half of the v1 design (sign-in, Supabase, paste last from any of your computers) is not built. There is no record of a dictation completing on a real microphone yet. [docs/findings-2026-12-10.md](docs/findings-2026-12-10.md) has the full review and the plan. [Future issues](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture) list what comes after v1.
+**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted project exists, but Google sign-in is not configured and the `runs` table and `token` and `polish` functions are not deployed yet. You can build the app, but you cannot sign in or use the shortcuts for dictation, spell check or paste last yet.
+
+Duma streams microphone audio to OpenAI for live transcription using a short-lived client secret. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. Paste last checks your newest result across computers first, then falls back to this session’s last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
 
 ## Install
 
@@ -12,7 +14,7 @@ There are no installers yet. Run it from source (below).
 
 Open Settings from the menu bar on macOS or the system tray on Windows. Duma opens it automatically on first run.
 
-1. Paste your OpenAI key and choose **Save key**. Duma checks it with a single `GET /v1/models` request that uses no model tokens. A rejected key leaves the previous key in place. If OpenAI is unreachable, Duma saves the key and tells you it could not verify it.
+1. Once the backend is ready, choose **Sign in with Google**. Finish in your browser and return to Settings. Your email and **Sign out** appear when you’re signed in.
 2. Select an input or keep **System default**, then choose **Test microphone**. Allow microphone access if prompted. The one-second test stays on your computer and is discarded.
 3. On macOS, grant Accessibility access. Choose **Restart Duma** if shortcuts are still off.
 4. Hold the **Dictate** shortcut, speak, then release. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel.
@@ -29,9 +31,9 @@ cargo test --workspace                     # tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Dev uses `Duma.Dev` and adds `Shift` to each default shortcut, including cancel. Existing custom shortcut sets are preserved. Put `OPENAI_API_KEY=...` in a `.env` at the repo root for local runs (gitignored; debug builds only). Both builds still use the same OS keychain entry.
+Dev uses `Duma.Dev` and adds `Shift` to each default shortcut, including cancel. Dev and production use separate OS credential entries for their rotating refresh tokens. Access tokens and realtime secrets stay in memory. The public Supabase project URL and publishable key are in [config.rs](crates/duma-core/src/config.rs).
 
-Latency bench (needs the key): `cargo run -p duma-core --example bench -- <24kHz-mono-16bit.wav> [runs]`
+The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_TEST_SUPABASE_URL`, `DUMA_TEST_SUPABASE_KEY` and `DUMA_TEST_REFRESH_TOKEN`. Use a disposable test session. It rotates that token, requests a realtime secret, submits a sample dictation and checks the newest run.
 
 ## Release
 
