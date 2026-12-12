@@ -137,7 +137,7 @@ fn show(app: &AppHandle) {
 fn hide_after(app: &AppHandle, delay: Duration) {
     let generation = GENERATION.load(Ordering::SeqCst);
     let handle = app.clone();
-    std::thread::spawn(move || {
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
         std::thread::sleep(delay);
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
@@ -156,7 +156,9 @@ fn hide_after(app: &AppHandle, delay: Duration) {
                 let _ = window.hide();
             }
         });
-    });
+    }) {
+        log::error!("scheduling overlay hide: {error}");
+    }
 }
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.

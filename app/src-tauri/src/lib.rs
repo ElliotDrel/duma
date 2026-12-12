@@ -143,7 +143,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
 }
 
 /// Starts the desktop app or checks its startup path and exits.
-pub fn run() {
+pub fn run() -> tauri::Result<()> {
     let startup = if std::env::args_os().any(|arg| arg == "--startup-smoke") {
         Startup::Smoke
     } else {
@@ -205,5 +205,4 @@ pub fn run() {
             request_accessibility,
         ])
         .run(context)
-        .expect("error while running Duma");
 }

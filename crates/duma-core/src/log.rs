@@ -34,7 +34,7 @@ pub fn now_rfc3339() -> String {
 }
 
 impl EventLog {
-    pub fn open(dir: PathBuf, channel: Channel) -> Self {
+    pub fn open(dir: PathBuf, channel: Channel) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<WriteRequest>();
         std::thread::Builder::new()
             .name("duma-log".into())
@@ -62,11 +62,10 @@ impl EventLog {
                         }
                     }
                 }
-            })
-            .expect("log thread");
+            })?;
         let log = Self { tx };
         log.event("log_opened", json!({ "channel_name": channel.as_str() }));
-        log
+        Ok(log)
     }
 
     /// Waits for preceding write attempts to finish. Each line closes its file.
@@ -104,7 +103,7 @@ mod tests {
     #[test]
     fn writes_one_line_per_event() {
         let dir = tempfile::tempdir().unwrap();
-        let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev);
+        let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
         log.event("test", json!({ "a": 1 }));
         log.flush();
         let mut lines = Vec::new();

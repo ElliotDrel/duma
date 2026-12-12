@@ -666,7 +666,7 @@ fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
 fn a11_headless_build_only_disables_the_native_microphone() {
     let native = Native {
         hotkeys: None,
-        client: Default::default(),
+        client: duma_openai::responses::ResponsesClient::new().unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
     assert!(native.record(None, tx).is_err());

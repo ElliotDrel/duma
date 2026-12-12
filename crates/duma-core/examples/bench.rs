@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
         "need {SAMPLE_RATE} Hz mono 16-bit, got {spec:?}"
     );
     let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>()?;
-    let responses = ResponsesClient::new();
+    let responses = ResponsesClient::new()?;
     responses.warm(&key, POLISH.model).await;
 
     for run in 1..=runs {

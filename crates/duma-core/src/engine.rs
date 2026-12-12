@@ -179,7 +179,8 @@ impl Engine {
                 })?;
             Ok(Native {
                 hotkeys,
-                client: duma_openai::responses::ResponsesClient::new(),
+                client: duma_openai::responses::ResponsesClient::new()
+                    .context("creating HTTP client")?,
             })
         })
     }
@@ -190,7 +191,7 @@ impl Engine {
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
         paths.ensure()?;
-        let log = EventLog::open(paths.logs(), Channel::current());
+        let log = EventLog::open(paths.logs(), Channel::current()).context("starting event log")?;
         let (settings, settings_warning) = match Settings::load(&paths.settings()) {
             Ok(settings) => (settings, None),
             Err(error) => (

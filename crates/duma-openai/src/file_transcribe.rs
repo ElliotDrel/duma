@@ -56,7 +56,7 @@ impl ResponsesClient {
                 form = form.text("prompt", prompt);
             }
             let sent = self
-                .http()
+                .http
                 .post(format!("{API_BASE}/audio/transcriptions"))
                 .bearer_auth(api_key)
                 .timeout(timeout)
