@@ -87,7 +87,7 @@ export async function openai(
   body: object,
   timeoutMs: number,
 ) {
-  // Only Responses retries, once, on the same transient failures as the desktop.
+  // Retry transient Responses failures once. Never retry client secret creation.
   for (let attempt = 0;; attempt++) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250));
     const retry = path === "responses" && attempt === 0;

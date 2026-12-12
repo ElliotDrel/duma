@@ -1,5 +1,5 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { openPath } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Settings, type Status } from "./api";
 import { labels, Shortcut } from "./Shortcut";
@@ -70,6 +70,15 @@ export function App() {
       }
     });
     writes.current = pending;
+  }
+
+  async function revealFolder(path: string) {
+    try {
+      await revealItemInDir(path);
+    } catch (error) {
+      clearTimeout(timeout.current);
+      setNotice(`Couldn’t show folder. ${error}`);
+    }
   }
 
   const retry = (statusRetry || settingsRetry) && <>{statusRetry}{settingsRetry}</>;
@@ -177,8 +186,8 @@ export function App() {
         </section>
       </fieldset>
       <footer className="row">
-        <button onClick={() => void openPath(status.logs_dir)}>Open logs</button>
-        <button onClick={() => void openPath(status.data_dir)}>Open data folder</button>
+        <button onClick={() => void revealFolder(status.logs_dir)}>Show logs folder</button>
+        <button onClick={() => void revealFolder(status.data_dir)}>Show data folder</button>
         <small>Duma v{status.version}</small>
       </footer>
     </main>

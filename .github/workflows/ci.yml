@@ -75,7 +75,7 @@ jobs:
         env:
           DUMA_DATA_DIR: ${{ runner.temp }}/duma-bundle-smoke
         run: |
-          pnpm tauri build --ci --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+          pnpm tauri build --ci --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
           image="$RUNNER_TEMP/Duma.dmg"
           mv ../target/release/bundle/dmg/*.dmg "$image"
           volume="$RUNNER_TEMP/duma-volume"

@@ -1,6 +1,6 @@
 # Duma v1 architecture
 
-> **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. End-to-end use requires [Google OAuth and the server secret](../supabase/README.md).
+> **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. [Google OAuth and the server secret](../supabase/README.md) are configured for the private trial.
 
 Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
 
@@ -26,7 +26,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 **Dictate**
 
-1. A stored refresh token counts as signed in, even offline. After binding shortcuts at startup, Duma refreshes in the background to learn the email and prefetch a short-lived client secret from `token`. Duma also prefetches after sign-in. It reuses the secret until 60 seconds before expiry or until a connection fails before the session is ready.
+1. A stored refresh token counts as signed in, even offline. After binding shortcuts at startup, Duma refreshes in the background to learn the email and prefetch a two-hour client secret from `token`. Duma also prefetches after sign-in. It reuses the secret until 60 seconds before expiry or until a connection fails before the session is ready.
 2. Key down starts recording immediately. Audio queues while the app obtains a fresh secret if needed and opens the realtime transcription WebSocket with that secret as its bearer token.
 3. While the key is held, audio streams to OpenAI. On release Duma commits the audio and waits for the final transcript. If transcription fails, the run ends. There is no file upload.
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
@@ -47,7 +47,7 @@ There is no local database and no sync. The app reads the cloud on demand.
 
 ## Paying for users' AI
 
-Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) on the OpenAI project before broadening access. Alerts alone do not stop requests, and enforcement can lag. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. There is no invite list or per-user cap in v1.
+Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) on the OpenAI project before broadening access. Alerts alone do not stop requests, and enforcement can lag. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
 
 ## Speed
 
@@ -58,7 +58,7 @@ Recording starts before the socket connects. Prefetching the client secret remov
 - Text lands in the field the user was in, never anywhere else.
 - The user's clipboard is restored after a paste.
 - No OpenAI API key on the computer or in the repo. The only credential the app stores is the refresh token in the OS credential store. No secret in any log.
-- Measure release-to-text latency and guard against regressions.
+- Measure release-to-text latency manually and compare it with previous runs.
 
 ## Removed from the prototype
 

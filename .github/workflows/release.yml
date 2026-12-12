@@ -80,7 +80,7 @@ jobs:
               echo "$name=${!name}" >> "$GITHUB_ENV"
             done
           else
-            echo "::warning::macOS build is unsigned (APPLE_CERTIFICATE secret not set)"
+            echo "::warning::macOS build uses ad-hoc signing (APPLE_CERTIFICATE secret not set)"
           fi
       # Windows signing (Azure Artifact Signing) is added here once Elliot's account exists.
 
