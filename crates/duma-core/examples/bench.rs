@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use duma_core::config::POLISH;
 use duma_core::prompts::{self, PromptContext};
-use duma_openai::responses::{ResponseRequest, ResponsesClient};
+use duma_openai::responses::ResponsesClient;
 use duma_openai::transcribe::{Connection, SAMPLE_RATE, TranscribeConfig};
 
 const CHUNK_MS: usize = 50;
@@ -57,17 +57,10 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
-        let (instructions, input) = prompts::dictation(&transcript.text, &PromptContext::default());
-        let request = ResponseRequest {
-            model: POLISH.model.to_string(),
-            instructions,
-            input,
-            reasoning_effort: POLISH.reasoning_effort.map(str::to_string),
-            verbosity: None,
-            service_tier: None,
-            store: false,
-            timeout_ms: POLISH.timeout_ms,
-        };
+        let request = POLISH.request(prompts::dictation(
+            &transcript.text,
+            &PromptContext::default(),
+        ));
         let cleanup = responses.create(&key, &request).await;
         let total_ms = released.elapsed().as_millis();
 

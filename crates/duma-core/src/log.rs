@@ -1,7 +1,6 @@
 //! Append-only JSONL event log: `logs/duma-YYYY-MM-DD.jsonl`, one JSON object per line.
 //!
-//! Writes go through a background thread so
-//! logging never delays the hot path. Every line carries `ts`, `event`, `schema`, `channel`, `app_version`, `pid`.
+//! Writes run on a background thread. Every line carries `ts`, `event`, `schema`, `channel`, `app_version`, `pid`.
 
 use std::fs::OpenOptions;
 use std::io::Write;

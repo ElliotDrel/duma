@@ -114,7 +114,7 @@ impl Desktop for Fake {
     fn paste(&self, text: &str, target: Option<&Focus>) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
-            anyhow::bail!("The clipboard could not be saved, so nothing was pasted");
+            anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
         }
         let app = w.app.clone();
         if let Some(target) = target {
@@ -309,7 +309,7 @@ fn backup_failure_explains_why_nothing_was_pasted() {
     let rig = Rig::new();
     rig.fake.world().backup_failure = true;
     assert!(
-        matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so nothing was pasted")
+        matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so Duma left it untouched")
     );
     assert!(rig.fake.world().pastes.is_empty());
 }
@@ -647,4 +647,24 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn registered_shortcuts_round_trip_at_the_boundary() {
+    let bindings = Settings::default().hotkeys.bindings(Mode::Active);
+    let expected = [
+        Action::Dictate,
+        Action::SpellCheck,
+        Action::PasteLast,
+        Action::Cancel,
+    ];
+    assert_eq!(bindings.len(), expected.len());
+    for ((name, _), expected) in bindings.into_iter().zip(expected) {
+        let raw = HotkeyEvent {
+            name,
+            pressed: true,
+            at: Instant::now(),
+        };
+        assert!(matches!(Event::hotkey(raw),Some(Event::Press(action,_)) if action==expected));
+    }
 }

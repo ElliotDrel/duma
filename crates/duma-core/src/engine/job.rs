@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail, ensure};
-use duma_openai::responses::ResponseRequest;
 use duma_openai::transcribe;
 use duma_platform::{Focus, InsertReport};
 use serde::Serialize;
@@ -231,7 +230,6 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
             .await
             .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
-        let output = text::strip_wrapping(&output);
         if output == source {
             return Ok(Ready::Unchanged(source));
         }
@@ -321,8 +319,7 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         let polished = self
             .model(&key, config::POLISH, prompts::dictation(&spoken, &context))
             .await;
-        let polished = polished.ok_or_else(|| anyhow!("Polish failed. Nothing was pasted."))?;
-        let cleaned = text::strip_wrapping(&polished);
+        let cleaned = polished.ok_or_else(|| anyhow!("Polish failed. Nothing was pasted."))?;
         let output = match text::dictation_guard(&spoken, &cleaned) {
             Ok(()) => cleaned,
             Err(reason) => {
@@ -351,28 +348,8 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         if let Some(text) = focus.state.selected_text.as_ref().filter(|s| !s.is_empty()) {
             return Ok(text.clone());
         }
-        // Ctrl+C interrupts the process in a terminal.
-        const TERMINALS: &[&str] = &[
-            "windowsterminal",
-            "powershell",
-            "pwsh",
-            "cmd",
-            "wezterm",
-            "alacritty",
-            "kitty",
-            "terminal",
-            "iterm",
-            "ghostty",
-            "warp",
-        ];
-        let app = format!(
-            "{} {}",
-            focus.app.app_name.as_deref().unwrap_or_default(),
-            focus.app.app_id.as_deref().unwrap_or_default()
-        )
-        .to_lowercase();
         if focus.state.text.is_none()
-            && !TERMINALS.iter().any(|t| app.contains(t))
+            && !text::is_terminal(&focus.app)
             && let Some(text) = self.ports.copy_selection()?
         {
             return Ok(text);
@@ -384,19 +361,10 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
         &mut self,
         key: &str,
         model: ModelConfig,
-        (instructions, input): (String, String),
+        prompt: (String, String),
     ) -> Option<String> {
         self.stage = Stage::Polish;
-        let request = ResponseRequest {
-            model: model.model.into(),
-            instructions,
-            input,
-            reasoning_effort: model.reasoning_effort.map(str::to_owned),
-            verbosity: None,
-            service_tier: None,
-            store: config::OPENAI_STORE,
-            timeout_ms: model.timeout_ms,
-        };
+        let request = model.request(prompt);
         self.mark("model_sent");
         let outcome = self.ports.complete(key, &request).await;
         self.mark("model_done");
@@ -404,8 +372,8 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
             "model".into(),
             json!({"prompt_hash":prompts::hash(&request.instructions),"outcome":outcome}),
         );
-        (outcome.error.is_none() && !text::strip_wrapping(&outcome.text).trim().is_empty())
-            .then_some(outcome.text)
+        let output = text::strip_wrapping(&outcome.text);
+        (outcome.error.is_none() && !output.trim().is_empty()).then_some(output)
     }
 
     pub fn deliver(&mut self, ready: Ready, state: &mut State) -> Outcome {

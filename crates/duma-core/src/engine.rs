@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use duma_platform::hotkeys::{HotkeyEvent, Hotkeys};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -23,7 +23,8 @@ use job::{Job, Outcome};
 use ports::{Desktop, Microphone, Model, Native, Speech};
 
 /// Logical shortcuts. Only the platform adapter deals with names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Dictate,
     SpellCheck,
@@ -46,17 +47,11 @@ enum Event {
     Status(mpsc::Sender<Status>),
 }
 
-impl TryFrom<HotkeyEvent> for Event {
-    type Error = ();
-    fn try_from(event: HotkeyEvent) -> Result<Self, ()> {
-        let action = match event.name.as_str() {
-            "dictate" => Action::Dictate,
-            "spell_check" => Action::SpellCheck,
-            "paste_last" => Action::PasteLast,
-            "cancel" => Action::Cancel,
-            _ => return Err(()),
-        };
-        Ok(if event.pressed {
+impl Event {
+    fn hotkey(event: HotkeyEvent) -> Option<Self> {
+        use serde::de::value::{Error, StrDeserializer};
+        let action = Action::deserialize(StrDeserializer::<Error>::new(&event.name)).ok()?;
+        Some(if event.pressed {
             Self::Press(action, event.at)
         } else {
             Self::Release(action, event.at)
@@ -133,31 +128,25 @@ impl Engine {
         duma_openai::install_crypto_provider();
         Self::spawn(paths, ui, crate::secrets::api_key(), |events, ui| {
             let (tx, rx) = mpsc::channel();
-            let hotkeys = match Hotkeys::start(tx) {
-                Ok(keys) => {
-                    let weak = events.downgrade();
-                    std::thread::Builder::new()
-                        .name("duma-keys".into())
-                        .spawn(move || {
-                            for raw in rx {
-                                let Some(events) = weak.upgrade() else { break };
-                                if let Ok(event) = Event::try_from(raw)
-                                    && events.send(event).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        })?;
-                    Some(keys)
-                }
-                Err(error) => {
+            let hotkeys = Hotkeys::start(tx)
+                .inspect_err(|e| {
                     ui(UiEvent::Message {
                         level: Level::Error,
-                        text: format!("Global shortcuts are unavailable: {error}"),
-                    });
-                    None
-                }
-            };
+                        text: format!("Global shortcuts are unavailable: {e}"),
+                    })
+                })
+                .ok();
+            let weak = events.downgrade();
+            std::thread::Builder::new()
+                .name("duma-keys".into())
+                .spawn(move || {
+                    for event in rx.into_iter().filter_map(Event::hotkey) {
+                        let Some(events) = weak.upgrade() else { break };
+                        if events.send(event).is_err() {
+                            break;
+                        }
+                    }
+                })?;
             Ok(Native {
                 hotkeys,
                 client: Default::default(),
@@ -298,7 +287,14 @@ impl State {
         ports: impl Desktop + Microphone + Speech + Model + Clone + Send + 'static,
     ) {
         self.bind(&ports, Mode::Idle);
-        self.log.event("engine_started",json!({"data_dir":self.paths.root,"api_key_set":self.key.is_some(),"accessibility_trusted":ports.trusted(),"os":std::env::consts::OS,"arch":std::env::consts::ARCH}));
+        self.log.event(
+            "engine_started",
+            json!({
+                "data_dir": self.paths.root, "api_key_set": self.key.is_some(),
+                "accessibility_trusted": ports.trusted(),
+                "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            }),
+        );
         while let Some(event) = rx.recv().await {
             let Event::Press(action, at) = event else {
                 self.command(event, &ports, Mode::Idle);
@@ -311,7 +307,6 @@ impl State {
             let mut job = Job::new(at, &self, ports.clone());
             let (stop, release) = oneshot::channel();
             let mut stop = (action == Action::Dictate).then_some(stop);
-            let mut cancelled = false;
             let result = {
                 let work = job.prepare(action, release);
                 tokio::pin!(work);
@@ -320,9 +315,12 @@ impl State {
                         biased;
                         event = rx.recv() => match event {
                             Some(Event::Press(Action::Cancel, _)) => {
-                                cancelled = true;
-                                let Some(tx) = stop.take() else { break None };
-                                let _ = tx.send(None);
+                                if let Some(tx) = stop.take() {
+                                    // Recording cancellation still stops the device and keeps the WAV.
+                                    let _ = tx.send(None);
+                                    let _ = work.await;
+                                }
+                                break None;
                             }
                             Some(Event::Release(Action::Dictate, at)) => {
                                 if let Some(tx) = stop.take() { let _ = tx.send(Some(at)); }
@@ -336,7 +334,6 @@ impl State {
             };
             let outcome = match result {
                 None => Outcome::Cancelled,
-                Some(_) if cancelled => Outcome::Cancelled,
                 Some(Ok(ready)) => job.deliver(ready, &mut self),
                 Some(Err(error)) => job.failure(error),
             };

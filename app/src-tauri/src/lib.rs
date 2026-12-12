@@ -146,7 +146,10 @@ pub fn run() {
                 .expect("main window config");
             tauri::WebviewWindowBuilder::from_config(&handle, main_config)?.build()?;
             build_tray(&handle)?;
-            if status.api_key.is_none() || !status.accessibility_trusted || status.settings_warning.is_some() {
+            if status.api_key.is_none()
+                || !status.accessibility_trusted
+                || status.settings_warning.is_some()
+            {
                 show_main(&handle);
             }
             if !cfg!(debug_assertions) {
