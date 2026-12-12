@@ -29,7 +29,7 @@ main { max-width: 620px; margin: auto; padding: 16px 22px; }
 fieldset { border: 0; padding: 0; min-width: 0; }
 h1 { font: 400 29px Georgia, serif; }
 h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 7px; }
-header { margin-bottom: 12px; }
+header { position: sticky; top: 0; padding: 6px 0; margin-bottom: 6px; background: var(--bg); }
 small, footer { color: var(--muted); font-size: 12px; }
 small { display: block; line-height: 1.45; }
 .badge {
@@ -71,9 +71,11 @@ label { display: block; }
 }
 .setup { border-color: var(--accent); }
 .step { display: grid; align-items: baseline; grid-template-columns: 112px minmax(0, 1fr); gap: 6px; }
+.step > div { min-width: 0; }
 .step strong { font-size: 13px; font-weight: 500; }
 .step small { margin: 4px 0; }
 .step .row { flex-wrap: wrap; }
+.step select, .step input { min-width: 100px; }
 .step .row .error { width: 100%; }
 .shortcut { min-width: 122px; font-size: 13px; }
 .error { font-size: 13px; color: #b8402e; overflow-wrap: anywhere; }

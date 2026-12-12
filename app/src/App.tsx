@@ -40,14 +40,16 @@ export function App() {
   useEffect(() => {
     const onFocus = () => { void refresh(); void list(); };
     const timer = window.setInterval(() => {
-      if (document.hasFocus() && !statusRetry) void refresh();
+      if (!document.hasFocus()) return;
+      if (!statusRetry) void refresh();
+      if (!inputRetry && !testing) void list();
     }, 2000);
     window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [refresh, list, statusRetry]);
+  }, [refresh, list, statusRetry, inputRetry, testing]);
 
   function saved() {
     clearTimeout(timeout.current);
@@ -58,17 +60,18 @@ export function App() {
   // Keep blur and click saves in order even when the first write is still pending.
   function save(next: Settings) {
     setValue(next);
-    writes.current = writes.current.then(async () => {
+    const pending = writes.current.then(async () => {
       try {
         await api.saveSettings(next);
-        saved();
+        if (writes.current === pending) saved();
         void refresh();
       } catch (error) {
         clearTimeout(timeout.current);
         setNotice(`Couldn’t save settings. ${error}`);
-        await reload();
+        if (writes.current === pending) await reload();
       }
     });
+    writes.current = pending;
   }
 
   const retry = (statusRetry || settingsRetry) && <>{statusRetry}{settingsRetry}</>;
@@ -77,7 +80,7 @@ export function App() {
   const { microphone, tested_microphone, capture, hotkeys } = settings;
   const [devices, denied] = inputs ?? [[], false];
   const selected = devices.find((d) => microphone ? d.id === microphone : d.is_default);
-  const micReady = !denied && !!selected && selected.id === tested_microphone && !micError;
+  const micReady = !testing && !inputRetry && !denied && !!selected && selected.id === tested_microphone && !micError;
   const shortcutsReady = status.listener_running && !status.shortcut_errors.length;
   const setup = !status.api_key || !micReady || !status.accessibility_trusted || !shortcutsReady;
 
@@ -86,7 +89,7 @@ export function App() {
       {status.api_key && (
         <div className="row">
           <span>{status.api_key}</span>
-          <button onClick={() => setChanging(!changing)}>{changing ? "Cancel" : "Change"}</button>
+          <button onClick={() => { setChanging(!changing); setKeyMessage(""); }}>{changing ? "Cancel" : "Change"}</button>
         </div>
       )}
       {(!status.api_key || changing) && (
@@ -136,7 +139,7 @@ export function App() {
     <main>
       <header className="row">
         <h1>Settings{status.channel === "dev" && <span className="badge">dev</span>}</h1>
-        <small role="status">{notice}</small>
+        <small className={notice && notice !== "Saved" ? "error" : ""} role="status">{notice}</small>
       </header>
       {retry}
       {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
@@ -182,7 +185,7 @@ export function App() {
           </label>
           <label>
             Never read text in these apps (one per line)
-            <textarea rows={2} defaultValue={capture.excluded_apps.join("\n")}
+            <textarea rows={2} key={capture.excluded_apps.join("\n")} defaultValue={capture.excluded_apps.join("\n")}
               onBlur={(event) => {
                 const apps = event.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
                 if (apps.join("\n") !== capture.excluded_apps.join("\n")) {
@@ -205,7 +208,7 @@ function Step({ title, done, children }: { title: string; done?: boolean; childr
   return (
     <div className="step">
       <strong>{done !== undefined && <span aria-label={done ? "Done" : "Required"}>{done ? "✓" : "○"} </span>}{title}</strong>
-      {children}
+      <div>{children}</div>
     </div>
   );
 }
@@ -267,8 +270,7 @@ function ApiKeyField({ onSaved }: { onSaved: (message: string) => void }) {
       >
         {checking ? "Checking…" : "Save key"}
       </button>
-      {error && <span className="error">{error}</span>}
+      {error && <span className="error" role="alert">{error}</span>}
     </div>
   );
 }
-
