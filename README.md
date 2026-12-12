@@ -37,7 +37,7 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
-Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for the engine to be idle before installing and restarting. A shortcut pressed between the idle check and shutdown can still be interrupted. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
+Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten seconds of engine inactivity and for Settings to lose focus. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
 
 To publish, bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
 
