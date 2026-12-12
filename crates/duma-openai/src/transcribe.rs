@@ -208,9 +208,7 @@ fn parse(message: Message, record: &mut Transcript, started: Instant) -> Result<
             Value::Null
         })),
         Message::Close(frame) => {
-            let detail = frame
-                .map(|f| format!("{} {}", u16::from(f.code), f.reason))
-                .unwrap_or_default();
+            let detail = frame.map_or_default(|f| format!("{} {}", u16::from(f.code), f.reason));
             record.close = Some(detail.clone());
             Err(anyhow!("server closed the socket: {detail}"))
         }
