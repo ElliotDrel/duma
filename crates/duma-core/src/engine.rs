@@ -69,9 +69,18 @@ impl TryFrom<HotkeyEvent> for Event {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
     Listening,
-    Working { label: &'static str },
-    Done { text: String, ms: u128 },
-    Message { level: Level, text: String },
+    Working {
+        label: &'static str,
+    },
+    Done {
+        text: String,
+        ms: u128,
+        paste_outcome: duma_platform::PasteOutcome,
+    },
+    Message {
+        level: Level,
+        text: String,
+    },
     Idle,
 }
 

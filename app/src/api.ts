@@ -20,7 +20,7 @@ export type Status = {
 export type UiEvent =
   | { type: "listening" }
   | { type: "working"; label: string }
-  | { type: "done"; text: string; ms: number }
+  | { type: "done"; text: string; ms: number; paste_outcome: "Confirmed" | "Unverified" }
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 

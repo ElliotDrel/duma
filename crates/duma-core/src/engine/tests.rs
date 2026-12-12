@@ -13,6 +13,7 @@ struct World {
     bindings: Vec<(String, String)>,
     reads: usize,
     observed: usize,
+    unverified: bool,
     before: String,
     selection: String,
     app: String,
@@ -124,7 +125,11 @@ impl Desktop for Fake {
         w.before.push_str(text);
         w.selection.clear();
         Ok(InsertReport {
-            paste_outcome: PasteOutcome::Confirmed,
+            paste_outcome: if w.unverified {
+                PasteOutcome::Unverified
+            } else {
+                PasteOutcome::Confirmed
+            },
             restored_clipboard: true,
             ..Default::default()
         })
@@ -591,4 +596,17 @@ fn a9_disabled_audio_is_not_reported_saved() {
     rig.fake.world().live.error = Some("offline".into());
     rig.fake.world().fallback.error = Some("offline".into());
     assert!(matches!(rig.dictate(),UiEvent::Message{text,..} if !text.contains("was saved")));
+}
+
+#[test]
+fn a10_only_claim_observed_field_changes_and_record_clipboard_restoration() {
+    for expected in ["Confirmed", "Unverified"] {
+        let rig = Rig::new();
+        rig.fake.world().unverified = expected == "Unverified";
+        let ui = json!(rig.dictate());
+        let report = &rig.runs()[0]["run"]["outcome"]["delivery"]["sent"];
+        assert_eq!(report["paste_outcome"], expected);
+        assert_eq!(report["restored_clipboard"], true);
+        assert_eq!(ui["paste_outcome"], expected);
+    }
 }

@@ -15,8 +15,10 @@ function reduce(view: View | null, event: UiEvent): View | null {
       };
     case "working":
       return { tone: "work", label: event.label, text: "" };
-    case "done":
-      return { tone: "done", label: `Done · ${(event.ms / 1000).toFixed(1)} s`, text: event.text };
+    case "done": {
+      const label = event.paste_outcome === "Confirmed" ? "Field changed" : "Paste sent · unverified";
+      return { tone: "done", label: `${label} · ${(event.ms / 1000).toFixed(1)} s`, text: event.text };
+    }
     case "message":
       return { tone: event.level === "error" ? "error" : "info", label: event.level === "error" ? "Couldn't finish" : "Duma", text: event.text };
     case "idle":

@@ -158,7 +158,11 @@ impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
                 level: Level::Info,
                 text: "Spell check: no changes needed.".into(),
             },
-            Outcome::Completed { output_text, .. } => UiEvent::Done {
+            Outcome::Completed {
+                output_text,
+                delivery: Delivery::Sent(report),
+            } => UiEvent::Done {
+                paste_outcome: report.paste_outcome,
                 text: output_text.clone(),
                 ms: self.at.elapsed().as_millis(),
             },
