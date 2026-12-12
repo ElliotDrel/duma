@@ -1,0 +1,330 @@
+//! The actual engine, driven by shortcut events. Nothing talks to a device or a service.
+use super::*;
+use duma_openai::file_transcribe::FileTranscript;
+use duma_openai::responses::{ResponseOutcome, ResponseRequest};
+use duma_openai::transcribe::Transcript;
+use duma_platform::{FieldState, Focus, InsertReport, PasteOutcome};
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct World {
+    bindings: Vec<(String, String)>,
+    before: String,
+    selection: String,
+    app: String,
+    switch_to: Option<String>,
+    requests: Vec<ResponseRequest>,
+    pastes: Vec<(String, String)>,
+    answer: String,
+    model_failure: bool,
+    backup_failure: bool,
+    live: Transcript,
+    fallback: FileTranscript,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<World>>);
+impl Fake {
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl Microphone for Fake {
+    fn record(
+        &self,
+        _device: Option<String>,
+        chunks: UnboundedSender<Vec<i16>>,
+    ) -> Result<ports::Stop> {
+        Ok(Box::new(move || {
+            let _ = chunks.send(vec![1, 2]);
+            Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
+        }))
+    }
+}
+impl Speech for Fake {
+    async fn live(&self, _key: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+        assert_eq!(audio.recv().await, Some(vec![1, 2]));
+        self.world().live.clone()
+    }
+    async fn fallback(&self, _key: &str, wav: Vec<u8>) -> FileTranscript {
+        assert!(wav.starts_with(b"RIFF"));
+        self.world().fallback.clone()
+    }
+}
+impl Model for Fake {
+    async fn complete(&self, _key: &str, request: &ResponseRequest) -> ResponseOutcome {
+        let mut w = self.world();
+        w.requests.push(request.clone());
+        if let Some(app) = w.switch_to.take() {
+            w.app = app;
+        }
+        ResponseOutcome {
+            text: w.answer.clone(),
+            error: w.model_failure.then(|| "model failed".into()),
+            ..Default::default()
+        }
+    }
+}
+impl Desktop for Fake {
+    fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
+        self.world().bindings = bindings.to_vec();
+        vec![]
+    }
+    fn trusted(&self) -> bool {
+        true
+    }
+    fn focus(&self) -> Focus {
+        let w = self.world();
+        let mut focus = Focus::default();
+        focus.app.app_name = Some(w.app.clone());
+        focus.state = FieldState {
+            text: Some(format!("{}{}", w.before, w.selection)),
+            selection: Some((
+                w.before.encode_utf16().count(),
+                w.selection.encode_utf16().count(),
+            )),
+            selected_text: Some(w.selection.clone()),
+        };
+        focus
+    }
+    fn focused(&self, original: &Focus) -> bool {
+        original.app.app_name.as_ref() == Some(&self.world().app)
+    }
+    fn copy_selection(&self) -> Result<Option<String>> {
+        panic!("unexpected clipboard read")
+    }
+    fn clipboard(&self, _text: &str) -> Result<()> {
+        panic!("unexpected clipboard write")
+    }
+    fn paste(&self, text: &str, target: Option<&Focus>) -> Result<InsertReport> {
+        let mut w = self.world();
+        if w.backup_failure {
+            anyhow::bail!("The clipboard could not be saved, so nothing was pasted");
+        }
+        let app = w.app.clone();
+        if let Some(target) = target {
+            assert_eq!(target.app.app_name.as_ref(), Some(&app));
+        }
+        w.pastes.push((app, text.into()));
+        w.before.push_str(text);
+        w.selection.clear();
+        Ok(InsertReport {
+            paste_outcome: PasteOutcome::Confirmed,
+            restored_clipboard: true,
+            ..Default::default()
+        })
+    }
+}
+
+struct Rig {
+    engine: Engine,
+    fake: Fake,
+    ui: mpsc::Receiver<UiEvent>,
+    dir: TempDir,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::start(tempfile::tempdir().unwrap())
+    }
+    fn start(dir: TempDir) -> Self {
+        let fake = Fake::default();
+        {
+            let mut w = fake.world();
+            w.app = "Editor".into();
+            w.live.text = "hello world".into();
+            w.answer = "Hello, world!".into();
+        }
+        let (tx, ui) = mpsc::channel();
+        let engine = Engine::spawn(
+            Paths::at(dir.path()),
+            Arc::new(move |event| tx.send(event).unwrap()),
+            Some("fake-credential".into()),
+            |_, _| Ok(fake.clone()),
+        )
+        .unwrap();
+        Self {
+            engine,
+            fake,
+            ui,
+            dir,
+        }
+    }
+    fn press(&self, action: Action) {
+        self.engine
+            .events
+            .send(Event::Press(action, Instant::now()))
+            .unwrap();
+    }
+    fn release(&self) {
+        self.engine
+            .events
+            .send(Event::Release(Action::Dictate, Instant::now()))
+            .unwrap();
+    }
+    fn next(&self) -> UiEvent {
+        self.ui
+            .recv_timeout(Duration::from_secs(3))
+            .expect("engine did not advance")
+    }
+    fn finish(&self) -> UiEvent {
+        loop {
+            match self.next() {
+                UiEvent::Working { .. } => continue,
+                event => return event,
+            }
+        }
+    }
+    fn dictate(&self) -> UiEvent {
+        self.press(Action::Dictate);
+        assert!(matches!(self.next(), UiEvent::Listening));
+        self.release();
+        self.finish()
+    }
+}
+
+#[test]
+fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
+    let rig = Rig::new();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(
+        rig.fake.world().pastes,
+        [("Editor".into(), "Hello, world!".into())]
+    );
+    let file = std::fs::read_dir(rig.dir.path().join("audio"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let wav = hound::WavReader::open(file.path()).unwrap();
+    assert_eq!(wav.spec().sample_rate, 24000);
+    assert_eq!(wav.duration(), 2);
+}
+
+#[test]
+fn spell_check_replaces_selection() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "helo world".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.before, "Hello, world!");
+    assert!(w.selection.is_empty());
+    assert_eq!(w.requests[0].input, "<text>\nhelo world\n</text>");
+}
+
+#[test]
+fn paste_last_uses_most_recent_result() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().selection = "typo".into();
+    rig.fake.world().answer = "fixed".into();
+    rig.press(Action::SpellCheck);
+    rig.finish();
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.pastes.len(), 3);
+    assert_eq!(w.pastes[2].1, "fixed");
+    assert_eq!(w.requests.len(), 2);
+}
+
+#[test]
+fn k6_dictation_uses_current_window_when_ready() {
+    let rig = Rig::new();
+    rig.fake.world().switch_to = Some("Mail".into());
+    rig.dictate();
+    assert_eq!(
+        rig.fake.world().pastes,
+        [("Mail".into(), "Hello, world!".into())]
+    );
+}
+
+#[test]
+fn k6_spell_check_requires_original_field_and_keeps_result_for_paste_last() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "helo".into();
+    rig.fake.world().switch_to = Some("Mail".into());
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("field changed")));
+    assert!(rig.fake.world().pastes.is_empty());
+    rig.press(Action::PasteLast);
+    rig.finish();
+    assert_eq!(
+        rig.fake.world().pastes,
+        [("Mail".into(), "Hello, world!".into())]
+    );
+}
+
+#[test]
+fn k4_readable_field_supplies_prompt_context_and_smart_spacing() {
+    let rig = Rig::new();
+    rig.fake.world().before = "Intro".into();
+    rig.dictate();
+    let w = rig.fake.world();
+    assert!(w.requests[0].input.contains("Intro"));
+    assert_eq!(w.pastes[0].1, " Hello, world!");
+}
+
+#[test]
+fn failed_spell_check_never_touches_selection() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "unchanged".into();
+    rig.fake.world().model_failure = true;
+    rig.press(Action::SpellCheck);
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Message {
+            level: Level::Error,
+            ..
+        }
+    ));
+    let w = rig.fake.world();
+    assert_eq!(w.selection, "unchanged");
+    assert!(w.pastes.is_empty());
+}
+
+#[test]
+fn backup_failure_explains_why_nothing_was_pasted() {
+    let rig = Rig::new();
+    rig.fake.world().backup_failure = true;
+    assert!(
+        matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so nothing was pasted")
+    );
+    assert!(rig.fake.world().pastes.is_empty());
+}
+
+#[test]
+fn k1_status_masks_the_injected_key_and_settings_never_contain_it() {
+    let rig = Rig::new();
+    assert_eq!(rig.engine.status().api_key.as_deref(), Some("fak…tial"));
+    assert!(
+        !std::fs::read_to_string(rig.dir.path().join("settings.json"))
+            .unwrap()
+            .contains("fake-credential")
+    );
+}
+
+#[test]
+fn old_settings_json_is_applied_by_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.json"),r#"{"hotkeys":{"dictate":"Alt+D","edit":"Alt+E"},"presets":[],"capture":{"save_audio":false}}"#).unwrap();
+    let rig = Rig::start(dir);
+    assert_eq!(rig.engine.settings().hotkeys.dictate, "Alt+D");
+    assert!(
+        rig.fake
+            .world()
+            .bindings
+            .contains(&("dictate".into(), "Alt+D".into()))
+    );
+    rig.dictate();
+    assert_eq!(
+        std::fs::read_dir(rig.dir.path().join("audio"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

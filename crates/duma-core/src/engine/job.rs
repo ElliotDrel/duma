@@ -1,0 +1,441 @@
+//! A job owns a snapshot of its inputs. Only the engine can authorize delivery.
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use duma_openai::responses::ResponseRequest;
+use duma_openai::transcribe;
+use duma_platform::{Focus, InsertReport};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use super::ports::{Desktop, Microphone, Model, Speech};
+use super::{Action, Level, State, UiEvent, UiSink};
+use crate::config::{self, ModelConfig};
+use crate::log::{EventLog, now_rfc3339};
+use crate::paths::Paths;
+use crate::prompts::{self, PromptContext};
+use crate::settings::Settings;
+use crate::text;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stage {
+    Key,
+    Microphone,
+    Transcription,
+    Fallback,
+    Selection,
+    Polish,
+    Delivery,
+    LastResult,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Run {
+    Dictate {
+        audio: Option<String>,
+        outcome: Outcome,
+    },
+    SpellCheck {
+        outcome: Outcome,
+    },
+    PasteLast {
+        outcome: Outcome,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Completed {
+        output_text: String,
+        delivery: Delivery,
+    },
+    Cancelled,
+    Failed {
+        stage: Stage,
+        error: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Delivery {
+    Sent(InsertReport),
+    Unchanged,
+}
+
+enum CopyPolicy {
+    Allow,
+    Forbid,
+}
+
+pub(super) enum Ready {
+    Cursor(String),
+    Selection(String, Box<Focus>),
+    Unchanged(String),
+}
+
+pub(super) struct Job<P> {
+    ports: P,
+    ui: UiSink,
+    paths: Paths,
+    settings: Settings,
+    key: Option<String>,
+    last: Option<String>,
+    id: Uuid,
+    at: Instant,
+    started_at: String,
+    timings: BTreeMap<&'static str, u128>,
+    stage: Stage,
+    audio: Option<String>,
+    evidence: serde_json::Map<String, Value>,
+}
+
+impl<P: Desktop + Microphone + Speech + Model + Clone + Send + 'static> Job<P> {
+    pub fn new(at: Instant, state: &State, ports: P) -> Self {
+        Self {
+            ports,
+            ui: state.ui.clone(),
+            paths: state.paths.clone(),
+            settings: state.settings.clone(),
+            key: state.key.clone(),
+            last: state.last.clone(),
+            id: Uuid::now_v7(),
+            at,
+            started_at: now_rfc3339(),
+            timings: BTreeMap::new(),
+            stage: Stage::Key,
+            audio: None,
+            evidence: Default::default(),
+        }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        self.timings.insert(name, self.at.elapsed().as_millis());
+    }
+    fn working(&self, label: &'static str) {
+        (self.ui)(UiEvent::Working { label });
+    }
+
+    pub fn failure(&self, error: anyhow::Error) -> Outcome {
+        Outcome::Failed {
+            stage: self.stage,
+            error: error.to_string(),
+        }
+    }
+
+    pub fn finish(mut self, action: Action, outcome: Outcome, log: &EventLog) {
+        self.mark("total");
+        let event = match &outcome {
+            Outcome::Cancelled => UiEvent::Idle,
+            Outcome::Failed { error, .. } => UiEvent::Message {
+                level: Level::Error,
+                text: error.clone(),
+            },
+            Outcome::Completed {
+                delivery: Delivery::Unchanged,
+                ..
+            } => UiEvent::Message {
+                level: Level::Info,
+                text: "Spell check: no changes needed.".into(),
+            },
+            Outcome::Completed { output_text, .. } => UiEvent::Done {
+                text: output_text.clone(),
+                ms: self.at.elapsed().as_millis(),
+            },
+        };
+        let run = match action {
+            Action::Dictate => Run::Dictate {
+                audio: self.audio,
+                outcome,
+            },
+            Action::SpellCheck => Run::SpellCheck { outcome },
+            Action::PasteLast => Run::PasteLast { outcome },
+            Action::Cancel => unreachable!("cancel cannot start a run"),
+        };
+        log.event("run_completed",json!({"run_id":self.id,"started_at":self.started_at,"timings":self.timings,"run":run,"evidence":self.evidence}));
+        (self.ui)(event);
+    }
+
+    pub async fn prepare(
+        &mut self,
+        action: Action,
+        release: oneshot::Receiver<Option<Instant>>,
+    ) -> Result<Ready> {
+        if action == Action::PasteLast {
+            self.stage = Stage::LastResult;
+            return self
+                .last
+                .take()
+                .map(Ready::Cursor)
+                .ok_or_else(|| anyhow!("Nothing to paste yet."));
+        }
+        let key = self
+            .key
+            .take()
+            .ok_or_else(|| anyhow!("Add your OpenAI API key in Duma's settings first."))?;
+        if action == Action::Dictate {
+            return self.dictate(key, release).await;
+        }
+        self.stage = Stage::Selection;
+        let focus = self.ports.focus();
+        let excluded = self.note_focus(&focus);
+        let source = self.selection(
+            &focus,
+            if excluded {
+                CopyPolicy::Forbid
+            } else {
+                CopyPolicy::Allow
+            },
+        )?;
+        self.working("Spell check");
+        let output = self
+            .model(&key, config::SPELL_CHECK, prompts::spell_check(&source))
+            .await
+            .ok_or_else(|| anyhow!("Spell check failed; nothing was changed."))?;
+        let output = text::strip_wrapping(&output, &source);
+        if output == source {
+            return Ok(Ready::Unchanged(source));
+        }
+        Ok(Ready::Selection(output, Box::new(focus)))
+    }
+
+    async fn dictate(
+        &mut self,
+        key: String,
+        release: oneshot::Receiver<Option<Instant>>,
+    ) -> Result<Ready> {
+        self.stage = Stage::Microphone;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop = self
+            .ports
+            .record(self.settings.microphone.clone(), tx)
+            .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
+        self.mark("mic_started");
+        let desktop = self.ports.clone();
+        let focus = tokio::task::spawn_blocking(move || desktop.focus());
+        let speech = self.ports.clone();
+        let live_key = key.clone();
+        let mut live = JoinSet::new();
+        live.spawn(async move { speech.live(&live_key, rx).await });
+        (self.ui)(UiEvent::Listening);
+        let released = release.await?;
+        let (samples, stats) = stop()?;
+        self.mark("mic_stopped");
+        self.evidence.insert("recording".into(), stats);
+        if self.settings.capture.save_audio && !samples.is_empty() {
+            let path = self.paths.audio().join(format!("{}.wav", self.id));
+            if std::fs::write(&path, wav_bytes(&samples)?).is_ok() {
+                self.audio = Some(path.display().to_string());
+            }
+        }
+        let Some(at) = released else {
+            bail!("cancelled")
+        };
+        self.timings
+            .insert("key_released", at.duration_since(self.at).as_millis());
+        self.stage = Stage::Transcription;
+        self.working("Transcribing");
+        let record = live
+            .join_next()
+            .await
+            .expect("one live transcription was started")?;
+        self.mark("transcript_done");
+        let mut spoken = record.text.trim().to_owned();
+        if record.error.is_some() && !record.too_short {
+            self.stage = Stage::Fallback;
+            self.working("Retrying transcription");
+            let fallback = self.ports.fallback(&key, wav_bytes(&samples)?).await;
+            self.mark("fallback_transcript_done");
+            if fallback.error.is_none() {
+                spoken = fallback.text.trim().to_owned();
+            }
+            self.evidence.insert("fallback".into(), json!(fallback));
+        }
+        self.evidence.insert("transcript".into(), json!(record));
+        if spoken.is_empty() {
+            if record.error.is_some() {
+                bail!("Transcription failed; the audio was saved.");
+            }
+            bail!("Didn't catch anything.");
+        }
+        let focus = focus.await?;
+        let excluded = self.note_focus(&focus);
+        let before_cursor =
+            focus.state.text.as_deref().filter(|_| !excluded).map(|t| {
+                text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
+            });
+        let context = PromptContext {
+            app_name: focus.app.app_name,
+            window_title: focus.app.window_title.filter(|_| !excluded),
+            before_cursor,
+        };
+        self.working("Cleaning up");
+        let polished = self
+            .model(&key, config::POLISH, prompts::dictation(&spoken, &context))
+            .await;
+        let output = match polished {
+            Some(output) => {
+                let cleaned = text::strip_wrapping(&output, &spoken);
+                match text::dictation_guard(&spoken, &cleaned) {
+                    Ok(()) => cleaned,
+                    Err(reason) => {
+                        self.evidence.insert("guard_rejected".into(), json!(reason));
+                        text::rules_cleanup(&spoken)
+                    }
+                }
+            }
+            None => text::rules_cleanup(&spoken),
+        };
+        Ok(Ready::Cursor(text::join_with_before(
+            context.before_cursor.as_deref(),
+            &output,
+        )))
+    }
+
+    fn note_focus(&mut self, focus: &Focus) -> bool {
+        self.mark("focus_ready");
+        let excluded = self
+            .settings
+            .is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
+        self.evidence.insert("app".into(), json!(focus.app));
+        self.evidence.insert("field".into(), json!(focus.info));
+        if !excluded && let Some(text) = &focus.state.text {
+            let (before, selected, after) =
+                text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
+            self.evidence.insert("field_context".into(),json!({"before":before,"selected":selected,"after":after,"selection_utf16":focus.state.selection,"field_len_utf16":text::utf16_len(text)}));
+        }
+        excluded
+    }
+
+    fn selection(&self, focus: &Focus, policy: CopyPolicy) -> Result<String> {
+        if let Some(text) = focus.state.selected_text.as_ref().filter(|s| !s.is_empty()) {
+            return Ok(text.clone());
+        }
+        // Ctrl+C interrupts the process in a terminal.
+        const TERMINALS: &[&str] = &[
+            "windowsterminal",
+            "powershell",
+            "pwsh",
+            "cmd",
+            "wezterm",
+            "alacritty",
+            "kitty",
+            "terminal",
+            "iterm",
+            "ghostty",
+            "warp",
+        ];
+        let app = format!(
+            "{} {}",
+            focus.app.app_name.as_deref().unwrap_or_default(),
+            focus.app.app_id.as_deref().unwrap_or_default()
+        )
+        .to_lowercase();
+        if focus.state.text.is_none()
+            && matches!(policy, CopyPolicy::Allow)
+            && !TERMINALS.iter().any(|t| app.contains(t))
+            && let Some(text) = self.ports.copy_selection()?
+        {
+            return Ok(text);
+        }
+        bail!("Select some text first.")
+    }
+
+    async fn model(
+        &mut self,
+        key: &str,
+        model: ModelConfig,
+        (instructions, input): (String, String),
+    ) -> Option<String> {
+        self.stage = Stage::Polish;
+        let request = ResponseRequest {
+            model: model.model.into(),
+            instructions,
+            input,
+            reasoning_effort: model.reasoning_effort.map(str::to_owned),
+            verbosity: None,
+            service_tier: None,
+            store: config::OPENAI_STORE,
+            timeout_ms: model.timeout_ms,
+        };
+        self.mark("model_sent");
+        let outcome = self.ports.complete(key, &request).await;
+        self.mark("model_done");
+        self.evidence.insert(
+            "model".into(),
+            json!({"prompt_hash":prompts::hash(&request.instructions),"outcome":outcome}),
+        );
+        outcome.error.is_none().then_some(outcome.text)
+    }
+
+    pub fn deliver(&mut self, ready: Ready, state: &mut State) -> Outcome {
+        self.stage = Stage::Delivery;
+        let (output, original) = match ready {
+            Ready::Unchanged(output_text) => {
+                return Outcome::Completed {
+                    output_text,
+                    delivery: Delivery::Unchanged,
+                };
+            }
+            Ready::Cursor(text) => (text, None),
+            Ready::Selection(text, focus) => (text, Some(focus)),
+        };
+        state.last = Some(output.clone());
+        match self.paste(&output, original.as_deref()) {
+            Ok(report) => Outcome::Completed {
+                output_text: output,
+                delivery: Delivery::Sent(report),
+            },
+            Err(error) => self.failure(error),
+        }
+    }
+
+    fn paste(&mut self, text: &str, original: Option<&Focus>) -> Result<InsertReport> {
+        let now = self.ports.focus();
+        self.evidence
+            .insert("focus_at_paste".into(), json!(now.app));
+        if now.app.is_elevated {
+            self.ports.clipboard(text)?;
+            bail!(
+                "This app runs as administrator, so Duma can't type into it. The text is on your clipboard."
+            );
+        }
+        ensure!(
+            !now.info.is_secure,
+            "The focused field is a password field; Duma won't paste there."
+        );
+        if let Some(field) = original {
+            ensure!(
+                self.ports.focused(field),
+                "The field changed before the result was ready. Press paste-last to insert it."
+            );
+        }
+        self.mark("paste_started");
+        let report = self.ports.paste(text, Some(original.unwrap_or(&now)))?;
+        self.mark("paste_finished");
+        Ok(report)
+    }
+}
+
+fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: transcribe::SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+    for sample in transcribe::to_pcm16(samples) {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    Ok(cursor.into_inner())
+}

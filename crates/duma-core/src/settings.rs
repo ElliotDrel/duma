@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use crate::engine::Mode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +70,21 @@ pub struct Settings {
     pub capture: Capture,
 }
 
+impl Hotkeys {
+    /// Hotkey bindings as (action name, shortcut).
+    pub(crate) fn bindings(&self, mode: Mode) -> Vec<(String, String)> {
+        let mut bindings = vec![
+            ("dictate".to_string(), self.dictate.clone()),
+            ("spell_check".to_string(), self.spell_check.clone()),
+            ("paste_last".to_string(), self.paste_last.clone()),
+        ];
+        if mode == Mode::Active {
+            bindings.push(("cancel".to_string(), self.cancel.clone()));
+        }
+        bindings
+    }
+}
+
 impl Settings {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
@@ -83,19 +99,6 @@ impl Settings {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, path)?;
         Ok(())
-    }
-
-    /// Hotkey bindings as (action name, shortcut).
-    pub fn bindings(&self, include_cancel: bool) -> Vec<(String, String)> {
-        let mut bindings = vec![
-            ("dictate".to_string(), self.hotkeys.dictate.clone()),
-            ("spell_check".to_string(), self.hotkeys.spell_check.clone()),
-            ("paste_last".to_string(), self.hotkeys.paste_last.clone()),
-        ];
-        if include_cancel {
-            bindings.push(("cancel".to_string(), self.hotkeys.cancel.clone()));
-        }
-        bindings
     }
 
     pub fn is_excluded(&self, app_name: Option<&str>, app_id: Option<&str>) -> bool {
@@ -148,7 +151,19 @@ mod tests {
     #[test]
     fn cancel_binding_only_on_request() {
         let settings = Settings::default();
-        assert!(!settings.bindings(false).iter().any(|(n, _)| n == "cancel"));
-        assert!(settings.bindings(true).iter().any(|(n, _)| n == "cancel"));
+        assert!(
+            !settings
+                .hotkeys
+                .bindings(Mode::Idle)
+                .iter()
+                .any(|(n, _)| n == "cancel")
+        );
+        assert!(
+            settings
+                .hotkeys
+                .bindings(Mode::Active)
+                .iter()
+                .any(|(n, _)| n == "cancel")
+        );
     }
 }

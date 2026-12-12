@@ -156,6 +156,11 @@ mod tests {
     }
 
     #[test]
+    fn a13_guard_currently_accepts_lost_negation() {
+        assert!(dictation_guard("do not approve", "Approve.").is_ok());
+    }
+
+    #[test]
     fn guard_catches_answers_and_drops() {
         assert!(
             dictation_guard(
