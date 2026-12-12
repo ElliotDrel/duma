@@ -3,8 +3,7 @@
 
 /// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
 pub fn is_terminal(app: &duma_platform::AppContext) -> bool {
-    const TERMINALS: &str =
-        "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp";
+    const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
     [app.app_name.as_deref(), app.app_id.as_deref()]
         .into_iter()
         .flatten()
