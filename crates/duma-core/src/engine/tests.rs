@@ -428,7 +428,7 @@ fn press_made_before_the_previous_run_finished_is_dropped() {
         .send(Event::Press(Action::PasteLast, during_run))
         .unwrap();
     // The status reply is ordered after the stale press.
-    let _ = rig.engine.status();
+    rig.engine.status().unwrap();
     assert_eq!(rig.fake.world().pastes.len(), 1);
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
@@ -697,6 +697,16 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn unknown_shortcuts_are_ignored() {
+    let event = HotkeyEvent {
+        name: "unknown".into(),
+        pressed: true,
+        at: Instant::now(),
+    };
+    assert!(Event::hotkey(&event).is_none());
 }
 
 #[test]
