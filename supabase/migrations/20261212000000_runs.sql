@@ -21,20 +21,21 @@ create policy "Read own runs" on public.runs for select to authenticated
   using ((select auth.uid()) = user_id);
 
 -- Check ownership inside the upsert, including when two users race for the same id.
-create function public.begin_run(
-  run_id uuid, owner_id uuid, run_mode text, source_text text, app_name text, stages jsonb
+create function public.save_run(
+  run_id uuid, owner_id uuid, run_mode text, source_text text, app_name text, stages jsonb,
+  result text default null, model_name text default null, error_code text default null
 ) returns boolean language sql set search_path = '' as $$
   with saved as (
-    insert into public.runs (id, user_id, mode, input, app, timings)
-      values (run_id, owner_id, run_mode, source_text, app_name, stages)
+    insert into public.runs (id, user_id, mode, input, app, timings, output, model, error)
+      values (run_id, owner_id, run_mode, source_text, app_name, stages, result, model_name, error_code)
     on conflict (id) do update set
       mode = excluded.mode, input = excluded.input, app = excluded.app,
-      timings = excluded.timings, output = null, model = null, error = null
+      timings = excluded.timings, output = excluded.output, model = excluded.model, error = excluded.error
     where runs.user_id = excluded.user_id
     returning id
   )
   select exists (select from saved);
 $$;
 
-revoke execute on function public.begin_run from public, anon, authenticated;
-grant execute on function public.begin_run to service_role;
+revoke execute on function public.save_run from public, anon, authenticated;
+grant execute on function public.save_run to service_role;
