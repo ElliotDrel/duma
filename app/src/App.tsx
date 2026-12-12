@@ -6,18 +6,34 @@ export function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setStatus(await api.status());
-    setSettings(await api.settings());
+  const refresh = useCallback(async (scope: "all" | "status" = "all") => {
+    setLoadError(null);
+    try {
+      if (scope === "status") {
+        setStatus(await api.status());
+        return;
+      }
+      const [status, settings] = await Promise.all([api.status(), api.settings()]);
+      setStatus(status);
+      setSettings(settings);
+    } catch (error) {
+      setLoadError(String(error));
+    }
   }, []);
 
   useEffect(() => {
     void refresh();
-    const onFocus = () => void api.status().then(setStatus);
+  }, [refresh]);
+
+  const loaded = status !== null && settings !== null;
+  useEffect(() => {
+    if (!loaded) return;
+    const onFocus = () => void refresh("status");
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [refresh]);
+  }, [loaded, refresh]);
 
   const save = async (next: Settings) => {
     try {
@@ -30,7 +46,13 @@ export function App() {
     setTimeout(() => setToast(null), 2200);
   };
 
-  if (!status || !settings) return <div className="loading">Loading…</div>;
+  const retry = loadError !== null && (
+    <div className="setup" role="alert">
+      <p>Couldn’t load {loaded ? "Duma’s status" : "Duma’s settings"}. {loadError}</p>
+      <button onClick={() => void refresh(loaded ? "status" : "all")}>Retry</button>
+    </div>
+  );
+  if (!loaded) return retry || <div className="loading">Loading…</div>;
   const needsSetup = !status.api_key || !status.accessibility_trusted;
 
   return (
@@ -42,6 +64,7 @@ export function App() {
         <div className="nav-foot">v{status.version}</div>
       </aside>
       <main>
+        {retry}
         {needsSetup && <Setup status={status} onChange={refresh} />}
         <SettingsPage settings={settings} status={status} onSave={save} onKeySaved={refresh} />
       </main>
