@@ -124,7 +124,10 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
         show_main(&handle);
     }
     if Channel::current() == Channel::Prod {
-        update::start(handle)?;
+        // Updates are not worth refusing to launch over.
+        if let Err(error) = update::start(handle) {
+            log::error!("starting the updater failed: {error}");
+        }
     }
     Ok(())
 }

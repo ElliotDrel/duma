@@ -24,7 +24,7 @@ Latency bench (needs the key): `cargo run -p duma-core --example bench -- <24kHz
 
 ## Release
 
-Not usable yet: the repo has no `TAURI_SIGNING_PRIVATE_KEY` secret, so a release cannot sign its updates. Once it does: bump `version` in the root `Cargo.toml`, commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`. CI builds the installers and publishes the release. Installed apps check at launch and every four hours, then install and restart when idle.
+Not usable yet: the repo has no `TAURI_SIGNING_PRIVATE_KEY` secret, so a release cannot sign its updates. Once it does: bump `version` in the root `Cargo.toml`, commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`. CI builds the installers and publishes the release. Installed apps check at launch and every four hours, then install and restart once no dictation is running. The check and the restart are not atomic, so a dictation started in that instant is cut off.
 
 ## License
 
