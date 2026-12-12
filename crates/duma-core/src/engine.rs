@@ -58,9 +58,18 @@ impl crate::settings::Hotkeys {
     }
 }
 
+/// Route key presses to global actions or to the focused shortcut field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutMode {
+    Global,
+    Record,
+}
+
 enum Event {
     Press(Action, Instant),
     Release(Action, Instant),
+    RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
     CheckKey(String, mpsc::Sender<KeyCheck>),
@@ -175,6 +184,7 @@ struct State {
     settings_warning: Option<String>,
     key: Option<String>,
     shortcut_errors: Vec<(String, String)>,
+    shortcut_mode: ShortcutMode,
     ui: UiSink,
     log: EventLog,
 }
@@ -239,6 +249,7 @@ impl Engine {
             settings,
             settings_warning,
             shortcut_errors: Vec::new(),
+            shortcut_mode: ShortcutMode::Global,
             key: if startup == Startup::Normal {
                 ports.key()
             } else {
@@ -289,6 +300,11 @@ impl Engine {
         self.request(|reply| Event::Key(key.to_owned(), reply))??;
         Ok(message)
     }
+    /// Temporarily release registered keys so the Settings window can record them.
+    pub fn set_shortcut_mode(&self, mode: ShortcutMode) -> Result<()> {
+        self.request(|reply| Event::RecordShortcut(mode, reply))?
+    }
+
     /// Reports readiness to the shell.
     pub fn status(&self) -> Result<Status> {
         self.request(Event::Status)
@@ -310,7 +326,9 @@ impl State {
                 valid.push((name, binding));
             }
         }
-        failed.extend(ports.bind(&valid));
+        if self.shortcut_mode == ShortcutMode::Global {
+            failed.extend(ports.bind(&valid));
+        }
         if !failed.is_empty() && failed != self.shortcut_errors {
             self.log.event("hotkeys_failed", json!({"failed":failed}));
         }
@@ -319,6 +337,19 @@ impl State {
 
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
+            Event::RecordShortcut(next, reply) => {
+                if next == ShortcutMode::Record && mode == Mode::Active {
+                    let _ = reply.send(Err(anyhow::anyhow!("Finish the current run first.")));
+                    return;
+                }
+                self.shortcut_mode = next;
+                if next == ShortcutMode::Record {
+                    ports.bind(&[]);
+                } else {
+                    self.bind(ports, mode);
+                }
+                let _ = reply.send(Ok(()));
+            }
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
             }
@@ -383,7 +414,10 @@ impl State {
             };
             // Delivery blocks this loop for up to a few seconds. A press made during it queued
             // up behind the run and must not start a second one afterwards.
-            if action == Action::Cancel || idle_since.is_some_and(|idle| at < idle) {
+            if self.shortcut_mode == ShortcutMode::Record
+                || action == Action::Cancel
+                || idle_since.is_some_and(|idle| at < idle)
+            {
                 continue;
             }
             self.bind(&ports, Mode::Active);

@@ -5,7 +5,7 @@ mod update;
 
 use std::sync::Arc;
 
-use duma_core::engine::{Engine, Startup, Status, UiEvent, UiSink};
+use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::paths::{Channel, Paths};
 use duma_core::settings::Settings;
 use tauri::menu::{Menu, MenuItem};
@@ -47,6 +47,16 @@ async fn set_api_key(engine: State<'_, Engine>, key: String) -> CommandResult<&'
 }
 
 #[tauri::command]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
+fn set_shortcut_mode(engine: State<'_, Engine>, mode: ShortcutMode) -> CommandResult<()> {
+    engine.set_shortcut_mode(mode).map_err(err)
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle"
+)]
 fn restart(app: AppHandle) {
     app.request_restart();
 }
@@ -229,6 +239,7 @@ pub fn run() -> tauri::Result<()> {
             set_api_key,
             request_accessibility,
             restart,
+            set_shortcut_mode,
         ])
         .run(context)
 }

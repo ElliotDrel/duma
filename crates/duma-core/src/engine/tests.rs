@@ -9,10 +9,15 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 #[derive(Default)]
+struct Listener {
+    errors: Vec<(String, String)>,
+    stopped: bool,
+}
+
+#[derive(Default)]
 struct World {
     bindings: Vec<(String, String)>,
-    binding_errors: Vec<(String, String)>,
-    listener_stopped: bool,
+    listener: Listener,
     keychain: Option<String>,
     check: Option<KeyCheck>,
     checked: Vec<String>,
@@ -87,10 +92,10 @@ impl Ports for Fake {
             ..Default::default()
         }
     }
-    async fn check_key(&self, key: &str) -> KeyCheck {
+    fn check_key(&self, key: &str) -> impl Future<Output = KeyCheck> + Send {
         let mut w = self.world();
         w.checked.push(key.to_owned());
-        w.check.unwrap_or(KeyCheck::Accepted)
+        std::future::ready(w.check.unwrap_or(KeyCheck::Accepted))
     }
     fn key(&self) -> Option<String> {
         self.world().keychain.clone()
@@ -101,10 +106,10 @@ impl Ports for Fake {
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
         self.world().bindings = bindings.to_vec();
-        self.world().binding_errors.clone()
+        self.world().listener.errors.clone()
     }
     fn running(&self) -> bool {
-        !self.world().listener_stopped
+        !self.world().listener.stopped
     }
     fn trusted(&self) -> bool {
         true
@@ -822,14 +827,14 @@ fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
     let rig = Rig::new();
     let mut settings = rig.engine.settings().unwrap();
     let failures = vec![(DICTATE.to_owned(), "unavailable".to_owned())];
-    rig.fake.world().binding_errors.clone_from(&failures);
+    rig.fake.world().listener.errors.clone_from(&failures);
     rig.engine.set_settings(settings.clone()).unwrap();
     assert_eq!(rig.engine.status().unwrap().shortcut_errors, failures);
-    rig.fake.world().listener_stopped = true;
+    rig.fake.world().listener.stopped = true;
     let status = rig.engine.status().unwrap();
     assert!(!status.listener_running);
     assert_eq!(status.shortcut_errors, failures);
-    rig.fake.world().binding_errors.clear();
+    rig.fake.world().listener.errors.clear();
     settings
         .hotkeys
         .cancel
@@ -838,7 +843,20 @@ fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
     assert_eq!(rig.engine.status().unwrap().shortcut_errors[0].0, CANCEL);
     settings.hotkeys.cancel = "Escape".into();
     rig.engine.set_settings(settings).unwrap();
-    assert!(rig.engine.status().unwrap().shortcut_errors.is_empty());
+    assert_eq!(rig.engine.status().unwrap().shortcut_errors, []);
+}
+
+#[test]
+fn recording_a_shortcut_releases_the_hook_but_never_interrupts_a_run() {
+    let rig = Rig::new();
+    rig.engine.set_shortcut_mode(ShortcutMode::Record).unwrap();
+    assert_eq!(rig.fake.world().bindings.len(), 0);
+    rig.engine.set_shortcut_mode(ShortcutMode::Global).unwrap();
+    assert_eq!(rig.fake.world().bindings.len(), 3);
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    assert!(rig.engine.set_shortcut_mode(ShortcutMode::Record).is_err());
+    cancel(&rig);
 }
 
 #[test]

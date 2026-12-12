@@ -1,6 +1,7 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState } from "react";
+import { Shortcut } from "./Shortcut";
 import { api, type Settings, type Status } from "./api";
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
@@ -225,11 +226,9 @@ function SettingsPage({
       <h2>Shortcuts</h2>
       <div className="card grid2">
         {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((k) => (
-          <label key={k}>
-            {{ dictate: "Dictate (hold to talk)", spell_check: "Spell check the selection", paste_last: "Paste last result", cancel: "Cancel (while active)" }[k]}
-            <input value={draft.hotkeys[k]} onChange={(e) => set("hotkeys", { ...draft.hotkeys, [k]: e.target.value })} />
-            <span className="error">{status.shortcut_errors.find(([name]) => name === k)?.[1]}</span>
-          </label>
+          <Shortcut key={k} action={k} value={settings.hotkeys[k]}
+            error={status.shortcut_errors.find(([name]) => name === k)?.[1]}
+            save={(value) => void onSave({ ...settings, hotkeys: { ...settings.hotkeys, [k]: value } })} />
         ))}
       </div>
 

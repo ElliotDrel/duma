@@ -33,6 +33,7 @@ export const api = {
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   setApiKey: (key: string) => invoke<string>("set_api_key", { key }),
+  setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),
   restart: () => invoke<void>("restart"),
   requestAccessibility: () => invoke<void>("request_accessibility"),
 };
