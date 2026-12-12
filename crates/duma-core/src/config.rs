@@ -18,9 +18,8 @@ pub const POLISH: ModelConfig = ModelConfig {
 
 /// Corrects the selection for spell check.
 pub const SPELL_CHECK: ModelConfig = ModelConfig {
-    model: "gpt-6.1-terra",
-    reasoning_effort: Some("none"),
     timeout_ms: 15000,
+    ..POLISH
 };
 
 /// Used with the recorded audio when streaming transcription fails.

@@ -349,3 +349,18 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
         assert_eq!(crate::text::strip_wrapping(s), s);
     }
 }
+
+#[test]
+fn g20_both_requests_use_luna_with_no_reasoning() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().selection = "helo".into();
+    rig.press(Action::SpellCheck);
+    rig.finish();
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 2);
+    for request in &w.requests {
+        assert_eq!(request.body()["model"], "gpt-6-luna");
+        assert_eq!(request.body()["reasoning"]["effort"], "none");
+    }
+}
