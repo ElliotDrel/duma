@@ -45,7 +45,7 @@ async function save({ supabase, serviceKey }: Context, body: object) {
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     throw new Failure("internal");
   }
   const saved = await response.json();

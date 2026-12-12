@@ -46,7 +46,7 @@ export function endpoint(
         headers: { apikey: publishableKey, authorization },
       });
       if (!auth.ok) {
-        await auth.body?.cancel();
+        await auth.body?.cancel().catch(() => {});
         throw new Failure(
           [400, 401, 403].includes(auth.status) ? "unauthorized" : "internal",
         );
@@ -70,9 +70,10 @@ export function endpoint(
         headers: { "Cache-Control": "no-store" },
       });
     } catch (error) {
-      // The only server-side trace of a bug or a bad setup. Failures are expected outcomes.
-      if (!(error instanceof Failure)) console.error("unexpected error", error);
       const { code, message } = failure(error);
+      // The only server-side trace of a bug, a bad setup or an outage. The stack
+      // says which step failed; it never holds the user's text or a key.
+      if (code === "internal") console.error("internal error", error);
       return Response.json({ error: { code, message } }, {
         status: errors[code][0],
       });
@@ -110,7 +111,7 @@ export async function openai(
       throw new Failure(timedOut(error) ? "timeout" : "upstream");
     }
     if (!response.ok) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       // The status is the only clue to a wrong model name or a bad key.
       console.error(`openai ${path} answered ${response.status}`);
       if (

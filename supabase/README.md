@@ -3,7 +3,8 @@
 Google sign-in is configured for PKCE with `http://127.0.0.1:53682/callback`.
 A signed-in user can read their own `runs`, which is what paste last needs.
 `token` issues a transcription secret. `polish` saves the input before calling
-OpenAI, then saves the result or error.
+OpenAI, then saves the result or error. That second save is best effort: if it
+fails the user still gets the text and the row keeps no result.
 
 Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
 using the default publishable key. This happens in the handler so a failed
