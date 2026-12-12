@@ -8,6 +8,8 @@ use std::path::Path;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::paths::Channel;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Hotkeys {
@@ -23,12 +25,7 @@ pub struct Hotkeys {
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self {
-            dictate: "Ctrl+Alt+Space".into(),
-            spell_check: "Ctrl+Alt+1".into(),
-            paste_last: "Ctrl+Alt+V".into(),
-            cancel: "Escape".into(),
-        }
+        Channel::current().hotkeys()
     }
 }
 
@@ -71,10 +68,15 @@ pub struct Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut settings: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Earlier dev builds saved the entire production set on first launch.
+        if Channel::current() == Channel::Dev && settings.hotkeys == Channel::Prod.hotkeys() {
+            settings.hotkeys = Channel::Dev.hotkeys();
+        }
+        settings
     }
 
     /// Atomic write: a crash mid-save never leaves a truncated file.
@@ -111,6 +113,21 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_legacy_defaults_follow_the_channel_but_custom_bindings_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut old = Settings {
+            hotkeys: Channel::Prod.hotkeys(),
+            ..Settings::default()
+        };
+        old.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).hotkeys, Hotkeys::default());
+        old.hotkeys.dictate = "Ctrl+Shift+D".into();
+        old.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), old);
+    }
 
     #[test]
     fn old_settings_file_still_loads() {

@@ -13,12 +13,12 @@ There are no installers yet. Run it from source (below).
 Requirements: Rust (stable), Node 26, pnpm.
 
 ```sh
-cd app && pnpm install && pnpm tauri dev   # run the app (dev channel, separate data folder)
+cd app && pnpm install && pnpm tauri dev   # run the app beside the installed build
 cargo test --workspace                     # tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Put `OPENAI_API_KEY=...` in a `.env` at the repo root for local runs (gitignored; debug builds only).
+Dev uses `Duma.Dev` and adds `Shift` to each default shortcut, including cancel. Existing custom shortcut sets are preserved. Put `OPENAI_API_KEY=...` in a `.env` at the repo root for local runs (gitignored; debug builds only). Both builds still use the same OS keychain entry.
 
 Latency bench (needs the key): `cargo run -p duma-core --example bench -- <24kHz-mono-16bit.wav> [runs]`
 

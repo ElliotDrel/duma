@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use duma_core::engine::UiEvent;
+use duma_core::paths::Channel;
 use tauri::{AppHandle, Manager, WebviewUrl};
 
 pub const LABEL: &str = "overlay";
@@ -40,7 +41,7 @@ fn position(app: &AppHandle) -> Option<(f64, f64)> {
 pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     let (x, y) = position(app).unwrap_or((200.0, 200.0));
     tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
-        .title("Duma")
+        .title(Channel::current().display_name())
         .inner_size(WIDTH, HEIGHT)
         .position(x, y)
         .resizable(false)
@@ -62,7 +63,7 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     let (x, y) = position(app).unwrap_or((200.0, 200.0));
     let panel = PanelBuilder::<_, DumaOverlayPanel>::new(app, LABEL)
         .url(WebviewUrl::App("overlay.html".into()))
-        .title("Duma")
+        .title(Channel::current().display_name())
         .position(tauri::Position::Logical(tauri::LogicalPosition { x, y }))
         .size(tauri::Size::Logical(tauri::LogicalSize {
             width: WIDTH,

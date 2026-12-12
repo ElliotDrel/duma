@@ -55,18 +55,13 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::with_id(app, "open", "Open Duma", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Duma", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
-    let channel = Channel::current();
     TrayIconBuilder::with_id("duma")
         .icon(
             app.default_window_icon()
                 .cloned()
                 .ok_or("missing app icon")?,
         )
-        .tooltip(if channel == Channel::Dev {
-            "Duma (dev)"
-        } else {
-            "Duma"
-        })
+        .tooltip(Channel::current().display_name())
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -119,7 +114,7 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
         .find(|w| w.label == "main")
         .ok_or("missing main window config")?;
     tauri::WebviewWindowBuilder::from_config(&handle, main_config)
-        .and_then(|builder| builder.build())
+        .and_then(|builder| builder.title(Channel::current().display_name()).build())
         .map_err(|error| format!("creating main window: {error}"))?;
     build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
     if smoke {
@@ -137,6 +132,10 @@ fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Er
 /// Starts the desktop app or checks its startup path and exits.
 pub fn run() {
     let smoke = std::env::args_os().any(|arg| arg == "--startup-smoke");
+    let mut context = tauri::generate_context!();
+    // Set the identity before Tauri creates webview profiles or initializes plugins.
+    let config = context.config_mut();
+    config.identifier = Channel::current().identifier(&config.identifier);
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
     if !smoke {
@@ -188,6 +187,6 @@ pub fn run() {
             set_api_key,
             request_accessibility,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Duma");
 }
