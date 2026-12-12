@@ -399,6 +399,23 @@ fn g20_both_requests_use_luna_with_no_reasoning() {
 }
 
 #[test]
+fn press_made_before_the_previous_run_finished_is_dropped() {
+    let rig = Rig::new();
+    let during_run = Instant::now();
+    rig.dictate();
+    rig.engine
+        .events
+        .send(Event::Press(Action::PasteLast, during_run))
+        .unwrap();
+    // The status reply is ordered after the stale press.
+    let _ = rig.engine.status();
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+}
+
+#[test]
 fn failed_polish_still_delivers_the_spoken_words() {
     let rig = Rig::new();
     rig.fake.world().model_failure = true;
