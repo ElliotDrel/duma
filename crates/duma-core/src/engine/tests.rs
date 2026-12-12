@@ -399,6 +399,18 @@ fn g20_both_requests_use_luna_with_no_reasoning() {
 }
 
 #[test]
+fn status_reports_busy_only_while_a_run_is_active() {
+    let rig = Rig::new();
+    assert!(!rig.engine.status().busy);
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    assert!(rig.engine.status().busy);
+    rig.release();
+    rig.finish();
+    assert!(!rig.engine.status().busy);
+}
+
+#[test]
 fn press_made_before_the_previous_run_finished_is_dropped() {
     let rig = Rig::new();
     let during_run = Instant::now();

@@ -9,6 +9,8 @@ use crate::engine::Mode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::paths::Channel;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Hotkeys {
@@ -24,12 +26,7 @@ pub struct Hotkeys {
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self {
-            dictate: "Ctrl+Alt+Space".into(),
-            spell_check: "Ctrl+Alt+1".into(),
-            paste_last: "Ctrl+Alt+V".into(),
-            cancel: "Escape".into(),
-        }
+        Channel::current().hotkeys()
     }
 }
 
@@ -97,7 +94,11 @@ impl Settings {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Ok(settings) = serde_json::from_slice(&bytes) {
+        if let Ok(mut settings) = serde_json::from_slice::<Self>(&bytes) {
+            // Earlier dev builds saved the entire production set on first launch.
+            if Channel::current() == Channel::Dev && settings.hotkeys == Channel::Prod.hotkeys() {
+                settings.hotkeys = Channel::Dev.hotkeys();
+            }
             return Ok(settings);
         }
         let backup = Self::preserve(path, &bytes)?;
@@ -141,6 +142,21 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_legacy_defaults_follow_the_channel_but_custom_bindings_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut old = Settings {
+            hotkeys: Channel::Prod.hotkeys(),
+            ..Settings::default()
+        };
+        old.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().hotkeys, Hotkeys::default());
+        old.hotkeys.dictate = "Ctrl+Shift+D".into();
+        old.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), old);
+    }
 
     #[test]
     fn old_settings_file_still_loads() {

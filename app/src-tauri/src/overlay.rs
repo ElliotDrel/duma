@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use duma_core::engine::UiEvent;
+use duma_core::paths::Channel;
 use tauri::{AppHandle, Manager, WebviewUrl};
 
-pub const LABEL: &str = "overlay";
+const LABEL: &str = "overlay";
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
 const BOTTOM_MARGIN: f64 = 72.0;
@@ -37,35 +38,32 @@ fn position(app: &AppHandle) -> Option<(f64, f64)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn create(app: &AppHandle) {
+pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     let (x, y) = position(app).unwrap_or((200.0, 200.0));
-    let built =
-        tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
-            .title("Duma")
-            .inner_size(WIDTH, HEIGHT)
-            .position(x, y)
-            .resizable(false)
-            .decorations(false)
-            .transparent(true)
-            .shadow(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .focusable(false)
-            .focused(false)
-            .visible(false)
-            .build();
-    if let Err(error) = built {
-        log::error!("creating the overlay failed: {error}");
-    }
+    tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
+        .title(Channel::current().display_name())
+        .inner_size(WIDTH, HEIGHT)
+        .position(x, y)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .focused(false)
+        .visible(false)
+        .build()?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub fn create(app: &AppHandle) {
+pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     use tauri_nspanel::{CollectionBehavior, PanelBuilder, PanelLevel, StyleMask};
     let (x, y) = position(app).unwrap_or((200.0, 200.0));
-    let built = PanelBuilder::<_, DumaOverlayPanel>::new(app, LABEL)
+    let panel = PanelBuilder::<_, DumaOverlayPanel>::new(app, LABEL)
         .url(WebviewUrl::App("overlay.html".into()))
-        .title("Duma")
+        .title(Channel::current().display_name())
         .position(tauri::Position::Logical(tauri::LogicalPosition { x, y }))
         .size(tauri::Size::Logical(tauri::LogicalSize {
             width: WIDTH,
@@ -77,17 +75,20 @@ pub fn create(app: &AppHandle) {
         .no_activate(true)
         .corner_radius(0.0)
         .style_mask(StyleMask::empty().borderless().nonactivating_panel())
-        .with_window(|w| w.decorations(false).transparent(true).focusable(false))
+        .with_window(|w| {
+            w.visible(false)
+                .decorations(false)
+                .transparent(true)
+                .focusable(false)
+        })
         .collection_behavior(
             CollectionBehavior::new()
                 .can_join_all_spaces()
                 .full_screen_auxiliary(),
         )
-        .build();
-    match built {
-        Ok(panel) => panel.hide(),
-        Err(error) => log::error!("creating the overlay panel failed: {error}"),
-    }
+        .build()?;
+    panel.hide();
+    Ok(())
 }
 
 fn show(app: &AppHandle) {
@@ -157,7 +158,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 }
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
-pub fn on_event(app: &AppHandle, event: &UiEvent) {
+pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
         UiEvent::Listening | UiEvent::Working { .. } => show(app),
         UiEvent::Done { .. } => hide_after(app, Duration::from_millis(900)),

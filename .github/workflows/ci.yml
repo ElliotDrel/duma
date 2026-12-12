@@ -46,3 +46,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+
+      # Embed both pages so startup never depends on a Vite server.
+      - name: Build desktop app
+        run: cargo build -p duma --features custom-protocol
+      - name: Smoke test tray and windows
+        timeout-minutes: 2
+        env:
+          DUMA_DATA_DIR: ${{ runner.temp }}/duma-startup-smoke
+        run: ./target/debug/duma --startup-smoke

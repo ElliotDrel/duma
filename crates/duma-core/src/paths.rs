@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+use crate::settings::Hotkeys;
+
+/// The desktop identity shared by the engine and shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
@@ -14,6 +17,7 @@ pub enum Channel {
 }
 
 impl Channel {
+    /// Debug builds and explicit development runs use the dev identity.
     pub fn current() -> Self {
         if cfg!(debug_assertions) || std::env::var_os("DUMA_DEV").is_some() {
             Self::Dev
@@ -22,10 +26,52 @@ impl Channel {
         }
     }
 
+    /// Stable channel name for status and logs.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Prod => "prod",
             Self::Dev => "dev",
+        }
+    }
+
+    /// Tauri also uses this identifier for its single-instance mutex or socket.
+    pub fn identifier(self, bundle_id: &str) -> String {
+        match self {
+            Self::Prod => bundle_id.to_owned(),
+            Self::Dev => format!("{bundle_id}.dev"),
+        }
+    }
+
+    /// Title shared by the tray and windows.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Prod => "Duma",
+            Self::Dev => "Duma (dev)",
+        }
+    }
+
+    fn data_folder(self) -> &'static str {
+        match self {
+            Self::Prod => "Duma",
+            Self::Dev => "Duma.Dev",
+        }
+    }
+
+    pub(crate) fn hotkeys(self) -> Hotkeys {
+        let (dictate, spell_check, paste_last, cancel) = match self {
+            Self::Prod => ("Ctrl+Alt+Space", "Ctrl+Alt+1", "Ctrl+Alt+V", "Escape"),
+            Self::Dev => (
+                "Ctrl+Alt+Shift+Space",
+                "Ctrl+Alt+Shift+1",
+                "Ctrl+Alt+Shift+V",
+                "Shift+Escape",
+            ),
+        };
+        Hotkeys {
+            dictate: dictate.into(),
+            spell_check: spell_check.into(),
+            paste_last: paste_last.into(),
+            cancel: cancel.into(),
         }
     }
 }
@@ -41,12 +87,8 @@ impl Paths {
             return Self { root: root.into() };
         }
         let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
-        let name = match channel {
-            Channel::Prod => "Duma",
-            Channel::Dev => "Duma.Dev",
-        };
         Self {
-            root: base.join(name),
+            root: base.join(channel.data_folder()),
         }
     }
 
@@ -67,5 +109,35 @@ impl Paths {
     pub fn ensure(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.logs())?;
         std::fs::create_dir_all(self.audio())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    #[test]
+    fn dev_and_prod_have_disjoint_identities_and_shortcuts() {
+        let prod = Channel::Prod;
+        let dev = Channel::Dev;
+        let bundle = "app.duma.desktop";
+        assert_eq!(prod.identifier(bundle), bundle);
+        assert_ne!(dev.identifier(bundle), prod.identifier(bundle));
+        assert_ne!(dev.data_folder(), prod.data_folder());
+        assert_ne!(dev.display_name(), prod.display_name());
+        let mut shortcuts = std::collections::HashSet::new();
+        for channel in [prod, dev] {
+            let settings = Settings {
+                hotkeys: channel.hotkeys(),
+                ..Settings::default()
+            };
+            for (_, shortcut) in settings.hotkeys.bindings(crate::engine::Mode::Active) {
+                assert!(
+                    shortcuts.insert(shortcut.clone()),
+                    "duplicate shortcut {shortcut}"
+                );
+            }
+        }
     }
 }

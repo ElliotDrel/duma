@@ -14,7 +14,6 @@
       {
         "label": "main",
         "create": false,
-        "title": "Duma",
         "url": "index.html",
         "width": 1040,
         "height": 720,
@@ -24,7 +23,8 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost",
+      "devCsp": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420"
     }
   },
   "plugins": {

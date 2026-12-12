@@ -1,6 +1,7 @@
 //! Tauri shell: tray, overlay, main window and the commands the UI calls. All real work is in `duma-core`.
 
 mod overlay;
+mod update;
 
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ fn request_accessibility() {
     duma_core::platform::request_accessibility();
 }
 
-pub fn show_main(app: &AppHandle) {
+fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -50,18 +51,17 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let open = MenuItem::with_id(app, "open", "Open Duma", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Duma", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
-    let channel = Channel::current();
     TrayIconBuilder::with_id("duma")
-        .icon(app.default_window_icon().cloned().expect("app icon"))
-        .tooltip(if channel == Channel::Dev {
-            "Duma (dev)"
-        } else {
-            "Duma"
-        })
+        .icon(
+            app.default_window_icon()
+                .cloned()
+                .ok_or("missing app icon")?,
+        )
+        .tooltip(Channel::current().display_name())
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -83,77 +83,94 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Checks GitHub Releases at launch and, if a newer signed build exists, installs it and restarts.
-/// Runs only in release builds; dev builds never self-update.
-async fn update_on_launch(app: AppHandle) {
-    use tauri_plugin_updater::UpdaterExt;
-    let engine = app.state::<Engine>();
-    let result = async {
-        let Some(update) = app.updater()?.check().await? else {
-            return Ok::<_, tauri_plugin_updater::Error>(None);
-        };
-        let version = update.version.clone();
-        update.download_and_install(|_, _| {}, || {}).await?;
-        Ok(Some(version))
-    }
-    .await;
-    match result {
-        Ok(Some(version)) => {
-            engine.log_event(
-                "update_installed",
-                serde_json::json!({ "version": version }),
-            );
-            app.restart();
+fn setup(app: &mut tauri::App, smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+    if let Err(error) = overlay::create(&handle) {
+        if smoke {
+            return Err(format!("creating overlay: {error}").into());
         }
-        Ok(None) => engine.log_event("update_none", serde_json::json!({})),
-        Err(error) => engine.log_event(
-            "update_failed",
-            serde_json::json!({ "error": error.to_string() }),
-        ),
+        log::error!("creating the overlay failed: {error}");
     }
+    let ui_handle = handle.clone();
+    let ui: UiSink = Arc::new(move |event: UiEvent| {
+        if !smoke {
+            overlay::on_event(&ui_handle, &event);
+            let _ = ui_handle.emit("duma://ui", &event);
+        }
+    });
+    let engine = Engine::start(Paths::for_channel(Channel::current()), ui)
+        .map_err(|error| format!("starting engine: {error:#}"))?;
+    let status = engine.status();
+    app.manage(engine);
+    // The page must not invoke commands until the engine is managed.
+    let main_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .ok_or("missing main window config")?;
+    tauri::WebviewWindowBuilder::from_config(&handle, main_config)
+        .and_then(|builder| builder.title(Channel::current().display_name()).build())
+        .map_err(|error| format!("creating main window: {error}"))?;
+    build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
+    if smoke {
+        return Ok(());
+    }
+    if status.api_key.is_none()
+        || !status.accessibility_trusted
+        || status.settings_warning.is_some()
+    {
+        show_main(&handle);
+    }
+    if Channel::current() == Channel::Prod {
+        // Updates are not worth refusing to launch over.
+        if let Err(error) = update::start(handle) {
+            log::error!("starting the updater failed: {error}");
+        }
+    }
+    Ok(())
 }
 
+/// Starts the desktop app or checks its startup path and exits.
 pub fn run() {
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let smoke = std::env::args_os().any(|arg| arg == "--startup-smoke");
+    let mut context = tauri::generate_context!();
+    // Set the identity before Tauri creates webview profiles or initializes plugins.
+    let config = context.config_mut();
+    config.identifier = Channel::current().identifier(&config.identifier);
+    let mut builder = tauri::Builder::default();
+    // Forwarding to an existing instance would exit successfully without running setup.
+    if !smoke {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app)
-        }))
-        .plugin(tauri_plugin_opener::init());
+        }));
+    }
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
 
     builder
-        .setup(|app| {
-            let handle = app.handle().clone();
-            overlay::create(&handle);
-            let ui_handle = handle.clone();
-            let ui: UiSink = Arc::new(move |event: UiEvent| {
-                overlay::on_event(&ui_handle, &event);
-                let _ = ui_handle.emit("duma://ui", &event);
-            });
-            let engine = Engine::start(Paths::for_channel(Channel::current()), ui)?;
-            let status = engine.status();
-            app.manage(engine);
-            // The main window is `create: false` in the config so its page can't call a command
-            // before the engine above is managed.
-            let main_config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|w| w.label == "main")
-                .expect("main window config");
-            tauri::WebviewWindowBuilder::from_config(&handle, main_config)?.build()?;
-            build_tray(&handle)?;
-            if status.api_key.is_none()
-                || !status.accessibility_trusted
-                || status.settings_warning.is_some()
-            {
-                show_main(&handle);
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            let result = setup(app, smoke);
+            if !smoke {
+                return result;
             }
-            if !cfg!(debug_assertions) {
-                tauri::async_runtime::spawn(update_on_launch(handle.clone()));
+            // Close WebView2 controllers before the process unloads their native windows.
+            #[cfg(windows)]
+            for window in app.webview_windows().into_values() {
+                window.as_ref().close()?;
+            }
+            match result {
+                Ok(()) => {
+                    println!("Duma startup smoke passed (engine, overlay, main window, tray)");
+                    app.handle().exit(0);
+                }
+                Err(error) => {
+                    eprintln!("Duma startup smoke failed: {error}");
+                    app.handle().exit(1);
+                }
             }
             Ok(())
         })
@@ -173,6 +190,6 @@ pub fn run() {
             set_api_key,
             request_accessibility,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Duma");
 }

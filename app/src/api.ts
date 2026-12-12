@@ -12,6 +12,7 @@ export type Status = {
   api_key: string | null;
   settings_warning: string | null;
   accessibility_trusted: boolean;
+  busy: boolean;
   data_dir: string;
   logs_dir: string;
   channel: string;

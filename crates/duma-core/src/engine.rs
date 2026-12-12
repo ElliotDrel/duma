@@ -105,6 +105,8 @@ pub struct Status {
     pub api_key: Option<String>,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
+    /// A dictation, spell check or paste is in progress.
+    pub busy: bool,
     pub data_dir: String,
     pub logs_dir: String,
     pub channel: &'static str,
@@ -256,6 +258,7 @@ impl State {
                     settings_warning: self.settings_warning.clone(),
                     api_key: self.key.as_deref().map(crate::secrets::masked),
                     accessibility_trusted: ports.trusted(),
+                    busy: mode == Mode::Active,
                     data_dir: self.paths.root.display().to_string(),
                     logs_dir: self.paths.logs().display().to_string(),
                     channel: Channel::current().as_str(),
