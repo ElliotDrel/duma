@@ -82,7 +82,6 @@ jobs:
         env:
           DUMA_DATA_DIR: ${{ runner.temp }}/duma-bundle-smoke
         run: |
-          export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
           pnpm tauri build --ci --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
           image="$RUNNER_TEMP/Duma.dmg"
           mv ../target/release/bundle/dmg/*.dmg "$image"
@@ -92,14 +91,7 @@ jobs:
           trap 'hdiutil detach "$volume"' EXIT
           test "$(readlink "$volume/Applications")" = /Applications
           app="$volume/Duma.app"
-          codesign --verify --strict "$app"
-          codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/entitlements.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/entitlements.plist")" = true
-          if [ "$APPLE_SIGNING_IDENTITY" != "-" ]; then
-            codesign -d --extract-certificates="$RUNNER_TEMP/leaf" "$app"
-            openssl x509 -in "$RUNNER_TEMP/duma.pem" -outform der | cmp - "$RUNNER_TEMP/leaf0"
-            codesign -d -r- "$app"
-          fi
+          bash ../.github/verify-mac.sh "$app"
           "$volume/Duma.app/Contents/MacOS/duma" --startup-smoke
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')

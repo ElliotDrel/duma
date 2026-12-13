@@ -85,6 +85,10 @@ jobs:
           includeUpdaterJson: false
           args: ${{ matrix.args }}
 
+      - name: Verify the universal Mac app before publishing
+        if: runner.os == 'macOS'
+        run: bash .github/verify-mac.sh target/universal-apple-darwin/release/bundle/macos/Duma.app
+
   publish:
     needs: build
     runs-on: ubuntu-24.04

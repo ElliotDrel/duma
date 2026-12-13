@@ -5,6 +5,7 @@ set -euo pipefail
 kc="$RUNNER_TEMP/duma.keychain-db"
 pw=$(openssl rand -hex 32)
 security create-keychain -p "$pw" "$kc"
+security set-keychain-settings -lut 21600 "$kc"
 security unlock-keychain -p "$pw" "$kc"
 security list-keychains -d user -s "$kc" "$(security default-keychain -d user | tr -d '" ')"
 p12="$RUNNER_TEMP/duma.p12"
