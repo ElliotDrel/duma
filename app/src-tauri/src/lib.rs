@@ -60,18 +60,35 @@ async fn recent_history(engine: State<'_, Engine>) -> CommandResult<Vec<history:
 }
 
 #[tauri::command]
-async fn set_version(id: String, version: history::Version) -> CommandResult<()> {
-    history::set_version(
-        &Paths::for_channel(Channel::current()),
-        id.parse().map_err(err)?,
-        version,
-    )
-    .map_err(err)
+async fn set_version(
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+    version: history::Version,
+) -> CommandResult<()> {
+    history::set_version(&Paths::for_channel(Channel::current()), id, version).map_err(err)?;
+    engine.log_event(
+        "history_version",
+        serde_json::json!({"source_run_id": id, "version": version}),
+    );
+    Ok(())
 }
 
 #[tauri::command]
-async fn save_feedback(id: String, feedback: history::Feedback) -> CommandResult<()> {
-    history::save_feedback(&Paths::for_channel(Channel::current()), &id, &feedback).map_err(err)
+async fn save_feedback(
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+    feedback: history::Feedback,
+) -> CommandResult<()> {
+    history::save_feedback(&Paths::for_channel(Channel::current()), id, &feedback)
+        .inspect_err(|error| {
+            engine.log_event(
+                "feedback_save_failed",
+                serde_json::json!({
+                    "source_run_id": id, "error": error.to_string()
+                }),
+            );
+        })
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -85,8 +102,24 @@ async fn missing_spell_inputs(
 }
 
 #[tauri::command]
-fn copy_result(text: &str) -> CommandResult<()> {
-    duma_core::platform::set_clipboard_text(text).map_err(err)
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
+fn copy_result(
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+    side: &str,
+    text: &str,
+) -> CommandResult<()> {
+    if !matches!(side, "original" | "final") {
+        return Err("Invalid copy choice".into());
+    }
+    let result = duma_core::platform::set_clipboard_text(text);
+    engine.log_event(
+        "history_copy",
+        serde_json::json!({
+            "source_run_id": id, "side": side, "success": result.is_ok()
+        }),
+    );
+    result.map_err(err)
 }
 
 #[tauri::command]

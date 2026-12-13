@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { onUiEvent, type UiEvent } from "./api";
+import { keyboard } from "./keyboard";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
@@ -30,8 +31,8 @@ function Overlay() {
         {event.type === "listening" && "Listening"}
         {event.type === "hands_free" && "Hands-free"}
         {event.type === "working" && event.label}
-        {event.type === "done" && "Pasted"}
-        {event.type === "message" && <span className="message">{event.text}</span>}
+        {event.type === "done" && (event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent")}
+        {event.type === "message" && <span className="message">{keyboard.message(event.text)}</span>}
       </div>
     </div>
   );

@@ -6,7 +6,7 @@ export function Feedback({ id, initial }: { id: string; initial: Rating | null }
   const [rating, setRating] = useState(initial);
   const [editing, setEditing] = useState(false);
   const [status, setStatus] = useState("");
-  const writes = useRef(Promise.resolve());
+  const writes = useRef<Promise<void> | null>(null);
   const timer = useRef<number>(undefined);
 
   // Keep quick edits in order, including a note followed by a changed rating.
@@ -15,15 +15,16 @@ export function Feedback({ id, initial }: { id: string; initial: Rating | null }
     timer.current = undefined;
     setRating(next);
     setStatus("Saving…");
-    const pending = writes.current.then(async () => {
-      try {
-        await api.feedback(id, next);
-        if (writes.current === pending) setStatus("Saved");
-      } catch {
-        if (writes.current === pending) setStatus("Failed");
-      }
-    });
+    // Send the click immediately. Only queue behind an actual in-flight write.
+    const write = () => api.feedback(id, next);
+    const pending = writes.current ? writes.current.then(write, write) : write();
     writes.current = pending;
+    function finish(result: string) {
+      if (writes.current !== pending) return;
+      writes.current = null;
+      if (timer.current == null) setStatus(result);
+    }
+    void pending.then(() => finish("Saved"), () => finish("Failed"));
   }
 
   function rate(helpful: boolean) {

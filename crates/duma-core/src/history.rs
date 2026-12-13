@@ -17,7 +17,22 @@ fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
     Ok(db)
 }
 
-pub(crate) fn raw_ids(paths: &Paths) -> io::Result<HashSet<String>> {
+pub(crate) fn prefers_raw(paths: &Paths, id: Uuid) -> io::Result<bool> {
+    if !paths.root.join("history.sqlite3").try_exists()? {
+        return Ok(false);
+    }
+    preferences(paths)
+        .and_then(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM raw_dictations WHERE id = ?1)",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+        })
+        .map_err(io::Error::other)
+}
+
+fn raw_ids(paths: &Paths) -> io::Result<HashSet<String>> {
     if !paths.root.join("history.sqlite3").try_exists()? {
         return Ok(HashSet::new());
     }
@@ -27,7 +42,7 @@ pub(crate) fn raw_ids(paths: &Paths) -> io::Result<HashSet<String>> {
         .map_err(io::Error::other)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Version {
     Raw,
@@ -69,11 +84,14 @@ fn feedback_path(paths: &Paths, id: Uuid) -> PathBuf {
 }
 
 /// Replace a rating atomically without copying the transcript or changing the log.
-pub fn save_feedback(paths: &Paths, id: &str, feedback: &Feedback) -> io::Result<()> {
-    let id = Uuid::parse_str(id)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid run ID"))?;
+pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
     let path = feedback_path(paths, id);
-    fs::create_dir_all(paths.root.join("feedback"))?;
+    let dir = paths.root.join("feedback");
+    if !dir.try_exists()? {
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        fs::File::open(&paths.root)?.sync_all()?;
+    }
     let tmp = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
     let bytes = serde_json::to_vec(feedback)?;
     let mut file = fs::File::create_new(&tmp)?;
@@ -83,7 +101,11 @@ pub fn save_feedback(paths: &Paths, id: &str, feedback: &Feedback) -> io::Result
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result
+    result?;
+    // The file sync protects its contents. Persist the rename before reporting success.
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +158,13 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let result = &run["outcome"];
     let (outcome, text) = if action == "spell_check" && result == "unchanged" {
         ("unchanged", original.unwrap_or_default())
+    } else if result["status"] == "failed" && result["stage"] == "delivery" {
+        (
+            "not_pasted",
+            evidence["prepared_text"]
+                .as_str()
+                .filter(|s| !s.is_empty())?,
+        )
     } else if result["status"] == "completed" {
         let status = if result["delivery"]["paste_outcome"] == "Confirmed" {
             "confirmed"
@@ -263,20 +292,19 @@ mod tests {
             helpful: true,
             note: String::new(),
         };
-        assert_eq!(
-            save_feedback(&paths, "../settings.json", &feedback)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        save_feedback(&paths, &id.to_string(), &feedback).unwrap();
+        save_feedback(&paths, id, &feedback).unwrap();
         assert_eq!(
             recent(&paths).unwrap()[0].feedback.as_ref(),
             Some(&feedback)
         );
         feedback.helpful = false;
+        save_feedback(&paths, id, &feedback).unwrap();
+        assert_eq!(
+            recent(&paths).unwrap()[0].feedback.as_ref(),
+            Some(&feedback)
+        );
         feedback.note = "Wrong spelling".into();
-        save_feedback(&paths, &id.to_string(), &feedback).unwrap();
+        save_feedback(&paths, id, &feedback).unwrap();
         assert_eq!(recent(&paths).unwrap()[0].feedback, Some(feedback));
         assert_eq!(
             fs::read_dir(paths.root.join("feedback")).unwrap().count(),

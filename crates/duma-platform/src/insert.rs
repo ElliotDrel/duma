@@ -8,7 +8,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::native::{self, clipboard_sequence, clipboard_text};
@@ -34,10 +34,9 @@ pub(crate) enum Shortcut {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum PasteOutcome {
-    /// The field's text changed. This signal cannot establish what caused the change
-    /// or whether the intended text was inserted.
+    /// The field exposed the expected replacement at the original UTF-16 range.
     Confirmed,
-    /// The field was unreadable or no text change was observed within the confirmation window.
+    /// The exact replacement could not be verified within the confirmation window.
     #[default]
     Unverified,
 }
@@ -49,6 +48,7 @@ pub struct InsertReport {
     pub method: &'static str,
     /// Whether the field's text was observed to change.
     pub paste_outcome: PasteOutcome,
+    pub observation: &'static str,
     /// Time spent waiting for modifier keys to be released.
     pub modifier_wait_ms: u64,
     /// Number of clipboard formats saved before the paste.
@@ -110,40 +110,72 @@ fn same_selection(saved: &FieldState, current: &FieldState) -> bool {
             .is_none_or(|text| current.selected_text.as_ref() == Some(text))
 }
 
+// Some editors briefly renumber a selection. A retry must reproduce the exact
+// original range and text in the same element. Never retry the actual paste.
+fn checked_selection(
+    saved: &FieldState,
+    mut read: impl FnMut() -> Result<FieldState>,
+) -> Result<FieldState> {
+    let mut current = read()?;
+    if !same_selection(saved, &current)
+        && saved.selected_text == current.selected_text
+        && matches!((saved.selection, current.selection),
+            (Some((a, n)), Some((b, m))) if n == m && a.abs_diff(b) == 1)
+    {
+        sleep(Duration::from_millis(25));
+        current = read()?;
+    }
+    ensure!(
+        same_selection(saved, &current),
+        "selection_changed: {:?} -> {:?}, selected_text_changed={}",
+        saved.selection,
+        current.selection,
+        saved.selected_text != current.selected_text
+    );
+    Ok(current)
+}
+
 impl Focus {
-    /// Recheck the original field and any known range after waiting for modifiers.
-    pub fn still_targeted(&self) -> bool {
-        let Some(field) = &self.field else {
-            log::warn!("target check failed: no original field");
-            return false;
-        };
-        if !field.is_focused() {
-            log::warn!("target check failed: original field lost focus");
-            return false;
+    /// Recheck the original field and return the freshest safe paste baseline.
+    pub fn check_target(&self) -> Result<Option<FieldState>> {
+        let field = self.field.as_ref().context("no_original_field")?;
+        if let Some(error) = &self.read_error {
+            bail!("initial_read_failed: {error}");
         }
+        let check = || -> Result<()> {
+            ensure!(field.is_focused()?, "focused_element_changed");
+            Ok(())
+        };
         if self.state.selection.is_none() && self.state.selected_text.is_none() {
-            return true;
+            check()?;
+            return Ok(None);
         }
-        let Ok(now) = field.read() else {
-            log::warn!("target check failed: original field no longer readable");
-            return false;
-        };
-        if !same_selection(&self.state, &now) {
-            log::warn!(
-                "target check failed: selection {:?} -> {:?}, selected text changed: {}",
-                self.state.selection,
-                now.selection,
-                self.state.selected_text != now.selected_text
-            );
-            return false;
-        }
-        true
+        checked_selection(&self.state, || {
+            check()?;
+            field.read().context("selection_read_failed")
+        })
+        .map(Some)
     }
 }
 
-/// Pastes `text` into the focused field and restores the user's clipboard.
-/// Any observed change to readable field text counts as confirmation. This signal
-/// cannot verify the content or distinguish a paste from an unrelated edit.
+fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
+    let before = state.text.as_deref()?;
+    let (start, length) = state.selection?;
+    let end = start.checked_add(length)?;
+    let left = crate::utf16_to_byte(before, start);
+    let right = crate::utf16_to_byte(before, end);
+    // Chromium may report offsets in a document but expose only a placeholder.
+    if crate::utf16_len(&before[..left]) != start
+        || crate::utf16_len(&before[left..right]) != length
+    {
+        return None;
+    }
+    let mut expected = before.to_owned();
+    expected.replace_range(left..right, text);
+    (expected != before).then_some(expected)
+}
+
+/// Send once and only confirm an exact replacement of the last observed selection.
 pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
     let started = Instant::now();
     let mut report = InsertReport {
@@ -153,55 +185,55 @@ pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
     };
 
     let field = target.field.as_ref();
-    let before = target.state.text.as_deref();
     let backup = save_clipboard()?;
     report.clipboard_formats_backed_up = backup.format_count();
 
     let ours = native::set_clipboard_text(text, &backup)?;
     sleep(PUBLISH_SETTLE);
     let send = || {
-        ensure!(
-            target.still_targeted(),
-            "The field or selection changed. Use Paste last to recover the text."
-        );
+        let baseline = target
+            .check_target()
+            .context("The field or selection changed. Use Paste last to recover the text.")?;
         ensure!(
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
         );
-        native::send_shortcut(Shortcut::Paste)
+        native::send_shortcut(Shortcut::Paste)?;
+        Ok(baseline)
     };
-    if let Err(error) = send() {
+    let baseline: Option<FieldState> = send().map_err(|error: anyhow::Error| {
         restore_clipboard(&backup, ours, &mut report);
-        return match report.restore_error {
-            Some(restore_error) => Err(error.context(format!(
-                "The paste failed and the clipboard could not be restored: {restore_error}"
-            ))),
-            None => Err(error),
-        };
-    }
+        let message = if report.restore_error.is_some() {
+            "The paste failed and the clipboard could not be restored.".to_owned()
+        } else { error.to_string() };
+        anyhow::anyhow!("before_send: {error:#}, clipboard_restored={}, changed_by_other={}, restore_error={:?}",
+            report.restored_clipboard, report.clipboard_changed_by_other, report.restore_error)
+            .context(message)
+    })?;
     report.paste_sent_ms = crate::duration_ms(started.elapsed());
 
-    match (field, before) {
-        (Some(field), Some(before)) => {
-            let deadline = Instant::now() + confirm_window(before);
-            while Instant::now() < deadline {
-                sleep(Duration::from_millis(15));
-                if field
-                    .read()
-                    .ok()
-                    .and_then(|s| s.text)
-                    .is_some_and(|now| now != before)
-                    && Instant::now() < deadline
-                {
+    let before = baseline.as_ref().unwrap_or(&target.state);
+    if let (Some(field), Some(expected)) = (field, expected_replacement(before, text)) {
+        let deadline = Instant::now() + confirm_window(before.text.as_deref().unwrap_or_default());
+        report.observation = "timeout";
+        while Instant::now() < deadline {
+            sleep(Duration::from_millis(15));
+            match field.read() {
+                Ok(after) if after.text.as_deref() == Some(&expected) => {
                     report.paste_outcome = PasteOutcome::Confirmed;
+                    report.observation = "exact_replacement";
                     report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
-                    // Some apps read the clipboard more than once; give them a moment.
                     sleep(Duration::from_millis(60));
                     break;
                 }
+                Ok(after) if after.text != before.text => report.observation = "other_change",
+                Err(_) => report.observation = "read_failed",
+                _ => {}
             }
         }
-        _ => sleep(PASTE_GRACE),
+    } else {
+        report.observation = "no_comparable_range";
+        sleep(PASTE_GRACE);
     }
 
     restore_clipboard(&backup, ours, &mut report);
@@ -216,11 +248,15 @@ pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>>
     wait_modifiers()?;
     let backup = save_clipboard()?;
     let before = clipboard_sequence();
+    let changed = "The selection changed. Select the text again.";
     ensure!(
-        target.state.selection.is_some_and(|(_, len)| len > 0)
-            && target.still_targeted()
-            && clipboard_sequence() == before,
-        "The selection changed. Select the text again."
+        target.state.selection.is_some_and(|(_, len)| len > 0),
+        changed
+    );
+    target.check_target().context(changed)?;
+    ensure!(
+        clipboard_sequence() == before,
+        "Clipboard changed before Copy."
     );
     if let Err(error) = native::send_shortcut(Shortcut::Copy) {
         // A shortcut that failed part way may still have copied, so put the clipboard back.
@@ -238,10 +274,7 @@ pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>>
             // An app that renders its copy lazily advances the sequence again when the text is
             // read, so the number that identifies the copied data is the one after the read.
             backup.restore_if_current(clipboard_sequence())?;
-            ensure!(
-                target.still_targeted(),
-                "The selection changed. Select the text again."
-            );
+            target.check_target().context(changed)?;
             return Ok(copied.filter(|t| !t.is_empty()));
         }
         sleep(Duration::from_millis(5));
@@ -252,6 +285,51 @@ pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_exact_return_to_the_original_selection_recovers_drift() {
+        let saved = FieldState {
+            selection: Some((11798, 192)),
+            ..FieldState::default()
+        };
+        let shifted = FieldState {
+            selection: Some((11797, 192)),
+            ..saved.clone()
+        };
+        let mut reads = [shifted.clone(), saved.clone()].into_iter();
+        assert_eq!(
+            checked_selection(&saved, || Ok(reads.next().unwrap())).unwrap(),
+            saved
+        );
+        assert!(checked_selection(&saved, || Ok(shifted.clone())).is_err());
+        let mut reads = [Some(shifted), None].into_iter();
+        let error =
+            checked_selection(&saved, || reads.next().unwrap().context("lost_focus")).unwrap_err();
+        assert_eq!(error.to_string(), "lost_focus");
+    }
+
+    #[test]
+    fn exact_replacement_uses_utf16_and_rejects_partial_or_opaque_ranges() {
+        let mut state = FieldState {
+            text: Some("🎧 helo!".into()),
+            selection: Some((3, 4)),
+            ..FieldState::default()
+        };
+        assert_eq!(
+            expected_replacement(&state, "hello").as_deref(),
+            Some("🎧 hello!")
+        );
+        assert_eq!(expected_replacement(&state, "helo"), None);
+        state.selection = Some((3, 0));
+        assert_eq!(
+            expected_replacement(&state, "x").as_deref(),
+            Some("🎧 xhelo!")
+        );
+        for range in [None, Some((1, 0)), Some((100, 1)), Some((usize::MAX, 1))] {
+            state.selection = range;
+            assert_eq!(expected_replacement(&state, "x"), None);
+        }
+    }
 
     #[test]
     fn placeholder_values_use_the_short_confirmation_window() {

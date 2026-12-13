@@ -12,7 +12,7 @@ export type HistoryItem = {
   feedback: Rating | null;
   action: "dictate" | "spell_check";
   original: string | null;
-  outcome: "confirmed" | "unverified" | "unchanged";
+  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted";
   started_at: string;
   text: string;
   app: string | null;
@@ -45,7 +45,7 @@ export type Status = {
 export type UiEvent =
   | { type: "listening" | "hands_free" }
   | { type: "working"; label: string }
-  | { type: "done" }
+  | { type: "done"; paste_outcome: "Confirmed" | "Unverified" }
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
@@ -55,7 +55,7 @@ export const api = {
   feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
-  copy: (text: string) => invoke<void>("copy_result", { text }),
+  copy: (id: string, side: "original" | "final", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: () => invoke<Status>("status"),

@@ -28,11 +28,11 @@ use serde::Serialize;
 
 pub use insert::{InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text};
 use native::ClipboardSnapshot;
-#[cfg(target_os = "macos")]
-pub use native::running_pid;
 pub use native::{
     FieldHandle, accessibility_trusted, focus as focus_without_text, request_accessibility,
 };
+#[cfg(target_os = "macos")]
+pub use native::{os_version, running_pid};
 
 /// Stamped on every key event Duma injects, so its own Ctrl/Cmd+V can be told apart from the user's keys.
 #[cfg(any(windows, target_os = "macos"))]
@@ -76,6 +76,9 @@ pub struct FieldInfo {
 /// Everything known about where the user is typing.
 #[derive(Debug, Default)]
 pub struct Focus {
+    /// How the field was identified, without recording its contents.
+    pub lookup: &'static str,
+    pub read_error: Option<String>,
     /// Foreground application details.
     pub app: AppContext,
     /// Handle for reading text in the captured field.

@@ -36,7 +36,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 **Silent input.** If every sample quantizes to zero, Duma reports a microphone problem. A connection may open, but Duma sends no silent recording for transcription. The local audio preference still applies.
 
-**Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
+**Paste last.** After a blocked or unverified paste, Duma prioritizes the local result for recovery without waiting for the network. Otherwise Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
 **Paste last raw dictation** uses the last transcript in memory, skipping spell checks. After restart it looks up the latest completed dictation for the signed-in account. A matching local history entry preserves exact whitespace. Changing accounts clears both caches. Both shortcuts recheck the target field before delivery.
 
@@ -47,9 +47,17 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 - **Run ID.** At key-down Duma creates a UUID v7. It identifies the local run log entry, the optional audio file and the request to `polish`.
 - **Cloud (`runs` table, per run):** run id, user, mode (`dictate` / `spellcheck`), transcript or input text, polished text, app name, model, stage timings, error, created at. Row-level security: users read only their own runs.
 - **Local files.** Settings, optional `audio/{run_id}.wav` files and the JSONL event log live in the app data folder. Logs can contain transcripts, spell-check selections, output and field context. Excluded apps contribute no field text or window title. Audio goes only to OpenAI for live transcription.
-- **History.** Compare the saved transcript or exact spell-check selection with the text sent to paste. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste.
-- **Feedback.** Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. Match the ID to the original run for review. Duma does not upload feedback or use it to update the model automatically.
+- **History.** Compare the saved transcript or exact spell-check selection with the prepared result. Keep blocked results available for copying and mark the original attempt as **Not pasted**. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste.
+- **Feedback.** Save a rating immediately on click. Sync the temporary file, rename it and sync its directory before reporting success on Mac. Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. Match the ID to the original run for review. Duma does not upload feedback or use it to update the model automatically.
 - **Credentials.** The OpenAI API key stays on the backend. Duma keeps session credentials out of Settings and logs.
+
+## Diagnosing a recent miss
+
+Start with the local `logs/duma-YYYY-MM-DD.jsonl` file near the reported time. Match `shortcut_pressed` and `run_completed` by `run_id`, and use the process ID to find `engine_started` for the macOS version and signed build revision. A start without completion can indicate an interruption. Check for a nearby `panic` record.
+
+- In schema 4, check the failed stage, error, `evidence.cause`, `target`, `target_at_paste` and `delivery_blocked`. A transient one-unit shift gets one recheck. The original field and selection must match before sending.
+- For a sent paste inspect `run.outcome.delivery` for the observation, timings and clipboard restoration. Only an exact replacement of the UTF-16 range counts as confirmed. An unreadable field cannot establish failure or success.
+- `history_copy` and `history_version` record Duma actions by source run ID. Repeat paste runs record the action, source ID, original or final side, and outcome without duplicating the text. These local events do not monitor other apps’ clipboard use, typing or sends.
 
 ## Paying for users' AI
 
@@ -57,7 +65,7 @@ Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-mana
 
 ## Speed
 
-Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. The local log records `release_to_paste_ms` from key release to sending Paste. A visible field change and clipboard restoration are measured separately.
+Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. The local log records `release_to_paste_ms` from key release to sending Paste. Verification of the exact replacement and clipboard restoration are measured separately.
 
 ## Non-negotiables
 

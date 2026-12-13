@@ -9,12 +9,14 @@ export function keyboardFor(platform: string) {
     ? { Cmd: "⌘", Ctrl: "⌃", Alt: "⌥", Shift: "⇧" }
     : {};
 
+  const display = (binding: string) =>
+    binding.split("+").map(key => symbols[key] ?? key).join(mac ? "" : "+");
   return {
     mac,
     meta,
     modifierHint: `Add ${names.Ctrl}, ${names.Alt} or ${names[meta]}.`,
-    display: (binding: string) =>
-      binding.split("+").map(key => symbols[key] ?? key).join(mac ? "" : "+"),
+    display,
+    message: (text: string) => text.replace(/\b(?:(?:Cmd|Ctrl|Alt|Shift|Win)\+)+\w+\b/g, display),
     describe: (binding: string) =>
       binding.split("+").map(key => names[key] ?? key).join(" + "),
   };

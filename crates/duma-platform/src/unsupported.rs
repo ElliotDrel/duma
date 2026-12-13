@@ -15,8 +15,8 @@ impl FieldHandle {
         bail!("unsupported platform")
     }
     /// Whether the field still has keyboard focus.
-    pub fn is_focused(&self) -> bool {
-        false
+    pub fn is_focused(&self) -> Result<bool> {
+        bail!("unsupported platform")
     }
 }
 

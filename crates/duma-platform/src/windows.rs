@@ -132,17 +132,13 @@ impl FieldHandle {
     }
 
     /// Whether this element still has keyboard focus.
-    pub fn is_focused(&self) -> bool {
-        let (Ok(automation), Ok(element)) = (self.automation.resolve(), self.element.resolve())
-        else {
-            return false;
-        };
+    pub fn is_focused(&self) -> Result<bool> {
+        let automation = self.automation.resolve()?;
+        let element = self.element.resolve()?;
         // SAFETY: The agile reference resolved automation in this apartment.
-        let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
-            return false;
-        };
+        let focused = unsafe { automation.GetFocusedElement() }?;
         // SAFETY: Both element interfaces and automation are valid in this apartment.
-        unsafe { automation.CompareElements(&focused, &element) }.is_ok_and(BOOL::as_bool)
+        Ok(unsafe { automation.CompareElements(&focused, &element) }?.as_bool())
     }
 }
 

@@ -23,7 +23,7 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
     fn read(&self, focus: &mut Focus);
-    fn focused(&self, original: &Focus) -> bool;
+    fn check_target(&self, original: &Focus) -> Result<()>;
     fn copy_selection(&self, target: &Focus) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
     fn paste(&self, text: &str, target: &Focus) -> Result<InsertReport>;
@@ -48,9 +48,7 @@ impl Ports for Native {
     #[cfg(feature = "audio")]
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
         let ui = std::sync::Arc::clone(&self.ui);
-        ui(super::UiEvent::Working {
-            label: "Starting microphone",
-        });
+        ui(super::UiEvent::Working { label: "Starting" });
         let recording = duma_platform::audio::start(
             device,
             transcribe::SAMPLE_RATE,
@@ -138,11 +136,14 @@ impl Ports for Native {
     }
     fn read(&self, focus: &mut Focus) {
         if let Some(field) = &focus.field {
-            focus.state = field.read().unwrap_or_default();
+            match field.read() {
+                Ok(state) => focus.state = state,
+                Err(error) => focus.read_error = Some(error.to_string()),
+            }
         }
     }
-    fn focused(&self, original: &Focus) -> bool {
-        original.still_targeted()
+    fn check_target(&self, original: &Focus) -> Result<()> {
+        original.check_target().map(drop)
     }
     fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
         duma_platform::capture_selection_via_clipboard(target)

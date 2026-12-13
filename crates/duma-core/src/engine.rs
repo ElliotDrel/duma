@@ -207,10 +207,19 @@ pub enum UiEvent {
     ShowSettings,
     Listening,
     HandsFree,
-    Level { peak: f32 },
-    Working { label: &'static str },
-    Done,
-    Message { level: Level, text: String },
+    Level {
+        peak: f32,
+    },
+    Working {
+        label: &'static str,
+    },
+    Done {
+        paste_outcome: duma_platform::PasteOutcome,
+    },
+    Message {
+        level: Level,
+        text: String,
+    },
     Idle,
 }
 
@@ -348,6 +357,23 @@ impl Engine {
         // Warnings and errors from every crate go to the same file as the run records.
         if log::set_boxed_logger(Box::new(log.clone())).is_ok() {
             log::set_max_level(log::LevelFilter::Warn);
+            // Avoid recording panic payloads, which can contain private input.
+            #[cfg(not(test))]
+            {
+                let events = log.clone();
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |panic| {
+                    events.event(
+                        "panic",
+                        json!({
+                            "location": panic.location().map(ToString::to_string),
+                            "thread": std::thread::current().name(),
+                        }),
+                    );
+                    let _ = events.flush().recv_timeout(Duration::from_millis(250));
+                    previous(panic);
+                }));
+            }
         }
         let (settings, settings_warning) = match Settings::load(&paths.settings()) {
             Ok(settings) => (settings, None),
@@ -665,12 +691,17 @@ impl State {
         if signed_in {
             self.session.prefetch(ports.backend());
         }
+        #[cfg(target_os = "macos")]
+        let os_version = duma_platform::os_version();
+        #[cfg(not(target_os = "macos"))]
+        let os_version = std::env::consts::OS;
         self.log.event(
             "engine_started",
             json!({
                 "data_dir": self.paths.root, "signed_in": signed_in,
                 "accessibility_trusted": ports.trusted(),
-                "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+                "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "os_version": os_version,
+                "revision": option_env!("GITHUB_SHA"),
             }),
         );
     }
@@ -874,9 +905,12 @@ impl State {
             {
                 continue;
             }
-            self.log.event("shortcut_pressed", json!({"action":action}));
-            self.bind(&ports, Mode::Active);
             let mut job = Job::new(at, &self, ports.clone());
+            self.log.event(
+                "shortcut_pressed",
+                json!({"action":action, "run_id":job.id}),
+            );
+            self.bind(&ports, Mode::Active);
             if matches!(action, Action::Dictate | Action::SpellCheck) {
                 last.started = Some(job.id);
             }

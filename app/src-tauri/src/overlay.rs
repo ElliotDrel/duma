@@ -169,7 +169,7 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
         UiEvent::ShowSettings | UiEvent::Level { .. } => (),
         UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app),
-        UiEvent::Done => {
+        UiEvent::Done { .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.
             show(app);
             hide_after(app, Duration::from_millis(900));

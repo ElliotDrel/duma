@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use duma_openai::transcribe;
 use duma_platform::{Focus, InsertReport};
 use serde::Serialize;
@@ -36,8 +36,8 @@ enum Stage {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Outcome {
     Completed {
-        #[serde(rename = "output_text")]
-        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_text: Option<String>,
         delivery: InsertReport,
     },
     Unchanged,
@@ -50,11 +50,11 @@ enum Outcome {
 
 fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
     let app = &mut focus.app;
-    if settings.is_excluded(app.app_name.as_deref(), app.app_id.as_deref()) {
+    let excluded = settings.is_excluded(app.app_name.as_deref(), app.app_id.as_deref());
+    if excluded || focus.info.is_secure {
         app.window_title = None;
-        return true;
     }
-    false
+    excluded
 }
 
 fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
@@ -83,6 +83,7 @@ pub(super) struct Last {
     pub(super) started: Option<Uuid>,
     result: Option<(Uuid, String)>,
     dictation: Option<(Uuid, String)>,
+    pending: bool,
 }
 
 pub(super) struct Job<P> {
@@ -130,7 +131,8 @@ impl<P: Ports> Job<P> {
         let result = match result {
             Some(Ok(Ready::Paste(text, target))) => {
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
-                if matches!(action, Action::Dictate | Action::SpellCheck) {
+                let original = matches!(action, Action::Dictate | Action::SpellCheck);
+                if original {
                     last.result = Some((self.id, text.clone()));
                     if action == Action::Dictate {
                         last.dictation = self.evidence["transcript"]["text"]
@@ -138,19 +140,35 @@ impl<P: Ports> Job<P> {
                             .map(|raw| (self.id, raw.to_owned()));
                     }
                 }
-                self.paste(&text, &target, settings, action)
-                    .map(|report| Outcome::Completed {
-                        text,
-                        delivery: report,
-                    })
+                let delivery = self.paste(&text, &target, settings, action);
+                if action != Action::PasteRaw {
+                    last.pending = !delivery.as_ref().is_ok_and(|report| {
+                        report.paste_outcome == duma_platform::PasteOutcome::Confirmed
+                    });
+                }
+                if original && delivery.is_err() && !target.info.is_secure {
+                    self.evidence.insert("prepared_text".into(), json!(text));
+                }
+                delivery.map(|delivery| Outcome::Completed {
+                    output_text: original.then_some(text),
+                    delivery,
+                })
             }
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
             None => Ok(Outcome::Cancelled),
         };
-        let outcome = result.unwrap_or_else(|error| Outcome::Failed {
-            stage: self.stage,
-            error: format!("{error:#}"),
+        let outcome = result.unwrap_or_else(|error| {
+            if error.chain().len() > 1 {
+                self.evidence
+                    .insert("cause".into(), json!(format!("{error:#}")));
+            }
+            self.evidence
+                .insert("accessibility_trusted".into(), json!(self.ports.trusted()));
+            Outcome::Failed {
+                stage: self.stage,
+                error: error.to_string(),
+            }
         });
         self.log(action, &outcome);
         match (outcome, &self.audio) {
@@ -175,7 +193,9 @@ impl<P: Ports> Job<P> {
                 UiEvent::message(Level::Warning, "The audio could not be saved.")
             }
             (Outcome::Cancelled, _) => UiEvent::Idle,
-            (Outcome::Completed { .. }, _) => UiEvent::Done,
+            (Outcome::Completed { delivery, .. }, _) => UiEvent::Done {
+                paste_outcome: delivery.paste_outcome,
+            },
         }
     }
 
@@ -194,21 +214,27 @@ impl<P: Ports> Job<P> {
         self.snapshot.log.event("run_completed", data);
     }
 
-    async fn previous(&self, last: &mut Last, latest: Latest) -> Result<String> {
+    async fn previous(&mut self, last: &mut Last, latest: Latest) -> Result<String> {
         let raw = latest == Latest::Dictation;
-        if raw && let Some((_, transcript)) = &last.dictation {
-            return Ok(transcript.clone());
-        }
         let empty = if raw {
             "No dictation to paste yet."
         } else {
             "Nothing to paste yet."
         };
-        let newest = self
-            .snapshot
-            .session
-            .newest(self.ports.backend(), latest)
-            .await;
+        // A failed paste offers explicit recovery. Don't wait for or substitute a remote run.
+        let local = if raw {
+            last.dictation.is_some()
+        } else {
+            last.pending
+        };
+        let newest = if local {
+            Ok(None)
+        } else {
+            self.snapshot
+                .session
+                .newest(self.ports.backend(), latest)
+                .await
+        };
         match newest {
             Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
                 let mut text = run.text;
@@ -236,22 +262,20 @@ impl<P: Ports> Job<P> {
             Err(error) if raw || last.result.is_none() => bail!(error.message(empty)),
             _ => {}
         }
-        if raw {
-            return last
-                .dictation
-                .as_ref()
-                .map(|(_, text)| text.clone())
-                .ok_or_else(|| anyhow!(empty));
-        }
-        let (id, text) = last.result.as_ref().ok_or_else(|| anyhow!(empty))?;
-        if let Some((dictation_id, transcript)) = &last.dictation
-            && dictation_id == id
-            && history::raw_ids(&self.snapshot.paths)
-                .map_err(|_| anyhow!("Couldn’t read the saved polish choice."))?
-                .contains(&id.to_string())
+        let (id, text) = if raw { &last.dictation } else { &last.result }
+            .as_ref()
+            .ok_or_else(|| anyhow!(empty))?;
+        self.evidence.insert("source_run_id".into(), json!(id));
+        if let Some((run, transcript)) = &last.dictation
+            && run == id
+            && (raw
+                || history::prefers_raw(&self.snapshot.paths, *id)
+                    .map_err(|_| anyhow!("Couldn’t read the saved polish choice."))?)
         {
+            self.evidence.insert("side".into(), json!("original"));
             return Ok(transcript.clone());
         }
+        self.evidence.insert("side".into(), json!("final"));
         Ok(text.clone())
     }
 
@@ -268,6 +292,7 @@ impl<P: Ports> Job<P> {
         if matches!(action, Action::PasteLast | Action::PasteRaw) {
             self.stage = Stage::LastResult;
             let focus = capture(&self.ports, &self.snapshot.settings);
+            self.note_target(&focus);
             let text = self
                 .previous(
                     last,
@@ -284,12 +309,14 @@ impl<P: Ports> Job<P> {
             return self.dictate(release).await;
         }
         self.stage = Stage::Selection;
-        let mut focus = self.ports.focus();
-        let private = redact_if_excluded(&mut focus, &self.snapshot.settings);
+        let focus = capture(&self.ports, &self.snapshot.settings);
+        self.note_focus(&focus);
+        let private = self
+            .snapshot
+            .settings
+            .is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
         ensure!(!private, "Spell check is unavailable in excluded apps.");
         ensure!(!focus.info.is_secure, "Cannot check a password field.");
-        self.ports.read(&mut focus);
-        self.note_focus(&focus);
         let source = self.selection(&focus)?;
         ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
@@ -430,10 +457,24 @@ impl<P: Ports> Job<P> {
         ))
     }
 
-    fn note_focus(&mut self, focus: &Focus) {
+    fn note_target(&mut self, focus: &Focus) {
         self.mark("focus_ready");
-        self.evidence.insert("app".into(), json!(focus.app));
+        self.evidence.insert(
+            "target".into(),
+            json!({
+                "lookup": focus.lookup, "read_error": focus.read_error,
+                "app_id": focus.app.app_id, "pid": focus.app.pid,
+                "selection_utf16": focus.state.selection,
+                "selected_text_available": focus.state.selected_text.is_some(),
+                "value_available": focus.state.text.is_some(),
+            }),
+        );
         self.evidence.insert("field".into(), json!(focus.info));
+    }
+
+    fn note_focus(&mut self, focus: &Focus) {
+        self.note_target(focus);
+        self.evidence.insert("app".into(), json!(focus.app));
         if let Some(text) = &focus.state.text {
             let (before, selected, after) =
                 text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
@@ -448,22 +489,25 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn selection(&self, focus: &Focus) -> Result<String> {
+    fn selection(&mut self, focus: &Focus) -> Result<String> {
         if let Some(text) = focus
             .state
             .selected_text
             .as_ref()
             .filter(|s| !s.trim().is_empty())
         {
+            self.evidence
+                .insert("selection_source".into(), json!("accessibility"));
             return Ok(text.clone());
         }
         // Some editors expose a selected space through Accessibility for a real selection.
         // Avoid Copy at a known empty caret: editors can copy the entire line.
-        if focus.state.selection.is_some_and(|(_, len)| len > 0)
-            && !text::is_terminal(&focus.app)
-            && let Some(text) = self.ports.copy_selection(focus)?
-        {
-            return Ok(text);
+        if focus.state.selection.is_some_and(|(_, len)| len > 0) && !text::is_terminal(&focus.app) {
+            self.evidence
+                .insert("selection_source".into(), json!("clipboard"));
+            if let Some(text) = self.ports.copy_selection(focus)? {
+                return Ok(text);
+            }
         }
         bail!("Select some text first.")
     }
@@ -523,23 +567,43 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Delivery;
         let mut now = self.ports.focus();
         let private = redact_if_excluded(&mut now, settings);
+        self.evidence.insert(
+            "target_at_paste".into(),
+            json!({
+                "lookup": now.lookup, "role": now.info.role, "secure": now.info.is_secure,
+                "same_pid": field.app.pid == now.app.pid, "excluded": private,
+            }),
+        );
         self.evidence
             .insert("focus_at_paste".into(), json!(now.app));
         ensure!(
             !field.info.is_secure && !now.info.is_secure,
             "The focused field is a password field; Duma won't paste there."
         );
-        ensure!(
-            field.app.pid == now.app.pid
-                && (!private || field.state == duma_platform::FieldState::default())
-                && self.ports.focused(field),
-            "The field changed. Press {} to insert the result.",
-            if action == Action::PasteRaw {
-                &settings.hotkeys.paste_raw
-            } else {
-                &settings.hotkeys.paste_last
-            }
-        );
+        let target = if field.app.pid != now.app.pid {
+            Err(anyhow!("foreground_app_changed"))
+        } else if private && field.state != duma_platform::FieldState::default() {
+            Err(anyhow!("target_excluded"))
+        } else {
+            self.ports.check_target(field)
+        };
+        target
+            .inspect_err(|error| {
+                self.evidence
+                    .insert("delivery_blocked".into(), json!(error.to_string()));
+            })
+            .with_context(|| {
+                let key = if action == Action::PasteRaw {
+                    &settings.hotkeys.paste_raw
+                } else {
+                    &settings.hotkeys.paste_last
+                };
+                if key.is_empty() {
+                    "The field changed. Copy the result from History.".to_owned()
+                } else {
+                    format!("The field changed. Press {key} to insert the result.")
+                }
+            })?;
         if now.app.is_elevated {
             self.ports.clipboard(text)?;
             bail!(

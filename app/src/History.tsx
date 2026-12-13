@@ -55,7 +55,7 @@ function duration(ms: number) {
 
 function HistoryRow({ item, original, loading, active, copied, play, copy }: {
   item: HistoryItem; original?: string; loading: boolean; active: boolean; copied: boolean;
-  play: (id: string) => void; copy: (id: string, text: string) => void;
+  play: (id: string) => void; copy: typeof api.copy;
 }) {
   const [view, setView] = useState("inline");
   const [raw, setRaw] = useState(item.raw);
@@ -107,8 +107,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
     });
   }
 
-  function copyClick(text: string) {
-    if (text && !window.getSelection()?.toString()) copy(item.id, text);
+  function copyClick(fromOriginal: boolean) {
+    const text = fromOriginal ? original : final;
+    if (text && !window.getSelection()?.toString()) void copy(item.id, fromOriginal ? "original" : "final", text);
   }
 
   return <article>
@@ -130,17 +131,17 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
       {item.timings.length > 0 && <button aria-label="Timing" title="Timing" aria-expanded={timing}
         onClick={() => setTiming(!timing)}><Icon name="clock" /></button>}
       {final && <button className="copy" title={copyLabel} aria-label={copied ? "Copied" : copyLabel}
-        onClick={() => copy(item.id, source ? original : final)}>
+        onClick={() => copy(item.id, source ? "original" : "final", source ? original : final)}>
         <Icon name={copied ? "check" : "copy"} />
       </button>}
     </div>
     <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
       {changed && !raw && view === "split" ? <div className="split">
         <div><small>{spell ? "Selection" : "Transcript"}</small>
-          <p title="Copy original text" onClick={() => copyClick(original)}>{highlight("before")}</p></div>
+          <p title="Copy original text" onClick={() => copyClick(true)}>{highlight("before")}</p></div>
         <div><small>{spell ? "Corrected" : "Final"}</small>
-          <p title="Copy final text" onClick={() => copyClick(final)}>{highlight("after")}</p></div>
-      </div> : <p title={copyLabel} onClick={() => copyClick(source ? original : final)}>
+          <p title="Copy final text" onClick={() => copyClick(false)}>{highlight("after")}</p></div>
+      </div> : <p title={copyLabel} onClick={() => copyClick(source)}>
         {changed && !raw && view === "inline" ? highlight("both") : source ? original : final}
       </p>}
     </div>
@@ -154,6 +155,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
         {original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === final ? "No changes" : null}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
+        {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
       <Feedback id={item.id} initial={item.feedback} />
     </div>
@@ -244,10 +246,10 @@ export function History({ shortcut, warning, openSettings }: {
     }
   }
 
-  async function copy(id: string, text: string) {
+  async function copy(id: string, side: "original" | "final", text: string) {
     setError("");
     try {
-      await api.copy(text);
+      await api.copy(id, side, text);
       setCopied(id);
       clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(""), 1600);

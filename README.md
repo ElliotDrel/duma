@@ -12,13 +12,15 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 ## First run
 
-On Mac, open Duma from Spotlight, the Dock or Applications. **History** shows the latest 100 completed dictations and spell checks on this computer. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. Click text to copy it, use **Show more** for long entries or open the clock for timing details. The copy button copies the full final result unless you’re viewing the original. Saved dictations also have a play button.
+On Mac, open Duma from Spotlight, the Dock or Applications. **History** shows the latest 100 dictation and spell-check results on this computer. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. Click text to copy it, use **Show more** for long entries or open the clock for timing details. The copy button copies the full final result unless you’re viewing the original. Saved dictations also have a play button.
 
 On a changed dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
 
-Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Choose **Helpful** or **Needs work** to rate a result. **Needs work** opens an optional note immediately. Notes autosave on this device and can be edited later.
+Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Choose **Helpful** or **Needs work** to rate a result. Each click saves the rating immediately, even if you leave the optional **Needs work** note blank. Notes autosave on this device and can be edited later.
 
-History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. The pill says **Pasted** when Duma sends a paste. If Duma couldn’t confirm a field change, History shows **Paste sent · unverified**.
+History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
+
+If Duma blocks a paste, the prepared result stays in History as **Not pasted**. Click the text to copy it, or focus the right field and press **⌃⌘V** to retry the latest result. Duma never retries a paste on its own.
 
 Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.
 

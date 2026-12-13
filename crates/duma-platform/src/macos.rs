@@ -298,10 +298,17 @@ impl FieldHandle {
     }
 
     /// Whether this element still has keyboard focus.
-    pub fn is_focused(&self) -> bool {
-        self.with_element(|element| Ok(element.is_focused()))
-            .unwrap_or(false)
+    pub fn is_focused(&self) -> Result<bool> {
+        self.with_element(Element::is_focused)
     }
+}
+
+pub fn os_version() -> String {
+    autoreleasepool(|_| {
+        objc2_foundation::NSProcessInfo::processInfo()
+            .operatingSystemVersionString()
+            .to_string()
+    })
 }
 
 pub(crate) fn frontmost_pid() -> Option<i32> {
@@ -327,7 +334,10 @@ pub fn focus() -> Focus {
         .and_then(|jobs| on_ax_worker(jobs, move |worker| Ok(worker.focus(jobs))))
         .unwrap_or_else(|error| {
             log::warn!("focused field unavailable: {error:#}");
-            Focus::default()
+            Focus {
+                lookup: "worker_failed",
+                ..Focus::default()
+            }
         })
 }
 
@@ -335,9 +345,11 @@ impl AxWorker {
     fn focus(&mut self, jobs: &'static Sender<AxJob>) -> Focus {
         let mut focus = Focus::default();
         let Some(pid) = frontmost_pid() else {
+            focus.lookup = "no_frontmost_app";
             return focus;
         };
         let Some(app) = Element::application(pid) else {
+            focus.lookup = "app_unavailable";
             return focus;
         };
         // Chromium and Electron build their accessibility tree asynchronously when requested.
@@ -348,29 +360,45 @@ impl AxWorker {
         focus.app = app_context(pid, &app);
 
         // A tree that was just requested may need a moment to appear.
-        let attempts = if just_enabled { 4 } else { 1 };
+        let attempts = if just_enabled { 4 } else { 2 };
         let mut element = None;
         for attempt in 0..attempts {
             match app.element(kAXFocusedUIElementAttribute) {
                 Ok(Some(found)) => {
+                    focus.lookup = if attempt == 0 { "app" } else { "app_retry" };
                     element = Some(found);
                     break;
                 }
                 Ok(None) if attempt + 1 < attempts => {
                     std::thread::sleep(std::time::Duration::from_millis(50));
+                    if frontmost_pid() != Some(pid) {
+                        focus.lookup = "app_changed";
+                        return focus;
+                    }
                 }
                 Ok(None) => {}
-                Err(Unresponsive) => return focus,
+                Err(Unresponsive) => {
+                    focus.lookup = "ax_cannot_complete";
+                    return focus;
+                }
             }
         }
         // Some apps only answer the system-wide query.
         let element = element.or_else(|| {
+            focus.lookup = "system_wide";
             Element::system_wide()?
                 .element(kAXFocusedUIElementAttribute)
                 .ok()
                 .flatten()
         });
-        let Some(element) = element else { return focus };
+        let Some(element) = element else {
+            focus.lookup = "no_focused_field";
+            return focus;
+        };
+        if frontmost_pid() != Some(pid) {
+            focus.lookup = "app_changed";
+            return focus;
+        }
         focus.info = element.info();
         if let Some(next_id) = self.next_id.checked_add(1) {
             let id = self.next_id;
@@ -441,22 +469,22 @@ impl Element {
         read().map_err(|_| anyhow!("the app is not responding to accessibility requests"))
     }
 
-    fn is_focused(&self) -> bool {
+    fn is_focused(&self) -> Result<bool> {
         // Match capture: Chromium can expose a different element system-wide.
-        let Some(focused) = frontmost_pid()
+        let app = frontmost_pid()
             .and_then(Element::application)
-            .and_then(|app| app.element(kAXFocusedUIElementAttribute).ok().flatten())
-            .or_else(|| {
-                Element::system_wide()?
-                    .element(kAXFocusedUIElementAttribute)
-                    .ok()
-                    .flatten()
-            })
-        else {
-            return false;
+            .context("no_frontmost_app")?;
+        let focused = match app.element(kAXFocusedUIElementAttribute) {
+            Ok(Some(element)) => element,
+            Ok(None) => Element::system_wide()
+                .context("no_system_element")?
+                .element(kAXFocusedUIElementAttribute)
+                .map_err(|_| anyhow!("system_ax_cannot_complete"))?
+                .context("no_focused_field")?,
+            Err(Unresponsive) => bail!("app_ax_cannot_complete"),
         };
         // SAFETY: Both element references are live CF objects.
-        (unsafe { CFEqual(focused.0.cast(), self.0.cast()) }) != 0
+        Ok(unsafe { CFEqual(focused.0.cast(), self.0.cast()) } != 0)
     }
 }
 
@@ -502,7 +530,7 @@ fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
         unsafe { CGEventSourceSetLocalEventsSuppressionInterval(source.0, 0.0) };
     }
     let marker = i64::try_from(crate::INJECTED_MARKER)?;
-    for down in [true, false] {
+    let make_event = |down| -> Result<CgObject> {
         // SAFETY: CG accepts a null source or a live CGEventSource and key is an ANSI key code.
         let event = unsafe { CGEventCreateKeyboardEvent(source.0, key, down) };
         if event.is_null() {
@@ -513,6 +541,11 @@ fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
         unsafe { CGEventSetFlags(event.0, if down { flags } else { 0 }) };
         // SAFETY: The live event accepts an i64 in the user data field.
         unsafe { CGEventSetIntegerValueField(event.0, EVENT_SOURCE_USER_DATA, marker) };
+        Ok(event)
+    };
+    // A failed allocation must never leave a key down or report an already-sent paste as blocked.
+    let events = [make_event(true)?, make_event(false)?];
+    for (index, event) in events.into_iter().enumerate() {
         if let Some(pid) = target {
             // SAFETY: The event is live and pid identifies the original app.
             unsafe { CGEventPostToPid(pid, event.0) };
@@ -520,7 +553,7 @@ fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
             // SAFETY: The live event may be posted to the hardware event tap.
             unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
         }
-        if down && target.is_none() {
+        if index == 0 && target.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }
