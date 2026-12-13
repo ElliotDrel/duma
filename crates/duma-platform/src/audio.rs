@@ -54,6 +54,10 @@ pub fn request_microphone() {
 /// Compress peaks for a tiny level meter without forwarding audio to the webview.
 pub fn level(samples: &[f32]) -> f32 {
     let peak = samples.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+    // A sub-LSB peak is still zero in the PCM16 sent for transcription.
+    if peak * f32::from(i16::MAX) < 1.0 {
+        return 0.0;
+    }
     (peak.sqrt() * 200.0).min(100.0)
 }
 
@@ -208,5 +212,20 @@ impl Recording {
             end_reason: format!("{:?}", stopped.end_reason),
         };
         Ok((stopped.sink.samples, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::level;
+
+    #[test]
+    fn meter_requires_a_representable_pcm16_sample() {
+        let step = 1.0 / f32::from(i16::MAX);
+        assert!(
+            level(&[0.0, -0.0, step / 2.0]) <= 0.0,
+            "silent after conversion"
+        );
+        assert!(level(&[-step]) > 0.0, "one negative PCM16 unit is signal");
     }
 }

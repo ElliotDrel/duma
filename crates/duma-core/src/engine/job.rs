@@ -217,6 +217,7 @@ impl<P: Ports> Job<P> {
         self.ports.read(&mut focus);
         self.note_focus(&focus);
         let source = self.selection(&mut focus)?;
+        ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
             source.chars().count() <= 20_000,
             "That selection is too long to spell check."
@@ -274,6 +275,12 @@ impl<P: Ports> Job<P> {
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
         self.timings
             .insert("key_released", at.duration_since(self.at).as_millis());
+        ensure!(!samples.is_empty(), "no input received");
+        ensure!(
+            transcribe::pcm16(&samples).any(|s| s != 0),
+            "microphone silent ({} zero PCM16 samples)",
+            samples.len()
+        );
         self.stage = Stage::Transcription;
         self.working("Transcribing");
         let failure = "Transcription failed, so try again.";
@@ -336,12 +343,24 @@ impl<P: Ports> Job<P> {
     }
 
     fn selection(&self, focus: &mut Focus) -> Result<String> {
-        if let Some(text) = focus.state.selected_text.take().filter(|s| !s.is_empty()) {
+        if let Some(text) = focus
+            .state
+            .selected_text
+            .take()
+            .filter(|s| !s.trim().is_empty())
+        {
             return Ok(text);
         }
-        if focus.state.text.is_none()
+        // Some editors expose a selected space through Accessibility for a real selection.
+        // Avoid Copy at a known empty caret: editors can copy the entire line.
+        let can_copy = match focus.state.selection {
+            Some((_, len)) => len > 0 && self.ports.focused(focus),
+            None => focus.state.text.is_none(),
+        };
+        if can_copy
             && !text::is_terminal(&focus.app)
             && let Some(text) = self.ports.copy_selection()?
+            && (focus.state.selection.is_none() || self.ports.focused(focus))
         {
             return Ok(text);
         }
@@ -439,7 +458,7 @@ fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
     };
     let mut cursor = std::io::Cursor::new(Vec::new());
     let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
-    for sample in transcribe::to_pcm16(samples) {
+    for sample in transcribe::pcm16(samples) {
         writer.write_sample(sample)?;
     }
     writer.finalize()?;

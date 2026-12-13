@@ -1,8 +1,6 @@
 //! Only the operations that touch hardware, the desktop or the network.
 use anyhow::Result;
-#[cfg(feature = "audio")]
-use duma_openai::transcribe;
-use duma_openai::transcribe::{Connection, Transcript};
+use duma_openai::transcribe::{self, Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -57,7 +55,7 @@ impl Ports for Native {
                 ui(super::UiEvent::Level {
                     peak: duma_platform::audio::level(samples),
                 });
-                let _ = chunks.send(transcribe::to_pcm16(samples));
+                let _ = chunks.send(transcribe::pcm16(samples).collect());
             }),
         )?;
         Ok(Box::new(move || {
@@ -66,16 +64,14 @@ impl Ports for Native {
         }))
     }
 
-    async fn live(&self, secret: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+    async fn live(&self, secret: &str, audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         let connection = match Connection::open(secret).await {
             Ok(connection) => connection,
             Err(record) => return record,
         };
         let session = connection.start();
-        while let Some(chunk) = audio.recv().await {
-            if !session.send_audio(&chunk) {
-                break;
-            }
+        if !stream_audio(audio, |chunk| session.send_audio(chunk)).await {
+            return Transcript::default();
         }
         session.finish().await
     }
@@ -135,4 +131,30 @@ impl Ports for Native {
     fn paste(&self, text: &str, target: Option<&Focus>) -> Result<InsertReport> {
         duma_platform::insert_text(text, target.and_then(|f| f.field.as_ref()))
     }
+}
+
+// Keep opening the socket in parallel with capture, but never append or commit
+// an all-zero stream. Retain up to the API's 100 ms minimum before late speech.
+pub(super) async fn stream_audio(
+    mut audio: UnboundedReceiver<Vec<i16>>,
+    mut send: impl FnMut(&[i16]) -> bool,
+) -> bool {
+    let mut started = false;
+    let mut leading = 0;
+    while let Some(chunk) = audio.recv().await {
+        if !started {
+            if chunk.iter().all(|&s| s == 0) {
+                leading = (leading + chunk.len()).min(transcribe::MIN_SAMPLES);
+                continue;
+            }
+            started = true;
+            if leading > 0 && !send(&[0; transcribe::MIN_SAMPLES][..leading]) {
+                break;
+            }
+        }
+        if !send(&chunk) {
+            break;
+        }
+    }
+    started
 }

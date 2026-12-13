@@ -176,7 +176,7 @@ pub fn microphone_message(error: &str) -> &'static str {
     } else if error.contains("no input received") || error.contains("never delivered audio") {
         "No audio arrived, so check your microphone and try again."
     } else if error.contains("silent") {
-        "The microphone was silent, so unmute it or speak during the test."
+        "Mic silent. Check mute and system mic access, then test in Duma Settings."
     } else if error.contains("in use") {
         "The microphone is busy, so close other recording apps and retry."
     } else {

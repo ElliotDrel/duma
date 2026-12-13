@@ -20,6 +20,8 @@ use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub const SAMPLE_RATE: u32 = 24_000;
+/// Minimum audio length for a commit (100 ms).
+pub const MIN_SAMPLES: usize = 2_400;
 const URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -264,7 +266,7 @@ async fn run(
                 Some(Command::Commit) => {
                     input_open = false;
                     // The API rejects commits under ~100 ms of audio; treat that as silence.
-                    if out.audio_bytes_sent < usize::try_from(SAMPLE_RATE / 10)? * 2 {
+                    if out.audio_bytes_sent < MIN_SAMPLES * 2 {
                         out.too_short = true;
                         let _ = sink.close().await;
                         return Ok(());
@@ -319,11 +321,10 @@ async fn run(
     clippy::cast_possible_truncation,
     reason = "PCM16 intentionally discards fractional samples after clamping"
 )]
-pub fn to_pcm16(samples: &[f32]) -> Vec<i16> {
+pub fn pcm16(samples: &[f32]) -> impl Iterator<Item = i16> {
     samples
         .iter()
         .map(|s| (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
-        .collect()
 }
 
 #[cfg(test)]
@@ -408,6 +409,9 @@ mod tests {
 
     #[test]
     fn pcm16_clamps() {
-        assert_eq!(to_pcm16(&[2.0, -2.0, 0.0]), vec![i16::MAX, -i16::MAX, 0]);
+        assert_eq!(
+            pcm16(&[2.0, -2.0, 0.0]).collect::<Vec<_>>(),
+            vec![i16::MAX, -i16::MAX, 0]
+        );
     }
 }

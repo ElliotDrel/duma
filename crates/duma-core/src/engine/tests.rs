@@ -38,12 +38,14 @@ struct World {
     unverified: bool,
     before: String,
     selection: String,
+    copied: Option<String>,
     app: String,
     switch_to: Option<String>,
     requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
     microphone_error: Option<String>,
+    samples: Option<Vec<f32>>,
     model_error: Option<Error>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
@@ -163,15 +165,20 @@ impl Ports for Fake {
         if let Some(error) = self.world().microphone_error.clone() {
             anyhow::bail!(error);
         }
+        let samples = self
+            .world()
+            .samples
+            .take()
+            .unwrap_or_else(|| vec![0.2, 0.4]);
         Ok(Box::new(move || {
-            let _ = chunks.send(vec![1, 2]);
-            Ok((vec![0.2, 0.4], json!({"device_name":"fake"})))
+            let _ = chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
+            Ok((samples, json!({"device_name":"fake"})))
         }))
     }
 
     async fn live(&self, secret: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
         assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
-        assert_eq!(audio.recv().await, Some(vec![1, 2]));
+        audio.recv().await.expect("recorded chunk");
         self.pause(Block::Live).await;
         self.world().live.clone()
     }
@@ -224,7 +231,9 @@ impl Ports for Fake {
         reason = "unexpected clipboard access or target must fail the test"
     )]
     fn copy_selection(&self) -> Result<Option<String>> {
-        panic!("unexpected clipboard read")
+        let mut w = self.world();
+        assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
+        Ok(w.copied.take())
     }
     #[expect(
         clippy::panic_in_result_fn,
@@ -360,19 +369,47 @@ fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
 #[test]
 fn spell_check_replaces_selection() {
     let rig = Rig::new();
-    rig.fake.world().selection = "helo world".into();
+    rig.fake.world().selection = "  helo world\r\n".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
     assert_eq!(w.selection.len(), 0);
-    assert_eq!(w.requests[0]["text"], "helo world");
+    assert_eq!(w.requests[0]["text"], "  helo world\r\n");
     assert_eq!(w.requests[0]["mode"], "spellcheck");
     assert_eq!(w.requests[0]["context"], json!({"app_name":"Editor"}));
 }
 
 #[test]
-fn spell_check_rejects_only_selections_over_the_character_limit() {
+fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
+    let rig = Rig::new();
+    rig.fake.world().selection = " ".into();
+    rig.fake.world().copied = Some("helo world".into());
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.requests[0]["text"], "helo world");
+    assert_eq!(w.before, "Hello, world!");
+}
+
+#[test]
+fn spell_check_stops_blank_selections_before_polish() {
+    let rig = Rig::new();
+    let blank = " \t\r\n\u{85}\u{2003}";
+    rig.fake.world().selection = blank.into();
+    rig.press(Action::SpellCheck);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text == "Select some text first.")
+    );
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 0);
+    assert_eq!(w.pastes.len(), 0);
+    assert_eq!(w.selection, blank);
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "selection");
+}
+
+#[test]
+fn spell_check_counts_characters_at_the_selection_limit() {
     let rig = Rig::new();
     rig.fake.world().selection = "é".repeat(20_001);
     rig.press(Action::SpellCheck);
@@ -465,7 +502,7 @@ fn long_app_names_are_clipped_to_what_the_polish_function_accepts() {
 fn failed_spell_check_never_touches_selection() {
     let rig = Rig::new();
     rig.fake.world().selection = "unchanged".into();
-    rig.fake.world().model_error = Some(Error::Other);
+    rig.fake.world().model_error = Some(Error::Rejected(403));
     rig.press(Action::SpellCheck);
     assert!(matches!(
         rig.finish(),
@@ -476,6 +513,7 @@ fn failed_spell_check_never_touches_selection() {
     ));
     let w = rig.fake.world();
     assert_eq!(w.selection, "unchanged");
+    assert_eq!(rig.runs()[0]["evidence"]["polish_error"], "Rejected(403)");
     assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "spell_check");
     assert_eq!(w.pastes.len(), 0);
 }
@@ -493,6 +531,53 @@ fn service_errors_give_recovery_steps() {
         rig.fake.world().model_error = Some(error);
         rig.press(Action::SpellCheck);
         assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains(advice)));
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn only_stream_after_signal_and_preserve_pauses() {
+    for signal in [false, true] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(vec![0; 160_256]).unwrap();
+        if signal {
+            tx.send(vec![-1, 0]).unwrap();
+            tx.send(vec![0; 1200]).unwrap();
+        }
+        drop(tx);
+        let mut sent = Vec::new();
+        assert_eq!(
+            ports::stream_audio(rx, |chunk| {
+                sent.extend_from_slice(chunk);
+                true
+            })
+            .await,
+            signal
+        );
+        if signal {
+            assert_eq!(sent, [vec![0; 2400], vec![-1, 0], vec![0; 1200]].concat());
+        } else {
+            assert_eq!(sent.len(), 0);
+        }
+    }
+}
+
+#[test]
+fn missing_or_silent_audio_fails_before_polish_even_with_a_fake_transcript() {
+    for (samples, advice) in [
+        (vec![], "No audio arrived"),
+        (vec![0.0; 67_840], "Check mute"),
+        (vec![0.000_001; 1200], "Check mute"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().samples = Some(samples);
+        assert!(
+            matches!(rig.dictate(), UiEvent::Message { level: Level::Error, text } if text.contains(advice))
+        );
+        let runs = rig.runs();
+        assert_eq!(runs[0]["run"]["outcome"]["stage"], "microphone");
+        assert!(runs[0]["evidence"]["transcript"].is_null());
+        assert_eq!(rig.fake.world().requests.len(), 0);
         assert_eq!(rig.fake.world().pastes.len(), 0);
     }
 }
@@ -641,7 +726,7 @@ fn startup_binds_before_refresh_and_records_while_offline() {
 fn rejected_refresh_clears_session() {
     let (tx, rx) = mpsc::channel();
     let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
-        w.refresh_error = Some(Error::Rejected);
+        w.refresh_error = Some(Error::Rejected(400));
         w.cleared = Some(tx);
     });
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
