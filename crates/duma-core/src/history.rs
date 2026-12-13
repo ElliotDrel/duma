@@ -19,8 +19,25 @@ pub struct HistoryItem {
     pub text: String,
     pub outcome: String,
     pub duration_ms: u64,
+    pub timings: Vec<(&'static str, u64)>,
     pub app: Option<String>,
     pub has_audio: bool,
+}
+
+// Several pipeline stages overlap. Only compare timestamps within the same stage.
+fn timings(row: &Value) -> Vec<(&'static str, u64)> {
+    let t = &row["timings"];
+    let elapsed = |start: &str, end: &str| t[end].as_u64()?.checked_sub(t[start].as_u64()?);
+    [
+        ("Mic startup", t["mic_started"].as_u64()),
+        ("After release", t["release_to_paste_ms"].as_u64()),
+        ("AI edit", elapsed("polish_sent", "polish_done")),
+        ("Paste", elapsed("paste_started", "paste_finished")),
+        ("Total", row["total_ms"].as_u64()),
+    ]
+    .into_iter()
+    .filter_map(|(label, ms)| Some((label, ms?)))
+    .collect()
 }
 
 fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
@@ -70,6 +87,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         original: original.map(str::to_owned),
         text: text.to_owned(),
         outcome: outcome.to_owned(),
+        timings: timings(&row),
         duration_ms: evidence["recording"]["duration_ms"]
             .as_u64()
             .unwrap_or_default(),
@@ -124,6 +142,14 @@ pub fn audio(paths: &Paths, id: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timing_details_skip_incomplete_or_reversed_stages() {
+        let row = json!({"total_ms": 950, "timings": {
+            "polish_sent": 10, "polish_done": 600, "paste_started": 900, "paste_finished": 899
+        }});
+        assert_eq!(timings(&row), [("AI edit", 590), ("Total", 950)]);
+    }
 
     fn run(id: Uuid, text: &str) -> Value {
         json!({

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { diffWordsWithSpace } from "diff";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
@@ -9,6 +9,7 @@ export type Page = "history" | "settings";
 const paths = {
   history: "M3 10v4m4.5-8v12M12 3v18m4.5-15v12M21 10v4",
   settings: "M10 2h4l.6 2.5 2 .8 2.2-1.2 2.9 2.9-1.3 2.3.8 1.9 2 .6v3.5l-2 .6-.8 1.9 1.3 2.2-2.9 2.9-2.2-1.2-2 .8-.6 2h-4l-.6-2-2-.8-2.2 1.2L2.3 20l1.3-2.2-.8-1.9-2-.6v-3.5l2-.6.8-1.9L2.3 7l2.9-2.9 2.2 1.2 2-.8Z M15.7 13.3a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 1 1 7.4 0",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2",
   copy: "M9 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2ZM16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2",
   check: "m4 12 5 5L20 6",
   play: "M7 4v16l13-8Z",
@@ -51,23 +52,93 @@ function duration(ms: number) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-const Comparison = memo(function Comparison({ original, final, spell }: {
-  original?: string; final: string; spell: boolean;
+function HistoryRow({ item, original, loading, active, copied, play, copy }: {
+  item: HistoryItem; original?: string; loading: boolean; active: boolean; copied: boolean;
+  play: (id: string) => void; copy: (id: string, text: string) => void;
 }) {
-  if (original == null) return final ? <p>{final}</p> : null;
-  if (original === final) return <><p>{final}</p><small>No changes</small></>;
+  const [view, setView] = useState("inline");
+  const [timing, setTiming] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
+  const body = useRef<HTMLDivElement>(null);
+  const spell = item.action === "spell_check";
+  const final = item.outcome === "unchanged" ? original ?? "" : item.text;
+  const changed = original != null && original !== final;
+  const source = view === "original" && original != null;
+  const copyLabel = source ? "Copy original text" : "Copy final text";
 
-  // Bound work for long rewrites. Both texts stay readable even without fine-grained highlights.
-  const parts = diffWordsWithSpace(original, final, { maxEditLength: 400, timeout: 25 });
-  return <div className="comparison">
-    <small>{spell ? "Selection" : "Transcript"}</small>
-    <p>{parts?.map((part, i) => part.added ? null : part.removed
-      ? <del key={i}>{part.value}</del> : part.value) ?? <del>{original}</del>}</p>
-    <small>{spell ? "Corrected" : "Final"}</small>
-    <p>{parts?.map((part, i) => part.removed ? null : part.added
-      ? <ins key={i}>{part.value}</ins> : part.value) ?? <ins>{final}</ins>}</p>
-  </div>;
-});
+  // Limit work on full rewrites. Always preserve both exact strings.
+  const parts = useMemo(() => {
+    if (original == null || original === final) return [];
+    return diffWordsWithSpace(original, final, { maxEditLength: 400, timeout: 25 })
+      ?? [{ value: original, removed: true, added: false }, { value: final, removed: false, added: true }];
+  }, [original, final]);
+
+  useEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      if (!expanded) setLong(element.scrollHeight > element.clientHeight + 1);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [expanded, view, original, final]);
+
+  function highlight(side: "before" | "after" | "both") {
+    return parts.map((part, i) => {
+      if (part.removed) return side === "after" ? null : <del key={i}>{part.value}</del>;
+      if (part.added) return side === "before" ? null : <ins key={i}>{part.value}</ins>;
+      return part.value;
+    });
+  }
+
+  function copyClick(text: string) {
+    if (text && !window.getSelection()?.toString()) copy(item.id, text);
+  }
+
+  return <article>
+    <div className="meta">
+      <strong>{spell ? "Spell check" : "Dictation"}</strong>
+      <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
+      <span>{item.app}</span>
+      {item.has_audio && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
+        aria-pressed={active} onClick={() => play(item.id)}>
+        <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
+      </button>}
+      {changed && <select aria-label="Comparison view" value={view}
+        onChange={event => { setView(event.target.value); setExpanded(false); }}>
+        <option value="inline">Inline diff</option>
+        <option value="split">Side by side</option>
+        <option value="original">Original</option>
+        <option value="final">Final text</option>
+      </select>}
+      {item.timings.length > 0 && <button aria-label="Timing" title="Timing" aria-expanded={timing}
+        onClick={() => setTiming(!timing)}><Icon name="clock" /></button>}
+      {final && <button className="copy" title={copyLabel} aria-label={copied ? "Copied" : copyLabel}
+        onClick={() => copy(item.id, source ? original : final)}>
+        <Icon name={copied ? "check" : "copy"} />
+      </button>}
+    </div>
+    <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
+      {changed && view === "split" ? <div className="split">
+        <div><small>{spell ? "Selection" : "Transcript"}</small>
+          <p title="Copy original text" onClick={() => copyClick(original)}>{highlight("before")}</p></div>
+        <div><small>{spell ? "Corrected" : "Final"}</small>
+          <p title="Copy final text" onClick={() => copyClick(final)}>{highlight("after")}</p></div>
+      </div> : <p title={copyLabel} onClick={() => copyClick(source ? original : final)}>
+        {changed && view === "inline" ? highlight("both") : source ? original : final}
+      </p>}
+    </div>
+    {(long || expanded) && <button className="expand" aria-expanded={expanded}
+      onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
+    {original == null && <small>{loading ? "Loading selection…" : "Original unavailable"}</small>}
+    {original === final && <small>No changes</small>}
+    {item.outcome === "unverified" && <small>Paste sent · unverified</small>}
+    {timing && <dl className="timing">{item.timings.map(([name, ms]) =>
+      <div key={name}><dt>{name}</dt><dd>{ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s"}</dd></div>
+    )}</dl>}
+  </article>;
+}
 
 export function History({ shortcut, warning, openSettings }: {
   shortcut: string; warning: boolean; openSettings: () => void;
@@ -180,30 +251,11 @@ export function History({ shortcut, warning, openSettings }: {
     {items?.map((item, index) => {
       const date = new Date(item.started_at);
       const newDay = !index || new Date(items[index - 1].started_at).toDateString() !== date.toDateString();
-      const active = playing === item.id;
-      const spell = item.action === "spell_check";
-      const original = item.original ?? earlier?.[item.id];
-      const final = item.outcome === "unchanged" ? original ?? "" : item.text;
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
-        <article>
-          <div className="meta">
-            <strong>{spell ? "Spell check" : "Dictation"}</strong>
-            <time dateTime={item.started_at}>{time.format(date)}</time>
-            <span>{item.app}</span>
-            {item.has_audio && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
-              aria-pressed={active} onClick={() => play(item.id)}>
-              <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
-            </button>}
-            {final && <button className="copy" title="Copy final text" aria-label={copied === item.id ? "Copied" : "Copy final text"}
-              onClick={() => copy(item.id, final)}>
-              <Icon name={copied === item.id ? "check" : "copy"} />
-            </button>}
-          </div>
-          <Comparison original={original} final={final} spell={spell} />
-          {original == null && <small>{spell && !earlier && !offline ? "Loading selection…" : "Original unavailable"}</small>}
-          {item.outcome === "unverified" && <small>Paste sent · unverified</small>}
-        </article>
+        <HistoryRow item={item} original={item.original ?? earlier?.[item.id]}
+          loading={item.action === "spell_check" && !earlier && !offline}
+          copied={copied === item.id} active={playing === item.id} play={play} copy={copy} />
       </div>;
     })}
   </main>;

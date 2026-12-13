@@ -13,6 +13,7 @@ export type HistoryItem = {
   text: string;
   app: string | null;
   duration_ms: number;
+  timings: [string, number][];
   has_audio: boolean;
 };
 
