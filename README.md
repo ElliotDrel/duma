@@ -31,7 +31,9 @@ cargo test --workspace                     # tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Dev uses `Duma.Dev` and adds `Shift` to each default shortcut, including cancel. Dev and production use separate OS credential entries for their rotating refresh tokens. Access tokens and realtime secrets stay in memory. The public Supabase project URL and publishable key are in [config.rs](crates/duma-core/src/config.rs).
+For desktop tests, agree on a hands-off window first. Open test pages in a dedicated tab group or isolated browser and keep their IDs. Before returning control, close only the tabs, windows and processes you opened, eject test images, remove disposable fixtures and verify nothing was left open.
+
+Dev uses `Duma.Dev` and separate shortcuts. Dev and production use separate OS credential entries for their rotating refresh tokens. Access tokens and realtime secrets stay in memory. The public Supabase project URL and publishable key are in [config.rs](crates/duma-core/src/config.rs).
 
 The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_TEST_SUPABASE_URL`, `DUMA_TEST_SUPABASE_KEY` and `DUMA_TEST_REFRESH_TOKEN`. Use a disposable test session. It rotates that token, requests a realtime secret, submits a sample dictation and checks the newest run.
 
