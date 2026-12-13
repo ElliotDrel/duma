@@ -8,6 +8,7 @@
 mod backend;
 pub mod config;
 pub mod engine;
+pub mod history;
 pub mod log;
 pub mod paths;
 mod secrets;

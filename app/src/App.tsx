@@ -3,7 +3,8 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status } from "./api";
-import { display, labels, Shortcut } from "./Shortcut";
+import { display, labels, mac, Shortcut } from "./Shortcut";
+import { Dictations, Sidebar, type Page } from "./Dictations";
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
   const [value, setValue] = useState<T | null>(null);
@@ -27,6 +28,7 @@ function useLoad<T>(name: string, request: () => Promise<T>) {
 }
 
 export function App() {
+  const [page, setPage] = useState<Page | null>(null);
   const { value: status, load: refresh, retry: statusRetry, failed: statusFailed } = useLoad("status", api.status);
   const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
@@ -39,6 +41,21 @@ export function App() {
   const [notice, setNotice] = useState("");
   const timeout = useRef<number>(undefined);
   const writes = useRef(Promise.resolve());
+
+  useEffect(() => {
+    const pages = listen<Page>("duma://page", e => setPage(e.payload));
+    const preferences = (e: KeyboardEvent) => {
+      if (mac && e.metaKey && e.key === ",") {
+        e.preventDefault();
+        setPage("settings");
+      }
+    };
+    window.addEventListener("keydown", preferences);
+    return () => {
+      void pages.then(stop => stop());
+      window.removeEventListener("keydown", preferences);
+    };
+  }, []);
 
   useEffect(() => {
     const events = onUiEvent(event => {
@@ -108,6 +125,7 @@ export function App() {
   const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.length && !!hotkeys.dictate;
   const setup = !status.signed_in || !micReady || !shortcutsReady;
 
+  const current = !status.signed_in ? "settings" : page ?? (setup ? "settings" : "dictations");
   const mic = (
     <div>
       <div className="row">
@@ -151,9 +169,14 @@ export function App() {
   );
 
   return (
-    <main>
+    <div className="shell">
+      <Sidebar page={current} change={setPage} disabled={testing} signedIn={status.signed_in} />
+      {current === "dictations" ? (
+        <Dictations shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
+          openSettings={() => setPage("settings")} />
+      ) : <main className="settings">
       <header className="row">
-        <h1>{setup ? "Set up Duma" : "Duma"}{status.channel === "dev" && <span className="badge">dev</span>}</h1>
+        <h1>{setup ? "Set up Duma" : "Settings"}{status.channel === "dev" && <span className="badge">dev</span>}</h1>
         <small className={notice && notice !== "Saved" ? "error" : ""} role="status">{notice}</small>
       </header>
       {retry}
@@ -203,6 +226,11 @@ export function App() {
         <h2>Preferences</h2>
         <section className="card">
           {status.channel === "prod" && <LoginToggle onSaved={saved} />}
+          {mac && <label className="check">
+            <input type="checkbox" checked={settings.show_menu_bar_icon ?? false}
+              onChange={(event) => save({ ...settings, show_menu_bar_icon: event.target.checked })} />
+            Show Duma in the menu bar
+          </label>}
           <label className="check">
             <input type="checkbox" checked={capture.save_audio}
               onChange={(event) => save({ ...settings, capture: { ...capture, save_audio: event.target.checked } })} />
@@ -226,7 +254,8 @@ export function App() {
         <small>Duma v{status.version}</small>
       </footer>
       {folderError && <small className="error" role="alert">{folderError}</small>}
-    </main>
+      </main>}
+    </div>
   );
 }
 

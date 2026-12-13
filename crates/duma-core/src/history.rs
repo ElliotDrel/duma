@@ -1,0 +1,168 @@
+//! Read-only dictation history from the existing local event log.
+
+use std::{fs, io};
+
+use serde::Serialize;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::paths::Paths;
+
+const LIMIT: usize = 100;
+
+#[derive(Debug, Serialize)]
+pub struct Recording {
+    pub id: Uuid,
+    pub started_at: String,
+    pub text: String,
+    pub duration_ms: u64,
+    pub app: Option<String>,
+    pub has_audio: bool,
+}
+
+fn recording(paths: &Paths, line: &[u8]) -> Option<Recording> {
+    // A partial final line while the logger is writing must not hide older runs.
+    let row: Value = serde_json::from_slice(line).ok()?;
+    let run = &row["run"];
+    if row["event"] != "run_completed"
+        || run["action"] != "dictate"
+        || run["outcome"]["status"] != "completed"
+    {
+        return None;
+    }
+    let text = run["outcome"]["output_text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
+    // Never use a path supplied by a log entry or the webview.
+    let has_audio = run["audio"]["saved"].is_string()
+        && paths
+            .audio()
+            .join(format!("{id}.wav"))
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file());
+    Some(Recording {
+        id,
+        started_at: row["started_at"].as_str()?.to_owned(),
+        text: text.to_owned(),
+        duration_ms: row["evidence"]["recording"]["duration_ms"]
+            .as_u64()
+            .unwrap_or_default(),
+        app: row["evidence"]["app"]["app_name"]
+            .as_str()
+            .map(str::to_owned),
+        has_audio,
+    })
+}
+
+/// Newest first. Daily filenames sort chronologically and events append in order.
+pub fn recent(paths: &Paths) -> io::Result<Vec<Recording>> {
+    let mut logs = Vec::new();
+    for entry in fs::read_dir(paths.logs())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let date = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("duma-")?.strip_suffix(".jsonl"));
+        if date.is_some_and(|d| d.len() == "YYYY-MM-DD".len()) && entry.file_type()?.is_file() {
+            logs.push(entry.path());
+        }
+    }
+    logs.sort_unstable();
+    let mut history = Vec::new();
+    for log in logs.into_iter().rev() {
+        let bytes = fs::read(log)?;
+        for line in bytes.rsplit(|b| *b == b'\n') {
+            if let Some(item) = recording(paths, line) {
+                history.push(item);
+                if history.len() == LIMIT {
+                    return Ok(history);
+                }
+            }
+        }
+    }
+    Ok(history)
+}
+
+/// Allow playback only for a recording exposed by the history list.
+pub fn audio(paths: &Paths, id: &str) -> io::Result<Vec<u8>> {
+    let unavailable = || io::Error::new(io::ErrorKind::NotFound, "Recording unavailable");
+    let id = Uuid::parse_str(id).map_err(|_| unavailable())?;
+    if !recent(paths)?
+        .iter()
+        .any(|item| item.id == id && item.has_audio)
+    {
+        return Err(unavailable());
+    }
+    fs::read(paths.audio().join(format!("{id}.wav")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn run(id: Uuid, text: &str) -> Value {
+        json!({
+            "event": "run_completed", "started_at": "2026-12-12T12:30:00Z", "run_id": id,
+            "run": {"action": "dictate", "audio": {"saved": "/other/file.wav"},
+                    "outcome": {"status": "completed", "output_text": text}},
+            "evidence": {"recording": {"duration_ms": 2300},
+                         "app": {"app_name": "Notes", "window_title": "private"},
+                         "field": {"text": "private"}}
+        })
+    }
+
+    #[test]
+    fn only_completed_dictations_and_their_own_audio_are_exposed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let mut spell = run(other, "private");
+        spell["run"]["action"] = json!("spell_check");
+        let mut cancelled = run(other, "private");
+        cancelled["run"]["outcome"]["status"] = json!("cancelled");
+        let valid = run(id, " Hello!");
+        let log = format!("{spell}\n{valid}\n{cancelled}\n{{");
+        fs::write(paths.logs().join("duma-2026-12-12.jsonl"), log).unwrap();
+        fs::write(paths.audio().join(format!("{other}.wav")), b"other").unwrap();
+        assert!(!recent(&paths).unwrap()[0].has_audio);
+        assert!(audio(&paths, "../settings.json").is_err());
+        assert!(audio(&paths, &other.to_string()).is_err());
+        fs::write(paths.audio().join(format!("{id}.wav")), b"voice").unwrap();
+        let items = recent(&paths).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Hello!");
+        assert_eq!(items[0].app.as_deref(), Some("Notes"));
+        assert_eq!(items[0].duration_ms, 2300);
+        assert!(!serde_json::to_string(&items).unwrap().contains("private"));
+        assert_eq!(audio(&paths, &id.to_string()).unwrap(), b"voice");
+    }
+
+    #[test]
+    fn newest_first_across_days_with_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let rows: Vec<_> = (0..=LIMIT)
+            .map(|i| run(Uuid::now_v7(), &i.to_string()).to_string())
+            .collect();
+        fs::write(
+            paths.logs().join("duma-2026-12-12.jsonl"),
+            rows[..LIMIT].join("\n"),
+        )
+        .unwrap();
+        fs::write(paths.logs().join("duma-2026-12-13.jsonl"), &rows[LIMIT]).unwrap();
+        let items = recent(&paths).unwrap();
+        assert_eq!(items.len(), LIMIT);
+        assert_eq!(items[0].text, LIMIT.to_string());
+        assert_eq!(items[LIMIT - 1].text, "1");
+    }
+}

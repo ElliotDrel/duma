@@ -4,7 +4,17 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
+export type Recording = {
+  id: string;
+  started_at: string;
+  text: string;
+  app: string | null;
+  duration_ms: number;
+  has_audio: boolean;
+};
+
 export type Settings = {
+  show_menu_bar_icon?: boolean;
   hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
   microphone: string | null;
   capture: { save_audio: boolean; excluded_apps: string[] };
@@ -32,6 +42,9 @@ export type UiEvent =
   | { type: "idle" };
 
 export const api = {
+  recent: () => invoke<Recording[]>("recent_dictations"),
+  audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
+  copy: (text: string) => invoke<void>("copy_dictation", { text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: () => invoke<Status>("status"),

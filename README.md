@@ -12,7 +12,9 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 ## First run
 
-Open Settings from the menu bar on macOS or the system tray on Windows. Duma opens it automatically on first run.
+On Mac, open Duma from Spotlight, the Dock or Applications. **Dictations** shows the latest 100 completed dictations on this computer. Copy a transcript or play its audio if saved. This history comes from local logs and stays on the computer when you sign out.
+
+Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.
 
 1. Choose **Sign in with Google**. Finish in your browser. Duma returns to the foreground and shows your account or an error. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
 2. Select an input or keep **System default**, then choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.

@@ -6,6 +6,7 @@ mod update;
 use std::sync::Arc;
 
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
+use duma_core::history;
 use duma_core::paths::{Channel, Paths};
 use duma_core::platform::audio::{self, InputDevice};
 use duma_core::settings::Settings;
@@ -35,8 +36,39 @@ fn get_settings(engine: State<'_, Engine>) -> CommandResult<Settings> {
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn save_settings(engine: State<'_, Engine>, settings: Settings) -> CommandResult<()> {
-    engine.set_settings(settings).map_err(err)
+fn save_settings(
+    app: AppHandle,
+    engine: State<'_, Engine>,
+    settings: Settings,
+) -> CommandResult<()> {
+    let visible = settings.show_menu_bar_icon;
+    engine.set_settings(settings).map_err(err)?;
+    if cfg!(target_os = "macos") {
+        if let Some(tray) = app.tray_by_id("duma") {
+            tray.set_visible(visible).map_err(err)?;
+        } else if visible {
+            build_tray(&app).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn recent_dictations(engine: State<'_, Engine>) -> CommandResult<Vec<history::Recording>> {
+    engine.flush_log();
+    history::recent(&Paths::for_channel(Channel::current())).map_err(err)
+}
+
+#[tauri::command]
+fn copy_dictation(text: &str) -> CommandResult<()> {
+    duma_core::platform::set_clipboard_text(text).map_err(err)
+}
+
+#[tauri::command]
+async fn recording_audio(id: String) -> CommandResult<tauri::ipc::Response> {
+    history::audio(&Paths::for_channel(Channel::current()), &id)
+        .map(tauri::ipc::Response::new)
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -116,7 +148,12 @@ fn request_accessibility() {
 }
 
 fn show_main(app: &AppHandle) {
+    open_page(app, "dictations");
+}
+
+fn open_page(app: &AppHandle, page: &str) {
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("duma://page", page);
         #[cfg(target_os = "macos")]
         let _ = app.show();
         let _ = window.show();
@@ -173,7 +210,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
             if matches!(event, UiEvent::ShowSettings) {
-                show_main(&ui_handle);
+                open_page(&ui_handle, "settings");
                 return;
             }
             if let UiEvent::Level { peak } = event {
@@ -199,6 +236,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         .status()
         .map_err(|error| format!("reading engine status: {error:#}"))?;
     let needs_mic = matches!(audio::permission(), "denied" | "prompt");
+    let show_tray = !cfg!(target_os = "macos") || engine.settings()?.show_menu_bar_icon;
     app.manage(engine);
     // The page must not invoke commands until the engine is managed.
     let main_config = app
@@ -211,11 +249,16 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     tauri::WebviewWindowBuilder::from_config(&handle, main_config)
         .and_then(|builder| builder.title(Channel::current().display_name()).build())
         .map_err(|error| format!("creating main window: {error}"))?;
-    build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
+    if show_tray {
+        build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
+    }
     if startup == Startup::Smoke {
         return Ok(());
     }
-    if needs_mic
+    let interactive =
+        cfg!(target_os = "macos") && !std::env::args_os().any(|arg| arg == "--background");
+    if interactive
+        || needs_mic
         || !status.signed_in
         || !status.accessibility_trusted
         || !status.listener_running
@@ -247,11 +290,16 @@ pub fn run() -> tauri::Result<()> {
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
     if startup == Startup::Normal {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app);
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|arg| arg == "--background") {
+                show_main(app);
+            }
         }));
         if Channel::current() == Channel::Prod {
-            builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+            let login = tauri_plugin_autostart::Builder::new();
+            #[cfg(target_os = "macos")]
+            let login = login.arg("--background");
+            builder = builder.plugin(login.build());
         }
     }
     #[cfg(target_os = "macos")]
@@ -272,7 +320,7 @@ pub fn run() -> tauri::Result<()> {
             }
             match result {
                 Ok(()) => {
-                    println!("Duma startup smoke passed (engine, overlay, main window, tray)");
+                    println!("Duma startup smoke passed (engine, overlay, main window)");
                     app.handle().exit(0);
                 }
                 Err(error) => {
@@ -286,11 +334,12 @@ pub fn run() -> tauri::Result<()> {
             if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
                 window.state::<Engine>().settings_blurred();
             }
-            // Closing the main window keeps Duma running in the tray.
+            // Closing the window leaves the shortcuts active.
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
             {
                 api.prevent_close();
+                let _ = window.emit("duma://close", ());
                 let _ = window.hide();
             }
         })
@@ -298,6 +347,9 @@ pub fn run() -> tauri::Result<()> {
             status,
             get_settings,
             save_settings,
+            recent_dictations,
+            recording_audio,
+            copy_dictation,
             sign_in,
             sign_out,
             request_accessibility,
@@ -307,12 +359,14 @@ pub fn run() -> tauri::Result<()> {
             set_shortcut_mode,
         ])
         .build(context)?
-        .run(|_, event| {
+        .run(|app, event| {
             #[cfg(not(target_os = "macos"))]
-            let _ = event;
+            let _ = (app, event);
             #[cfg(target_os = "macos")]
-            if matches!(event, tauri::RunEvent::Exit) {
-                duma_core::platform::globe::release();
+            match event {
+                tauri::RunEvent::Reopen { .. } => show_main(app),
+                tauri::RunEvent::Exit => duma_core::platform::globe::release(),
+                _ => {}
             }
         });
     Ok(())

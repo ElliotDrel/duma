@@ -58,6 +58,8 @@ impl Default for Capture {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_menu_bar_icon: bool,
     pub hotkeys: Hotkeys,
     /// Input device ID; `None` uses the system default.
     pub microphone: Option<String>,
@@ -120,6 +122,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_bar_is_opt_in_for_new_and_existing_installs() {
+        let mut settings: Settings = serde_json::from_str(r#"{"microphone":null}"#).unwrap();
+        assert!(!settings.show_menu_bar_icon);
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("show_menu_bar_icon")
+                .is_none()
+        );
+        settings.show_menu_bar_icon = true;
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(
+            serde_json::from_str::<Settings>(&saved)
+                .unwrap()
+                .show_menu_bar_icon
+        );
+    }
 
     #[test]
     fn exclusions_match_name_or_id() {

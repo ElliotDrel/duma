@@ -10,7 +10,7 @@ export const labels = {
   cancel: "Cancel while active",
 };
 
-const mac = navigator.platform.startsWith("Mac");
+export const mac = navigator.platform.startsWith("Mac");
 const symbols: Record<string, string> = { Ctrl: "⌃", Alt: "⌥", Shift: "⇧", Cmd: "⌘" };
 const aliases: Record<string, string> = {
   Delete: "ForwardDelete", Backquote: "Grave", BracketLeft: "LeftBracket", BracketRight: "RightBracket",
