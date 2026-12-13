@@ -1,6 +1,6 @@
 //! A job owns a snapshot of its inputs. Only the engine can authorize delivery.
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use duma_openai::transcribe;
@@ -216,7 +216,7 @@ impl<P: Ports> Job<P> {
         ensure!(!focus.info.is_secure, "Cannot check a password field.");
         self.ports.read(&mut focus);
         self.note_focus(&focus);
-        let source = self.selection(&mut focus)?;
+        let source = self.selection(&focus)?;
         ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
             source.chars().count() <= 20_000,
@@ -233,15 +233,17 @@ impl<P: Ports> Job<P> {
 
     async fn dictate(&mut self, release: oneshot::Receiver<Option<Instant>>) -> Result<Ready> {
         self.stage = Stage::Microphone;
+        // Capture the destination at key-down, even if macOS stalls opening the mic.
+        let desktop = self.ports.clone();
+        let settings = self.snapshot.settings.clone();
+        let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = self
             .ports
             .record(self.snapshot.settings.microphone.take(), tx)
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
-        let desktop = self.ports.clone();
-        let settings = self.snapshot.settings.clone();
-        let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
+        let ready = Instant::now();
         let speech = self.ports.clone();
         let session = std::sync::Arc::clone(&self.snapshot.session);
         let mut live = JoinSet::new();
@@ -275,6 +277,7 @@ impl<P: Ports> Job<P> {
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
         self.timings
             .insert("key_released", at.duration_since(self.at).as_millis());
+        ensure!(at >= ready, "shortcut released before microphone ready");
         ensure!(!samples.is_empty(), "no input received");
         ensure!(
             transcribe::pcm16(&samples).any(|s| s != 0),
@@ -303,10 +306,19 @@ impl<P: Ports> Job<P> {
             });
         self.stage = Stage::Polish;
         self.working("Cleaning up");
-        let polished = self
-            .polish("dictate", spoken, &focus, before_cursor.as_deref())
-            .await
-            .ok();
+        // Short, punctuated speech is already usable. Don't let optional cleanup
+        // hold it for several seconds. Longer passages keep the full cleanup window.
+        let polish = self.polish("dictate", spoken, &focus, before_cursor.as_deref());
+        let polished =
+            if spoken.ends_with(['.', '?', '!']) && spoken.split_whitespace().count() <= 20 {
+                tokio::time::timeout(Duration::from_millis(1200), polish)
+                    .await
+                    .inspect_err(|_| self.mark("polish_timeout"))
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                polish.await.ok()
+            };
         // The user already spoke. A failed or rejected polish still delivers their words.
         let output = match polished {
             Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
@@ -320,7 +332,7 @@ impl<P: Ports> Job<P> {
         };
         Ok(Ready::Paste(
             text::join_with_before(before_cursor.as_deref(), &output),
-            None,
+            Some(Box::new(focus)),
         ))
     }
 
@@ -342,25 +354,20 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn selection(&self, focus: &mut Focus) -> Result<String> {
+    fn selection(&self, focus: &Focus) -> Result<String> {
         if let Some(text) = focus
             .state
             .selected_text
-            .take()
+            .as_ref()
             .filter(|s| !s.trim().is_empty())
         {
-            return Ok(text);
+            return Ok(text.clone());
         }
         // Some editors expose a selected space through Accessibility for a real selection.
         // Avoid Copy at a known empty caret: editors can copy the entire line.
-        let can_copy = match focus.state.selection {
-            Some((_, len)) => len > 0 && self.ports.focused(focus),
-            None => focus.state.text.is_none(),
-        };
-        if can_copy
+        if focus.state.selection.is_some_and(|(_, len)| len > 0)
             && !text::is_terminal(&focus.app)
-            && let Some(text) = self.ports.copy_selection()?
-            && (focus.state.selection.is_none() || self.ports.focused(focus))
+            && let Some(text) = self.ports.copy_selection(focus)?
         {
             return Ok(text);
         }
@@ -423,6 +430,16 @@ impl<P: Ports> Job<P> {
         let private = redact_if_excluded(&mut now, settings);
         self.evidence
             .insert("focus_at_paste".into(), json!(now.app));
+        if let Some(field) = original {
+            ensure!(
+                !field.info.is_secure
+                    && field.app.pid == now.app.pid
+                    && (!private || field.state == duma_platform::FieldState::default())
+                    && self.ports.focused(field),
+                "The field changed. Press {} to insert the result.",
+                settings.hotkeys.paste_last
+            );
+        }
         if now.app.is_elevated {
             self.ports.clipboard(text)?;
             bail!(
@@ -433,17 +450,16 @@ impl<P: Ports> Job<P> {
             !now.info.is_secure,
             "The focused field is a password field; Duma won't paste there."
         );
-        if let Some(field) = original {
-            ensure!(
-                !private && self.ports.focused(field),
-                "The field changed. Press {} to insert the result.",
-                settings.hotkeys.paste_last
-            );
+        if original.is_none() && !private {
+            self.ports.read(&mut now);
         }
         self.mark("paste_started");
-        let report = self
-            .ports
-            .paste(text, (!private).then_some(original.unwrap_or(&now)))?;
+        let report = self.ports.paste(text, original.unwrap_or(&now))?;
+        if let Some(released) = self.timings.get("key_released") {
+            let sent = self.timings["paste_started"] + u128::from(report.paste_sent_ms);
+            self.timings
+                .insert("release_to_paste_ms", sent.saturating_sub(*released));
+        }
         self.mark("paste_finished");
         Ok(report)
     }

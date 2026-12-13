@@ -30,9 +30,9 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 2. Key down starts recording immediately. Audio queues while the app obtains a fresh secret if needed and opens the realtime transcription WebSocket with that secret as its bearer token.
 3. While the key is held, audio streams to OpenAI. On release Duma commits the audio and waits for the final transcript. If transcription fails, the run ends. There is no file upload.
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
-5. Duma checks the result and pastes it at the cursor. If polish fails or the guard rejects the output, it applies simple local cleanup to the spoken words and pastes those.
+5. Duma checks the original field and any visible selection again before pasting. If they changed, the result stays available through **Paste last**. Failed or rejected cleanup falls back to the transcript. For punctuated speech up to 20 words, cleanup has 1.2 seconds before that fallback.
 
-**Spell check.** When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
+**Spell check.** When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field and visible selection still match. A failed request leaves the field untouched.
 
 **Silent input.** If every sample quantizes to zero, Duma reports a microphone problem. A connection may open, but Duma sends no silent recording for transcription. The local audio preference still applies.
 
@@ -53,14 +53,14 @@ Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-mana
 
 ## Speed
 
-Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. We measure release-to-text latency by hand for now. There’s no automated latency check.
+Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. The local log records `release_to_paste_ms` from key release to sending Paste. A visible field change and clipboard restoration are measured separately.
 
 ## Non-negotiables
 
 - Text lands in the field the user was in, never anywhere else.
 - The user's clipboard is restored after a paste.
 - No OpenAI API key on the computer or in the repo. The only credential the app stores is the refresh token in the OS credential store. No secret in any log.
-- Measure release-to-text latency manually and compare it with previous runs.
+- Confirm the actual inserted text in the target app. A field change alone cannot prove correct delivery.
 
 ## Removed from the prototype
 

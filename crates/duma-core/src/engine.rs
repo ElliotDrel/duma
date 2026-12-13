@@ -171,7 +171,9 @@ pub enum Startup {
 /// The same recovery advice applies to a test recording and a dictation.
 pub fn microphone_message(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("denied") || error.contains("permission") {
+    if error.contains("released before microphone ready") {
+        "The mic was still starting. Hold the shortcut until you see Listening, then speak."
+    } else if error.contains("denied") || error.contains("permission") {
         "Microphone access is off, so allow Duma in system privacy settings."
     } else if error.contains("no input received") || error.contains("never delivered audio") {
         "No audio arrived, so check your microphone and try again."

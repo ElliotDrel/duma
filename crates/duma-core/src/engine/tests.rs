@@ -41,6 +41,7 @@ struct World {
     copied: Option<String>,
     app: String,
     switch_to: Option<String>,
+    reselect: Option<String>,
     requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
@@ -134,6 +135,9 @@ impl Backend for Fake {
                 if let Some(app) = w.switch_to.take() {
                     w.app = app;
                 }
+                if let Some(selection) = w.reselect.take() {
+                    w.selection = selection;
+                }
                 if let Some(error) = w.model_error {
                     return Err(error);
                 }
@@ -224,13 +228,20 @@ impl Ports for Fake {
         };
     }
     fn focused(&self, original: &Focus) -> bool {
-        original.app.app_name.as_ref() == Some(&self.world().app)
+        let w = self.world();
+        original.app.app_name.as_ref() == Some(&w.app)
+            && original
+                .state
+                .selected_text
+                .as_ref()
+                .is_none_or(|s| s == &w.selection)
     }
     #[expect(
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
-    fn copy_selection(&self) -> Result<Option<String>> {
+    fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
+        assert!(self.focused(target));
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
         Ok(w.copied.take())
@@ -246,13 +257,13 @@ impl Ports for Fake {
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
-    fn paste(&self, text: &str, target: Option<&Focus>) -> Result<InsertReport> {
+    fn paste(&self, text: &str, target: &Focus) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
         }
         let app = w.app.clone();
-        if let Some(target) = target {
+        if target.state.text.is_some() {
             w.observed += 1;
             assert_eq!(target.app.app_name.as_ref(), Some(&app));
         }
@@ -439,14 +450,61 @@ fn paste_last_uses_most_recent_result() {
 }
 
 #[test]
-fn k6_dictation_uses_current_window_when_ready() {
+fn dictation_never_follows_an_app_switch_and_keeps_the_result() {
     let rig = Rig::new();
     rig.fake.world().switch_to = Some("Mail".into());
-    rig.dictate();
+    assert!(matches!(rig.dictate(), UiEvent::Message {text,..} if text.contains("field changed")));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.press(Action::PasteLast);
+    rig.finish();
     assert_eq!(
         rig.fake.world().pastes,
         [("Mail".into(), "Hello, world!".into())]
     );
+}
+
+#[test]
+fn spell_check_stops_if_the_selection_changes_in_the_same_field() {
+    for replacement in ["", "new!"] {
+        let rig = Rig::new();
+        rig.fake.world().selection = "helo".into();
+        rig.fake.world().reselect = Some(replacement.into());
+        rig.press(Action::SpellCheck);
+        assert!(
+            matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("field changed"))
+        );
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+    }
+}
+
+#[test]
+fn short_complete_dictation_survives_stalled_cleanup() {
+    let rig = Rig::new();
+    let (tx, _rx) = mpsc::channel();
+    rig.fake.world().blocked = Some((Block::Model, tx));
+    rig.fake.world().live.text = "The blue elephant is yellow.".into();
+    assert!(
+        matches!(rig.dictate(), UiEvent::Done {text,..} if text == "The blue elephant is yellow.")
+    );
+    let run = &rig.runs()[0];
+    assert!(run["timings"]["polish_timeout"].is_number());
+    assert!(run["timings"]["release_to_paste_ms"].is_number());
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn early_release_explains_how_to_retry_without_polishing() {
+    let rig = Rig::new();
+    let released = Instant::now();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.engine
+        .events
+        .send(Event::Release(Action::Dictate, released))
+        .unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("still starting")));
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
@@ -1113,7 +1171,7 @@ fn a7_recheck_exclusions_when_focus_changes_before_paste() {
     rig.fake.world().switch_to = Some("KeePass".into());
     rig.dictate();
     let w = rig.fake.world();
-    assert_eq!(w.pastes.len(), 1);
+    assert_eq!(w.pastes.len(), 0);
     assert_eq!((w.reads, w.observed), (1, 0));
 }
 

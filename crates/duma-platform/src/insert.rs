@@ -8,11 +8,11 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 
 use crate::native::{self, clipboard_sequence, clipboard_text};
-use crate::{ClipboardSnapshot, FieldHandle, save_clipboard};
+use crate::{ClipboardSnapshot, FieldState, Focus, save_clipboard};
 
 /// Time for the clipboard write to become visible to other processes.
 const PUBLISH_SETTLE: Duration = Duration::from_millis(30);
@@ -90,10 +90,44 @@ fn wait_modifiers() -> Result<u64> {
     Ok(crate::duration_ms(started.elapsed()))
 }
 
+// Chromium can report an empty value or a single NBSP for an entire document.
+// Still watch for a change in real empty fields, but don't stall on placeholders.
+fn confirm_window(before: &str) -> Duration {
+    if before.trim().is_empty() {
+        PASTE_GRACE
+    } else {
+        PASTE_CONFIRM_TIMEOUT
+    }
+}
+
+fn same_selection(saved: &FieldState, current: &FieldState) -> bool {
+    saved
+        .selection
+        .is_none_or(|range| current.selection == Some(range))
+        && saved
+            .selected_text
+            .as_ref()
+            .is_none_or(|text| current.selected_text.as_ref() == Some(text))
+}
+
+impl Focus {
+    /// Recheck the original field and any known range after waiting for modifiers.
+    pub fn still_targeted(&self) -> bool {
+        let Some(field) = &self.field else {
+            return false;
+        };
+        field.is_focused()
+            && ((self.state.selection.is_none() && self.state.selected_text.is_none())
+                || field
+                    .read()
+                    .is_ok_and(|now| same_selection(&self.state, &now)))
+    }
+}
+
 /// Pastes `text` into the focused field and restores the user's clipboard.
 /// Any observed change to readable field text counts as confirmation. This signal
 /// cannot verify the content or distinguish a paste from an unrelated edit.
-pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertReport> {
+pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
     let started = Instant::now();
     let mut report = InsertReport {
         method: "clipboard_paste",
@@ -101,13 +135,25 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
         ..Default::default()
     };
 
-    let before = field.and_then(|f| f.read().ok()).and_then(|s| s.text);
+    let field = target.field.as_ref();
+    let before = target.state.text.as_deref();
     let backup = save_clipboard()?;
     report.clipboard_formats_backed_up = backup.format_count();
 
     let ours = native::set_clipboard_text(text, &backup)?;
     sleep(PUBLISH_SETTLE);
-    if let Err(error) = native::send_shortcut(Shortcut::Paste) {
+    let send = || {
+        ensure!(
+            target.still_targeted(),
+            "The field or selection changed. Use Paste last to recover the text."
+        );
+        ensure!(
+            clipboard_sequence() == ours,
+            "Clipboard changed. Use Paste last to recover the text."
+        );
+        native::send_shortcut(Shortcut::Paste)
+    };
+    if let Err(error) = send() {
         restore_clipboard(&backup, ours, &mut report);
         return match report.restore_error {
             Some(restore_error) => Err(error.context(format!(
@@ -120,7 +166,7 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
 
     match (field, before) {
         (Some(field), Some(before)) => {
-            let deadline = Instant::now() + PASTE_CONFIRM_TIMEOUT;
+            let deadline = Instant::now() + confirm_window(before);
             while Instant::now() < deadline {
                 sleep(Duration::from_millis(15));
                 if field
@@ -149,10 +195,16 @@ pub fn insert_text(text: &str, field: Option<&FieldHandle>) -> Result<InsertRepo
 /// Reads the selection by sending Ctrl/Cmd+C, for fields that do not expose text to accessibility APIs.
 /// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
-pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
+pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>> {
     wait_modifiers()?;
     let backup = save_clipboard()?;
     let before = clipboard_sequence();
+    ensure!(
+        target.state.selection.is_some_and(|(_, len)| len > 0)
+            && target.still_targeted()
+            && clipboard_sequence() == before,
+        "The selection changed. Select the text again."
+    );
     if let Err(error) = native::send_shortcut(Shortcut::Copy) {
         // A shortcut that failed part way may still have copied, so put the clipboard back.
         let sequence = clipboard_sequence();
@@ -169,9 +221,43 @@ pub fn capture_selection_via_clipboard() -> Result<Option<String>> {
             // An app that renders its copy lazily advances the sequence again when the text is
             // read, so the number that identifies the copied data is the one after the read.
             backup.restore_if_current(clipboard_sequence())?;
+            ensure!(
+                target.still_targeted(),
+                "The selection changed. Select the text again."
+            );
             return Ok(copied.filter(|t| !t.is_empty()));
         }
         sleep(Duration::from_millis(5));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_values_use_the_short_confirmation_window() {
+        assert_eq!(confirm_window(""), PASTE_GRACE);
+        assert_eq!(confirm_window("\u{a0}"), PASTE_GRACE);
+        assert_eq!(confirm_window("text"), PASTE_CONFIRM_TIMEOUT);
+    }
+
+    #[test]
+    fn moved_collapsed_or_replaced_selections_are_no_longer_targets() {
+        let saved = FieldState {
+            selection: Some((74, 4)),
+            selected_text: Some("helo".into()),
+            ..FieldState::default()
+        };
+        let mut current = saved.clone();
+        assert!(same_selection(&saved, &current));
+        for range in [Some((74, 0)), Some((75, 4)), None] {
+            current.selection = range;
+            assert!(!same_selection(&saved, &current));
+        }
+        current.selection = saved.selection;
+        current.selected_text = Some("else".into());
+        assert!(!same_selection(&saved, &current));
+    }
 }
