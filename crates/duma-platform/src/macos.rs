@@ -432,8 +432,16 @@ impl Element {
     }
 
     fn is_focused(&self) -> bool {
-        let Some(focused) = Element::system_wide()
-            .and_then(|system| system.element(kAXFocusedUIElementAttribute).ok().flatten())
+        // Match capture: Chromium can expose a different element system-wide.
+        let Some(focused) = frontmost_pid()
+            .and_then(Element::application)
+            .and_then(|app| app.element(kAXFocusedUIElementAttribute).ok().flatten())
+            .or_else(|| {
+                Element::system_wide()?
+                    .element(kAXFocusedUIElementAttribute)
+                    .ok()
+                    .flatten()
+            })
         else {
             return false;
         };
@@ -473,7 +481,7 @@ pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
         }
         let event = CgObject(event);
         // SAFETY: event is a live CGEvent and FLAG_COMMAND is the command modifier flag.
-        unsafe { CGEventSetFlags(event.0, FLAG_COMMAND) };
+        unsafe { CGEventSetFlags(event.0, if down { FLAG_COMMAND } else { 0 }) };
         // SAFETY: The live event accepts an i64 in the user data field.
         unsafe { CGEventSetIntegerValueField(event.0, EVENT_SOURCE_USER_DATA, marker) };
         // SAFETY: The live event may be posted to the hardware event tap.
