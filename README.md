@@ -17,9 +17,11 @@ Open Settings from the menu bar on macOS or the system tray on Windows. Duma ope
 1. Choose **Sign in with Google**. Finish in your browser. Duma returns to the foreground and shows your account or an error. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
 2. Select an input or keep **System default**, then choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.
 3. On macOS, grant Accessibility access. Duma reconnects shortcuts automatically. Wait for **Ready to dictate** and check the shortcut shown there.
-4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
+4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌘⌃V** to paste the last result. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
+
+During dictation, Duma mutes the Mac’s current output if the device supports mute. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
 
 Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 

@@ -7,6 +7,11 @@ use anyhow::Result;
 use handy_recorder::{AudioChunk, Channels, EndReason, Permission, Recorder, RecorderConfig, Sink};
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
+mod output;
+#[cfg(target_os = "macos")]
+pub use output::mute_output;
+
 /// 50 ms chunks: small enough that little audio is pending when the user releases the key.
 const CHUNK_MS: u32 = 50;
 

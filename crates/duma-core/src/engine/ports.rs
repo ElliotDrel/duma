@@ -61,8 +61,13 @@ impl Ports for Native {
                 let _ = chunks.send(transcribe::pcm16(samples).collect());
             }),
         )?;
+        #[cfg(target_os = "macos")]
+        let mute = duma_platform::audio::mute_output();
         Ok(Box::new(move || {
-            let (samples, stats) = recording.stop()?;
+            let stopped = recording.stop();
+            #[cfg(target_os = "macos")]
+            drop(mute);
+            let (samples, stats) = stopped?;
             Ok((samples, serde_json::to_value(stats)?))
         }))
     }

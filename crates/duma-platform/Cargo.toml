@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["audio"]
 # Headless engine checks can omit the native recorder.
-audio = ["dep:handy-recorder"]
+audio = ["dep:handy-recorder", "dep:objc2-core-audio"]
 
 [dependencies]
 anyhow.workspace = true
@@ -35,6 +35,7 @@ windows = { version = "0.62", features = [
 accessibility-sys = "0.2"
 core-foundation = "0.10"
 objc2 = "0.6"
+objc2-core-audio = { version = "0.3", optional = true, default-features = false, features = ["std", "AudioHardware"] }
 block2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSString"] }
