@@ -31,9 +31,19 @@ struct State {
 impl State {
     fn forward(&mut self, raw: &KeyEvent) -> Result<(), std::sync::mpsc::SendError<HotkeyEvent>> {
         let at = Instant::now();
+        // On Mac, handy-keys toggles the direction of each Fn event, but takes the
+        // actual Fn flag from macOS. Trust that flag even after a missed event.
+        #[cfg(target_os = "macos")]
+        let pressed = if raw.changed_modifier == Some(handy_keys::Modifiers::FN) {
+            raw.modifiers.contains(handy_keys::Modifiers::FN)
+        } else {
+            raw.is_key_down
+        };
+        #[cfg(not(target_os = "macos"))]
+        let pressed = raw.is_key_down;
         for (&hotkey, name) in &self.names {
             let modifiers_match = hotkey.modifiers.matches(raw.modifiers);
-            let changed = if raw.is_key_down {
+            let changed = if pressed {
                 modifiers_match && hotkey.key == raw.key && self.held.insert(hotkey)
             } else {
                 let released = if raw.key.is_some() {
@@ -46,7 +56,7 @@ impl State {
             if changed {
                 self.events.send(HotkeyEvent {
                     name: name.clone(),
-                    pressed: raw.is_key_down,
+                    pressed,
                     at,
                 })?;
             }
@@ -211,6 +221,47 @@ impl Hotkeys {
 #[cfg(test)]
 mod tests {
     use super::validate;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_shortcuts_fire_once_and_release_cleanly() {
+        use handy_keys::{Key, KeyEvent, Modifiers};
+        let (events, rx) = std::sync::mpsc::channel();
+        let mut state = super::State {
+            names: [
+                ("Fn".parse().unwrap(), "dictate".into()),
+                ("Cmd+Alt+U".parse().unwrap(), "spell_check".into()),
+            ]
+            .into(),
+            held: std::collections::HashSet::new(),
+            events,
+        };
+        for (key, modifiers, name) in [
+            (None, Modifiers::FN, "dictate"),
+            (
+                Some(Key::U),
+                Modifiers::CMD_LEFT | Modifiers::OPT_LEFT,
+                "spell_check",
+            ),
+        ] {
+            for (down, reported) in [(true, true), (true, false), (false, true)] {
+                state
+                    .forward(&KeyEvent {
+                        key,
+                        // Simulate a missed Fn event in the listener's toggle state.
+                        is_key_down: if key.is_none() { reported } else { down },
+                        modifiers: if down { modifiers } else { Modifiers::empty() },
+                        changed_modifier: key.is_none().then_some(Modifiers::FN),
+                    })
+                    .unwrap();
+            }
+            let received: Vec<_> = rx.try_iter().map(|e| (e.name, e.pressed)).collect();
+            assert_eq!(
+                received,
+                [(name.to_owned(), true), (name.to_owned(), false)]
+            );
+        }
+    }
 
     #[test]
     fn validate_accepts_blank_and_rejects_duplicates_and_nonsense() {

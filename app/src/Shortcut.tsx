@@ -56,6 +56,9 @@ export function Shortcut({ action, value, error, save }: {
     <div>
       <div className="row">
         <span>{labels[action]}</span>
+        {mac && action === "dictate" && value !== "Fn" && (
+          <button onClick={() => { setHint(""); save("Fn"); }}>Use Fn</button>
+        )}
         <button className="shortcut" aria-label={labels[action]} aria-pressed={recording}
           onClick={(event) => {
             event.currentTarget.focus();
@@ -67,6 +70,12 @@ export function Shortcut({ action, value, error, save }: {
             if (!recording) return;
             event.preventDefault();
             if (event.repeat || ["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
+            if (mac && action === "dictate" && (event.key === "Fn" || event.code === "Fn")) {
+              setHint("");
+              setRecording(false);
+              save("Fn");
+              return;
+            }
             if (event.code === "Escape" && action !== "cancel") {
               setHint("");
               setRecording(false);
