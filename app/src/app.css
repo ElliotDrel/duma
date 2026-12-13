@@ -119,6 +119,17 @@ article { padding: 14px 0 20px; border-bottom: 1px solid var(--line); }
 article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; font-size: 15px; }
 .meta { color: var(--muted); gap: 10px; font-size: 12px; margin-bottom: 6px; }
 .meta time, .play { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.meta strong { color: var(--ink); white-space: nowrap; font-weight: 600; }
+.comparison { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 7px 12px; }
+.comparison small { padding-top: 3px; }
+article > small { margin-top: 6px; }
+.comparison del, .comparison ins { border-radius: 3px; box-decoration-break: clone; }
+.comparison del { background: #ffeded; color: #99322e; }
+.comparison ins { background: #dff6ea; color: #146742; text-underline-offset: 3px; }
+@media (prefers-color-scheme: dark) {
+  .comparison del { background: #542934; color: #ffb4b1; }
+  .comparison ins { background: #143f33; color: #9ae7c6; }
+}
 .meta span { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta span:not(:empty) { padding-left: 10px; border-left: 1px solid var(--line); }
 .meta button { border: 0; padding: 6px; }
@@ -129,6 +140,7 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .empty svg { color: var(--accent); width: 40px; height: 40px; }
 .empty h2 { margin: 10px 0 4px; color: var(--ink); }
 @media (max-width: 740px) {
+  .comparison { grid-template-columns: 1fr; gap: 2px; }
   .shell { grid-template-columns: 64px 1fr; }
   nav { padding-inline: 10px; }
   nav span { display: none; }

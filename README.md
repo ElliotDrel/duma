@@ -12,7 +12,9 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 ## First run
 
-On Mac, open Duma from Spotlight, the Dock or Applications. **Dictations** shows the latest 100 completed dictations on this computer. Copy a transcript or play its audio if saved. This history comes from local logs and stays on the computer when you sign out.
+On Mac, open Duma from Spotlight, the Dock or Applications. **History** shows the latest 100 completed dictations and spell checks on this computer. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Copy the final text or replay saved dictation audio.
+
+History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Paste sent · unverified** means Duma sent the displayed result but couldn’t confirm the field changed.
 
 Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.
 

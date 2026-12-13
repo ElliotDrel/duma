@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status } from "./api";
 import { labels, Shortcut } from "./Shortcut";
 import { keyboard } from "./keyboard";
-import { Dictations, Sidebar, type Page } from "./Dictations";
+import { History, Sidebar, type Page } from "./History";
 
 const { mac, display } = keyboard;
 
@@ -128,7 +128,7 @@ export function App() {
   const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.length && !!hotkeys.dictate;
   const setup = !status.signed_in || !micReady || !shortcutsReady;
 
-  const current = !status.signed_in ? "settings" : page ?? (setup ? "settings" : "dictations");
+  const current = !status.signed_in ? "settings" : page ?? (setup ? "settings" : "history");
   const mic = (
     <div>
       <div className="row">
@@ -174,8 +174,8 @@ export function App() {
   return (
     <div className="shell">
       <Sidebar page={current} change={setPage} disabled={testing} signedIn={status.signed_in} />
-      {current === "dictations" ? (
-        <Dictations shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
+      {current === "history" ? (
+        <History shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
           openSettings={() => setPage("settings")} />
       ) : <main className="settings">
       <header className="row">

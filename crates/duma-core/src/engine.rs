@@ -4,6 +4,7 @@ mod ports;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -135,6 +136,10 @@ enum Event {
     Latch,
     RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
+    SpellInputs(
+        Vec<uuid::Uuid>,
+        oneshot::Sender<Result<HashMap<String, String>>>,
+    ),
     Configure(Settings, mpsc::Sender<Result<()>>),
     Account(Option<(String, String)>, oneshot::Sender<Result<()>>),
     SettingsBlurred,
@@ -405,6 +410,32 @@ impl Engine {
     pub fn settings(&self) -> Result<Settings> {
         self.request(Event::Settings)
     }
+
+    /// Only query older local spell checks that predate exact selection logging.
+    pub async fn missing_spell_inputs(&self, paths: &Paths) -> Result<HashMap<String, String>> {
+        let ids: Vec<_> = crate::history::recent(paths)?
+            .into_iter()
+            .filter(|item| item.action == "spell_check" && item.original.is_none())
+            .map(|item| item.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let requested = ids.len();
+        let (tx, rx) = oneshot::channel();
+        self.events
+            .send(Event::SpellInputs(ids, tx))
+            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        let inputs = rx.await.context("Duma engine stopped before replying")?;
+        self.log.event(
+            "history_lookup",
+            json!({
+                "requested": requested, "found": inputs.as_ref().ok().map(HashMap::len)
+            }),
+        );
+        inputs
+    }
+
     /// Saves and applies preferences.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         let _activity = self.settings_activity()?;
@@ -510,6 +541,16 @@ impl State {
             }
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
+            }
+            Event::SpellInputs(ids, reply) => {
+                let session = Arc::clone(&self.session);
+                let backend = ports.backend().clone();
+                tokio::spawn(async move {
+                    let inputs = session.spell_inputs(&backend, &ids).await.map_err(|error| {
+                        anyhow::anyhow!(error.message("Couldn’t load earlier selections."))
+                    });
+                    let _ = reply.send(inputs);
+                });
             }
             Event::Status(reply) => {
                 let account = self.session.account();

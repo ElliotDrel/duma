@@ -4,8 +4,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
-export type Recording = {
+export type HistoryItem = {
   id: string;
+  action: "dictate" | "spell_check";
+  original: string | null;
+  outcome: "confirmed" | "unverified" | "unchanged";
   started_at: string;
   text: string;
   app: string | null;
@@ -42,9 +45,10 @@ export type UiEvent =
   | { type: "idle" };
 
 export const api = {
-  recent: () => invoke<Recording[]>("recent_dictations"),
+  recent: () => invoke<HistoryItem[]>("recent_history"),
+  spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
-  copy: (text: string) => invoke<void>("copy_dictation", { text }),
+  copy: (text: string) => invoke<void>("copy_result", { text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: () => invoke<Status>("status"),

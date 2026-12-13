@@ -154,6 +154,14 @@ impl Backend for Fake {
                 }
             }
             "/auth/v1/logout?scope=local" => Ok(Value::Null),
+            path if path
+                .starts_with("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.(") =>
+            {
+                assert!(body.is_none());
+                let id = path.split_once("in.(").unwrap().1.trim_end_matches(')');
+                assert!(Uuid::parse_str(id).is_ok());
+                Ok(json!([{"id":id,"input":"  teh original\r\n"}]))
+            }
             _ => unreachable!(),
         }
     }
@@ -527,6 +535,7 @@ fn spell_check_replaces_selection() {
     rig.fake.world().selection = "  helo world\r\n".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "  helo world\r\n");
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
     assert_eq!(w.selection.len(), 0);
@@ -542,9 +551,40 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     rig.fake.world().copied = Some("helo world".into());
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
+}
+
+#[tokio::test]
+async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
+    let rig = Rig::new();
+    let paths = Paths {
+        root: rig.dir.path().into(),
+    };
+    rig.fake.world().selection = "typo".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let mut legacy = rig.runs().remove(0);
+    assert!(
+        rig.engine
+            .missing_spell_inputs(&paths)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let id = Uuid::now_v7().to_string();
+    legacy["run_id"] = json!(id);
+    legacy["evidence"]["spell_input"] = Value::Null;
+    std::fs::write(
+        paths.logs().join("duma-2001-01-01.jsonl"),
+        legacy.to_string(),
+    )
+    .unwrap();
+    let inputs = rig.engine.missing_spell_inputs(&paths).await.unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[&id], "  teh original\r\n");
 }
 
 #[test]
@@ -1555,6 +1595,7 @@ fn unchanged_spell_check_reports_no_edit_and_does_not_paste() {
     ));
     assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(rig.runs()[0]["run"]["outcome"], "unchanged");
+    assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "Hello, world!");
 }
 
 #[test]

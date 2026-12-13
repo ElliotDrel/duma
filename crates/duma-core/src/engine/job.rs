@@ -225,6 +225,8 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::SpellCheck;
         self.working("Spell check");
         let output = self.polish("spellcheck", &source, &focus, None).await?;
+        // Accessibility may expose a placeholder even when Copy recovered the full selection.
+        self.evidence.insert("spell_input".into(), json!(source));
         if output == source {
             return Ok(Ready::Unchanged);
         }

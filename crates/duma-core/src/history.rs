@@ -1,4 +1,4 @@
-//! Read-only dictation history from the existing local event log.
+//! Read-only dictation and spell check history from the local event log.
 
 use std::{fs, io};
 
@@ -11,53 +11,75 @@ use crate::paths::Paths;
 const LIMIT: usize = 100;
 
 #[derive(Debug, Serialize)]
-pub struct Recording {
+pub struct HistoryItem {
     pub id: Uuid,
     pub started_at: String,
+    pub action: String,
+    pub original: Option<String>,
     pub text: String,
+    pub outcome: String,
     pub duration_ms: u64,
     pub app: Option<String>,
     pub has_audio: bool,
 }
 
-fn recording(paths: &Paths, line: &[u8]) -> Option<Recording> {
+fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     // A partial final line while the logger is writing must not hide older runs.
     let row: Value = serde_json::from_slice(line).ok()?;
+    if row["event"] != "run_completed" {
+        return None;
+    }
     let run = &row["run"];
-    if row["event"] != "run_completed"
-        || run["action"] != "dictate"
-        || run["outcome"]["status"] != "completed"
-    {
+    let action = run["action"].as_str()?;
+    let evidence = &row["evidence"];
+    // Field context can include unrelated text and is not the selected input.
+    let original = match action {
+        "dictate" => evidence["transcript"]["text"].as_str(),
+        "spell_check" => evidence["spell_input"].as_str(),
+        _ => return None,
+    };
+    let result = &run["outcome"];
+    let (outcome, text) = if action == "spell_check" && result == "unchanged" {
+        ("unchanged", original.unwrap_or_default())
+    } else if result["status"] == "completed" {
+        let status = if result["delivery"]["paste_outcome"] == "Confirmed" {
+            "confirmed"
+        } else {
+            "unverified"
+        };
+        (
+            status,
+            result["output_text"].as_str().filter(|s| !s.is_empty())?,
+        )
+    } else {
         return None;
-    }
-    let text = run["outcome"]["output_text"].as_str()?.trim();
-    if text.is_empty() {
-        return None;
-    }
+    };
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
     // Never use a path supplied by a log entry or the webview.
-    let has_audio = run["audio"]["saved"].is_string()
+    let has_audio = action == "dictate"
+        && run["audio"]["saved"].is_string()
         && paths
             .audio()
             .join(format!("{id}.wav"))
             .symlink_metadata()
             .is_ok_and(|m| m.is_file());
-    Some(Recording {
+    Some(HistoryItem {
         id,
         started_at: row["started_at"].as_str()?.to_owned(),
+        action: action.to_owned(),
+        original: original.map(str::to_owned),
         text: text.to_owned(),
-        duration_ms: row["evidence"]["recording"]["duration_ms"]
+        outcome: outcome.to_owned(),
+        duration_ms: evidence["recording"]["duration_ms"]
             .as_u64()
             .unwrap_or_default(),
-        app: row["evidence"]["app"]["app_name"]
-            .as_str()
-            .map(str::to_owned),
+        app: evidence["app"]["app_name"].as_str().map(str::to_owned),
         has_audio,
     })
 }
 
 /// Newest first. Daily filenames sort chronologically and events append in order.
-pub fn recent(paths: &Paths) -> io::Result<Vec<Recording>> {
+pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(paths.logs())? {
         let entry = entry?;
@@ -74,7 +96,7 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<Recording>> {
     for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
-            if let Some(item) = recording(paths, line) {
+            if let Some(item) = history_item(paths, line) {
                 history.push(item);
                 if history.len() == LIMIT {
                     return Ok(history);
@@ -107,15 +129,17 @@ mod tests {
         json!({
             "event": "run_completed", "started_at": "2026-12-12T12:30:00Z", "run_id": id,
             "run": {"action": "dictate", "audio": {"saved": "/other/file.wav"},
-                    "outcome": {"status": "completed", "output_text": text}},
+                    "outcome": {"status": "completed", "output_text": text,
+                                "delivery": {"paste_outcome": "Confirmed"}}},
             "evidence": {"recording": {"duration_ms": 2300},
+                         "transcript": {"text": "hello"},
                          "app": {"app_name": "Notes", "window_title": "private"},
                          "field": {"text": "private"}}
         })
     }
 
     #[test]
-    fn only_completed_dictations_and_their_own_audio_are_exposed() {
+    fn dictation_keeps_exact_output_and_omits_repeats_and_cancelled_runs() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -123,12 +147,12 @@ mod tests {
         paths.ensure().unwrap();
         let id = Uuid::now_v7();
         let other = Uuid::now_v7();
-        let mut spell = run(other, "private");
-        spell["run"]["action"] = json!("spell_check");
+        let mut repeat = run(other, "private");
+        repeat["run"]["action"] = json!("paste_last");
         let mut cancelled = run(other, "private");
         cancelled["run"]["outcome"]["status"] = json!("cancelled");
         let valid = run(id, " Hello!");
-        let log = format!("{spell}\n{valid}\n{cancelled}\n{{");
+        let log = format!("{repeat}\n{valid}\n{cancelled}\n{{");
         fs::write(paths.logs().join("duma-2026-12-12.jsonl"), log).unwrap();
         fs::write(paths.audio().join(format!("{other}.wav")), b"other").unwrap();
         assert!(!recent(&paths).unwrap()[0].has_audio);
@@ -137,11 +161,67 @@ mod tests {
         fs::write(paths.audio().join(format!("{id}.wav")), b"voice").unwrap();
         let items = recent(&paths).unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].text, "Hello!");
+        assert_eq!(items[0].action, "dictate");
+        assert_eq!(items[0].original.as_deref(), Some("hello"));
+        assert_eq!(items[0].text, " Hello!");
+        assert_eq!(items[0].outcome, "confirmed");
         assert_eq!(items[0].app.as_deref(), Some("Notes"));
         assert_eq!(items[0].duration_ms, 2300);
         assert!(!serde_json::to_string(&items).unwrap().contains("private"));
         assert_eq!(audio(&paths, &id.to_string()).unwrap(), b"voice");
+    }
+
+    #[test]
+    fn missing_transcript_is_allowed_but_a_completed_paste_needs_output() {
+        let paths = Paths {
+            root: std::path::PathBuf::new(),
+        };
+        let mut row = run(Uuid::now_v7(), "Final.");
+        row["evidence"] = Value::Null;
+        row["run"]["audio"] = json!("skipped");
+        let parse = |value: &Value| history_item(&paths, value.to_string().as_bytes());
+        assert_eq!(parse(&row).unwrap().original, None);
+        row["run"]["outcome"]["output_text"] = Value::Null;
+        assert!(parse(&row).is_none());
+        row["run"]["outcome"] = json!("unchanged");
+        assert!(parse(&row).is_none());
+    }
+
+    #[test]
+    fn spell_checks_use_only_the_selected_text_and_never_have_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        fs::write(paths.audio().join(format!("{id}.wav")), b"other").unwrap();
+        let mut spell = run(id, " The package.\n");
+        spell["run"]["action"] = json!("spell_check");
+        spell["run"]["outcome"]["delivery"]["paste_outcome"] = json!("Unverified");
+        spell["evidence"]["field_context"] = json!("private");
+        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes()).unwrap();
+        let old = parse(&spell);
+        assert_eq!(old.action, "spell_check");
+        assert_eq!(old.original, None);
+        assert_eq!(old.text, " The package.\n");
+        assert_eq!(old.outcome, "unverified");
+        assert!(!old.has_audio);
+
+        spell["evidence"]["spell_input"] = json!(" Teh package.\n");
+        let corrected = parse(&spell);
+        assert_eq!(corrected.original.as_deref(), Some(" Teh package.\n"));
+        assert_eq!(corrected.text, old.text);
+
+        spell["run"]["outcome"] = json!("unchanged");
+        spell["evidence"]["spell_input"] = json!(" Good.\n");
+        let unchanged = parse(&spell);
+        assert_eq!(unchanged.outcome, "unchanged");
+        assert_eq!(unchanged.text, " Good.\n");
+        spell["evidence"]["spell_input"] = Value::Null;
+        let missing = parse(&spell);
+        assert_eq!(missing.original, None);
+        assert_eq!(missing.text, "");
     }
 
     #[test]

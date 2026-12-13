@@ -1,4 +1,4 @@
-//! Supabase Auth, the two edge functions and the user's latest run.
+//! Supabase Auth, the two edge functions and the user's saved runs.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -235,7 +235,7 @@ impl Backend for Http {
         body: Option<Value>,
     ) -> Result<Value, Error> {
         let url = format!("{}{path}", self.url);
-        let mut request = if path == NEWEST {
+        let mut request = if path.starts_with("/rest/v1/runs?") {
             self.client.get(url)
         } else {
             self.client.post(url)
@@ -470,6 +470,27 @@ impl Session {
     ) -> Result<Polished, Error> {
         let response = self.request(backend, POLISH, Some(body)).await?;
         serde_json::from_value(response).map_err(|_| Error::Other)
+    }
+
+    pub(crate) async fn spell_inputs(
+        self: &Arc<Self>,
+        backend: &impl Backend,
+        ids: &[uuid::Uuid],
+    ) -> Result<std::collections::HashMap<String, String>, Error> {
+        let list = ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let path = format!("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.({list})");
+        let rows = self.request(backend, &path, None).await?;
+        let mut inputs = std::collections::HashMap::new();
+        for row in rows.as_array().ok_or(Error::Other)? {
+            let id = row["id"].as_str().ok_or(Error::Other)?;
+            let input = row["input"].as_str().ok_or(Error::Other)?;
+            inputs.insert(id.to_owned(), input.to_owned());
+        }
+        Ok(inputs)
     }
 
     pub(crate) async fn newest(

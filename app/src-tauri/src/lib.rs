@@ -54,13 +54,23 @@ fn save_settings(
 }
 
 #[tauri::command]
-async fn recent_dictations(engine: State<'_, Engine>) -> CommandResult<Vec<history::Recording>> {
+async fn recent_history(engine: State<'_, Engine>) -> CommandResult<Vec<history::HistoryItem>> {
     engine.flush_log();
     history::recent(&Paths::for_channel(Channel::current())).map_err(err)
 }
 
 #[tauri::command]
-fn copy_dictation(text: &str) -> CommandResult<()> {
+async fn missing_spell_inputs(
+    engine: State<'_, Engine>,
+) -> CommandResult<std::collections::HashMap<String, String>> {
+    engine
+        .missing_spell_inputs(&Paths::for_channel(Channel::current()))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn copy_result(text: &str) -> CommandResult<()> {
     duma_core::platform::set_clipboard_text(text).map_err(err)
 }
 
@@ -148,7 +158,7 @@ fn request_accessibility() {
 }
 
 fn show_main(app: &AppHandle) {
-    open_page(app, "dictations");
+    open_page(app, "history");
 }
 
 fn open_page(app: &AppHandle, page: &str) {
@@ -347,9 +357,10 @@ pub fn run() -> tauri::Result<()> {
             status,
             get_settings,
             save_settings,
-            recent_dictations,
+            recent_history,
+            missing_spell_inputs,
             recording_audio,
-            copy_dictation,
+            copy_result,
             sign_in,
             sign_out,
             request_accessibility,
