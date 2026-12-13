@@ -1,5 +1,6 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { api, type Settings } from "./api";
+import { keyboard } from "./keyboard";
 
 type Action = keyof Settings["hotkeys"];
 
@@ -10,23 +11,18 @@ export const labels = {
   cancel: "Cancel while active",
 };
 
-export const mac = navigator.platform.startsWith("Mac");
-const symbols: Record<string, string> = { Ctrl: "⌃", Alt: "⌥", Shift: "⇧", Cmd: "⌘" };
+const { mac, display, describe, meta, modifierHint } = keyboard;
 const aliases: Record<string, string> = {
   Delete: "ForwardDelete", Backquote: "Grave", BracketLeft: "LeftBracket", BracketRight: "RightBracket",
   NumpadAdd: "KeypadPlus", NumpadSubtract: "KeypadMinus", NumpadEqual: "KeypadEquals",
 };
-
-export function display(binding: string) {
-  return mac ? binding.split("+").map((part) => symbols[part] ?? part).join("") : binding;
-}
 
 // Use physical codes so Option and Shift never turn letters or digits into punctuation.
 function binding(event: KeyboardEvent) {
   const key = aliases[event.code] ?? event.code.replace(/^(Key|Digit|Arrow)/, "").replace(/^Numpad/, "Keypad");
   if (!/^(?:[A-Z0-9]|F(?:[1-9]|1\d|2[0-4])|Keypad(?:\d|Plus|Minus|Equals|Decimal|Multiply|Divide|Enter)|Space|Escape|Enter|Tab|Backspace|ForwardDelete|Insert|Home|End|PageUp|PageDown|Left|Right|Up|Down|Minus|Equal|LeftBracket|RightBracket|Backslash|Semicolon|Quote|Comma|Period|Slash|Grave)$/.test(key)) return null;
   return [event.ctrlKey && "Ctrl", event.altKey && "Alt", event.shiftKey && "Shift",
-    event.metaKey && (mac ? "Cmd" : "Win"), key].filter(Boolean).join("+");
+    event.metaKey && meta, key].filter(Boolean).join("+");
 }
 
 export function Shortcut({ action, value, error, save }: {
@@ -60,6 +56,7 @@ export function Shortcut({ action, value, error, save }: {
           <button onClick={() => { setHint(""); save("Fn"); }}>Use Fn</button>
         )}
         <button className="shortcut" aria-label={labels[action]} aria-pressed={recording}
+          title={describe(value)} aria-description={describe(value)}
           onClick={(event) => {
             event.currentTarget.focus();
             setHint("");
@@ -88,7 +85,7 @@ export function Shortcut({ action, value, error, save }: {
             }
             // A bare or Shift-only key would be swallowed in every app while Duma runs.
             if (!(event.ctrlKey || event.altKey || event.metaKey) && !/(^|\+)(F\d+|Escape)$/.test(next)) {
-              setHint(`Add ${mac ? "⌃, ⌥ or ⌘" : "Ctrl, Alt or Win"}.`);
+              setHint(modifierHint);
               return;
             }
             setHint("");

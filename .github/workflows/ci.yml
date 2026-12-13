@@ -49,6 +49,7 @@ jobs:
         working-directory: app
         run: |
           pnpm install --frozen-lockfile
+          node --test tests/*.test.mjs
           pnpm build
 
       - name: Format

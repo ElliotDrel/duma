@@ -3,8 +3,11 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status } from "./api";
-import { display, labels, mac, Shortcut } from "./Shortcut";
+import { labels, Shortcut } from "./Shortcut";
+import { keyboard } from "./keyboard";
 import { Dictations, Sidebar, type Page } from "./Dictations";
+
+const { mac, display } = keyboard;
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
   const [value, setValue] = useState<T | null>(null);
