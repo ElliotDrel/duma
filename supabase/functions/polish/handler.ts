@@ -1,3 +1,4 @@
+import { finish, save, trace } from "../_shared/trace.ts";
 import { type Context, Failure, failure, openai } from "../_shared/api.ts";
 import { prompt, type PromptContext } from "./prompts.ts";
 
@@ -35,24 +36,6 @@ async function parse(request: Request) {
   return { run_id, mode, text, context, timings } as const;
 }
 
-async function save({ supabase, serviceKey }: Context, body: object) {
-  const response = await fetch(`${supabase}/rest/v1/rpc/save_run`, {
-    method: "POST",
-    headers: {
-      apikey: serviceKey,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Failure("internal");
-  }
-  const saved = await response.json();
-  if (saved === false) throw new Failure("bad_request");
-  if (saved !== true) throw new Failure("internal");
-}
-
 function outputText(result: unknown) {
   if (!isObject(result) || result.status !== "completed") {
     throw new Failure("upstream");
@@ -78,24 +61,28 @@ export async function polish(request: Request, ctx: Context) {
   const { run_id, mode, text, context, timings } = await parse(request);
   const run = {
     run_id,
-    owner_id: ctx.userId,
     run_mode: mode,
     source_text: text,
     app_name: context.app_name ?? null,
     stages: timings,
   };
-  await save(ctx, run);
+  const call = trace("responses", {
+    model,
+    ...prompt(mode, text, context),
+    reasoning: { effort: "none" },
+    store: true,
+  });
+  await save(ctx, call, run);
 
   const started = performance.now();
   let output = null;
   let error = null;
   try {
-    const result = await openai(ctx.openaiKey, "responses", {
-      model,
-      ...prompt(mode, text, context),
-      reasoning: { effort: "none" },
-      store: false,
-    }, mode === "dictate" ? 6000 : 15000);
+    const result = await openai(
+      ctx.openaiKey,
+      call,
+      mode === "dictate" ? 6000 : 15000,
+    );
     output = outputText(result);
   } catch (cause) {
     error = failure(cause);
@@ -103,13 +90,13 @@ export async function polish(request: Request, ctx: Context) {
   // Write a consistent input/result pair even if two attempts finish out of order.
   // The user already spoke, so a failed record must not cost them the text or
   // hide the real error.
-  await save(ctx, {
+  await finish(ctx, call, {
     ...run,
     result: output,
     model_name: model,
     error_code: error?.code ?? null,
     stages: { ...timings, polish_ms: Math.round(performance.now() - started) },
-  }).catch(() => console.error("saving the result failed"));
+  });
   if (error) throw error;
   return { text: output, model };
 }

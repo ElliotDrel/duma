@@ -2,9 +2,18 @@
 
 Google sign-in is configured for PKCE with `http://127.0.0.1:53682/callback`.
 A signed-in user can read their own `runs`, which is what paste last needs.
-`token` issues a transcription secret. `polish` saves the input before calling
-OpenAI, then saves the result or error. That second save is best effort: if it
-fails the user still gets the text and the row keeps no result.
+`polish` saves the input and exact Responses request before calling OpenAI
+with `store: true`. The final write records the run summary and every attempt
+in `openai_calls`, including timing, status, request ID and the complete successful
+response with usage. Errors keep structured codes instead of messages that can
+echo credentials. The function retries a failed final database write once with
+the same call ID. A persistent outage can leave the initial request without
+a result. The desktop still gets its text.
+
+`token` records the transcription configuration, timings and safe session fields
+after requesting a short-lived secret. It never stores the secret, authorization
+headers or audio. Prefetched sessions can span runs. Deploy migrations before
+updating either function. Existing clients keep using the same response shapes.
 
 Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
 using the default publishable key. This happens in the handler so a failed

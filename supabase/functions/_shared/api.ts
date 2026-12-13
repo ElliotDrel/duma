@@ -1,3 +1,5 @@
+import type { trace } from "./trace.ts";
+
 const errors = {
   unauthorized: [401, "Sign in to continue."],
   bad_request: [400, "The request is invalid."],
@@ -83,19 +85,21 @@ export function endpoint(
 
 export async function openai(
   key: string,
-  path: "responses" | "realtime/client_secrets",
-  body: object,
+  call: ReturnType<typeof trace>,
   timeoutMs: number,
 ) {
-  // Retry transient Responses failures once. Never retry client secret creation.
+  const { api_path: path, request_body: body } = call;
   for (let attempt = 0;; attempt++) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250));
     const retry = path === "responses" && attempt === 0;
     const signal = AbortSignal.timeout(timeoutMs);
-    const timedOut = (error: unknown) =>
-      signal.aborted ||
-      (error instanceof DOMException && error.name === "TimeoutError");
-    let response;
+    const started = performance.now();
+    const entry: Record<string, unknown> = {
+      started_at: new Date().toISOString(),
+      timeout_ms: timeoutMs,
+    };
+    call.attempts.push(entry);
+    let response: Response | undefined;
     try {
       response = await fetch(`https://api.openai.com/v1/${path}`, {
         method: "POST",
@@ -106,27 +110,54 @@ export async function openai(
         body: JSON.stringify(body),
         signal,
       });
+      const { headers, status } = response;
+      entry.status = status;
+      entry.request_id = headers.get("x-request-id");
+      entry.processing_ms = headers.get("openai-processing-ms");
+      if (!response.ok) {
+        // Raw errors (especially authentication errors) can echo credentials.
+        const error = await response.json().then((r) => r?.error).catch(() =>
+          null
+        );
+        if (error) {
+          entry.error = {
+            type: error.type,
+            code: error.code,
+            param: error.param,
+          };
+        }
+        if (retry && ([408, 409, 429].includes(status) || status >= 500)) {
+          continue;
+        }
+        throw new Failure(status === 429 ? "rate_limited" : "upstream");
+      }
+      const result = await response.json();
+      // Client secret responses contain a live bearer credential.
+      entry.response = path === "responses" ? result : {
+        expires_at: result?.expires_at,
+        session: {
+          id: result?.session?.id,
+          type: result?.session?.type,
+          audio: result?.session?.audio,
+        },
+      };
+      return result;
     } catch (error) {
-      if (retry && (timedOut(error) || error instanceof TypeError)) continue;
-      throw new Failure(timedOut(error) ? "timeout" : "upstream");
-    }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      // The status is the only clue to a wrong model name or a bad key.
-      console.error(`openai ${path} answered ${response.status}`);
-      if (
-        retry &&
-        ([408, 409, 429].includes(response.status) || response.status >= 500)
-      ) {
+      if (error instanceof Failure) throw error;
+      const timedOut = signal.aborted ||
+        (error instanceof DOMException && error.name === "TimeoutError");
+      entry.failure = timedOut
+        ? "timeout"
+        : response
+        ? "invalid_body"
+        : "network";
+      // Never replay a successful request just because reading its body failed.
+      if (!response && retry && (timedOut || error instanceof TypeError)) {
         continue;
       }
-      throw new Failure(response.status === 429 ? "rate_limited" : "upstream");
-    }
-    // OpenAI has already run this request, so a broken body is never re-sent.
-    try {
-      return await response.json();
-    } catch (error) {
-      throw new Failure(timedOut(error) ? "timeout" : "upstream");
+      throw new Failure(timedOut ? "timeout" : "upstream");
+    } finally {
+      entry.elapsed_ms = Math.round(performance.now() - started);
     }
   }
 }

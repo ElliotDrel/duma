@@ -70,7 +70,7 @@ async function invoke(action: typeof token | typeof polish, options: {
     if (url.endsWith("/auth/v1/user")) {
       return Promise.resolve(options.userResponse?.() ?? Response.json(user));
     }
-    if (url.endsWith("/rpc/save_run")) {
+    if (url.endsWith("/rpc/save_openai_call")) {
       const reply = calls.length === 2 ? options.begin : options.finish;
       return Promise.resolve(reply?.() ?? Response.json(true));
     }
@@ -121,11 +121,22 @@ Deno.test("token requests two hours of transcription with manual commits", async
     expires_at: Math.floor(Date.now() / 1000) + 7200,
   };
   const { status, data, calls } = await invoke(token, {
-    ai: () => Response.json({ ...secret, session: {} }),
+    ai: () =>
+      Response.json({
+        ...secret,
+        session: { client_secret: { value: "fake-nested" } },
+      }),
   });
   assert.equal(status, 200);
   assert.deepEqual(data, secret);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].body.api_path, "realtime/client_secrets");
+  assert.deepEqual(calls[2].body.request_body, calls[1].body);
+  assert.deepEqual(calls[2].body.attempts[0].response, {
+    expires_at: secret.expires_at,
+    session: {},
+  });
+  assert.doesNotMatch(JSON.stringify(calls[2].body), /fake-/);
   assert.equal(calls[0].url, "https://project.invalid/auth/v1/user");
   assert.equal(calls[0].headers.get("authorization"), "Bearer fake-user");
   assert.equal(calls[0].headers.get("apikey"), "fake-public");
@@ -156,14 +167,20 @@ Deno.test("polish persists input first, uses the Rust settings and merges timing
   assert.deepEqual(data, { text: "Clean.", model });
   assert.equal(calls.length, 4);
   const [, start, ai, finish] = calls;
-  assert.equal(start.url, "https://project.invalid/rest/v1/rpc/save_run");
+  assert.equal(
+    start.url,
+    "https://project.invalid/rest/v1/rpc/save_openai_call",
+  );
   for (const call of [start, finish]) {
     assert.equal(call.headers.get("apikey"), "fake-service");
     assert.equal(call.headers.has("authorization"), false);
   }
-  assert.deepEqual(start.body, {
+  assert.equal(start.body.owner_id, user.id);
+  assert.equal(start.body.api_path, "responses");
+  assert.deepEqual(start.body.request_body, ai.body);
+  assert.deepEqual(start.body.attempts, []);
+  assert.deepEqual(start.body.run, {
     run_id: run.run_id,
-    owner_id: user.id,
     run_mode: "dictate",
     source_text: run.text,
     app_name: "Notes",
@@ -176,14 +193,20 @@ Deno.test("polish persists input first, uses the Rust settings and merges timing
     input:
       "<context>\napp: Notes\nwindow: Ideas\ntext before the cursor:\n  Intro\n\n</context>\n<transcript>\nprivate input\n</transcript>",
     reasoning: { effort: "none" },
-    store: false,
+    store: true,
   });
   assert.equal(finish.method, "POST");
   assert.equal(finish.url, start.url);
-  const { polish_ms } = finish.body.stages;
+  const { polish_ms } = finish.body.run.stages;
   assert.ok(Number.isInteger(polish_ms) && polish_ms >= 0);
-  assert.deepEqual(finish.body, {
-    ...start.body,
+  assert.equal(finish.body.call_id, start.body.call_id);
+  assert.deepEqual(finish.body.request_body, ai.body);
+  const [attempt] = finish.body.attempts;
+  assert.deepEqual(attempt.response, success);
+  assert.equal(attempt.status, 200);
+  assert.ok(attempt.elapsed_ms >= 0);
+  assert.deepEqual(finish.body.run, {
+    ...start.body.run,
     result: "Clean.",
     model_name: model,
     error_code: null,
@@ -228,11 +251,14 @@ Deno.test("desktop spell check accepts app-only context and rejects blank select
   };
   const result = await invoke(polish, { body });
   assert.equal(result.status, 200);
-  assert.equal(result.calls[1].body.app_name, "TextEdit");
-  assert.deepEqual(result.calls[1].body.stages, body.timings);
-  const { polish_ms } = result.calls[3].body.stages;
+  assert.equal(result.calls[1].body.run.app_name, "TextEdit");
+  assert.deepEqual(result.calls[1].body.run.stages, body.timings);
+  const { polish_ms } = result.calls[3].body.run.stages;
   assert.ok(Number.isInteger(polish_ms) && polish_ms >= 0);
-  assert.deepEqual(result.calls[3].body.stages, { ...body.timings, polish_ms });
+  assert.deepEqual(result.calls[3].body.run.stages, {
+    ...body.timings,
+    polish_ms,
+  });
   assert.equal(result.calls[2].body.input, "<text>\n  helo world\r\n\n</text>");
 
   const blank = await invoke(polish, {
@@ -298,6 +324,8 @@ Deno.test("database failures stop processing without exposing details", async ()
   // The text was already produced: a failed final record still returns it.
   const kept = await invoke(polish, { finish: fail });
   assert.equal(kept.status, 200);
+  assert.equal(kept.calls.length, 5);
+  assert.deepEqual(kept.calls[3], kept.calls[4]);
   assert.deepEqual(kept.data, { text: "Clean.", model });
   // And a failed final record never replaces the real error.
   const both = await invoke(polish, {
@@ -386,8 +414,8 @@ for (const action of [token, polish]) {
       expectError(result, status, code);
       if (action === polish) {
         const saved = result.calls.at(-1)!;
-        assert.equal(saved.body.error_code, code);
-        assert.equal(saved.body.result, null);
+        assert.equal(saved.body.run.error_code, code);
+        assert.equal(saved.body.run.result, null);
         assert.doesNotMatch(
           JSON.stringify(saved.body),
           /raw response|fake-/,
@@ -408,4 +436,45 @@ Deno.test("retry a transient model failure once between the two writes", async (
   assert.equal(result.status, 200);
   assert.equal(result.calls.length, 5);
   assert.equal(attempts, 2);
+  const records = result.calls.at(-1)!.body.attempts;
+  assert.equal(records[0].status, 503);
+  assert.equal(records[1].status, 200);
+  assert.deepEqual(records[1].response, success);
+});
+
+Deno.test("trace preserves provider IDs and usage but never sends them to the desktop", async () => {
+  const body = {
+    ...success,
+    id: "resp_id",
+    usage: { input_tokens: 12, output_tokens: 8 },
+  };
+  const result = await invoke(polish, {
+    ai: () =>
+      Response.json(body, {
+        headers: { "x-request-id": "req_id", "openai-processing-ms": "40" },
+      }),
+  });
+  const [attempt] = result.calls.at(-1)!.body.attempts;
+  assert.equal(attempt.request_id, "req_id");
+  assert.equal(attempt.processing_ms, "40");
+  assert.deepEqual(attempt.response, body);
+  assert.deepEqual(result.data, { text: "Clean.", model });
+});
+
+Deno.test("auth errors can echo API keys, never store them", async () => {
+  for (const action of [token, polish]) {
+    const result = await invoke(action, {
+      ai: () =>
+        Response.json({
+          error: {
+            type: "invalid_request_error",
+            code: "invalid_api_key",
+            message: "Incorrect API key fake-openai",
+          },
+        }, { status: 401 }),
+    });
+    const saved = result.calls.at(-1)!.body;
+    assert.equal(saved.attempts[0].error.code, "invalid_api_key");
+    assert.doesNotMatch(JSON.stringify(saved), /fake-/);
+  }
 });
