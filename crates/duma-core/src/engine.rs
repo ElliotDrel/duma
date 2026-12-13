@@ -32,6 +32,7 @@ enum Action {
     Dictate,
     SpellCheck,
     PasteLast,
+    PasteRaw,
     Cancel,
 }
 
@@ -44,6 +45,7 @@ pub(crate) enum Mode {
 const DICTATE: &str = "dictate";
 const SPELL_CHECK: &str = "spell_check";
 const PASTE_LAST: &str = "paste_last";
+const PASTE_RAW: &str = "paste_raw";
 const CANCEL: &str = "cancel";
 const TAP_WINDOW: Duration = Duration::from_millis(500);
 const HANDS_FREE_LIMIT: Duration = Duration::from_mins(20);
@@ -81,7 +83,16 @@ impl Recording {
 
 impl crate::settings::Hotkeys {
     #[cfg(target_os = "macos")]
-    fn wispr_conflict(&self, config: &Value) -> Option<&'static str> {
+    fn uses_shifted_paste(&self) -> bool {
+        // The shortcut recorder and the default use different modifier orders.
+        matches!(
+            self.paste_raw.as_str(),
+            "Cmd+Ctrl+Shift+V" | "Ctrl+Shift+Cmd+V"
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wispr_conflict(&self, config: &Value) -> Option<String> {
         let bindings = config.pointer("/prefs/user/shortcuts")?.as_object()?;
         let voice = self.dictate == "Fn"
             && bindings
@@ -96,15 +107,34 @@ impl crate::settings::Hotkeys {
             && ["55+59+9", "54+59+9", "55+62+9", "54+62+9"]
                 .iter()
                 .any(|key| bindings.contains_key(*key));
-        match (voice, spelling, paste) {
-            (true, true, true) => Some("dictation, ⌘⌥U and ⌘⌃V"),
-            (true, true, false) => Some("dictation and ⌘⌥U"),
-            (true, false, true) => Some("dictation and ⌘⌃V"),
-            (false, true, true) => Some("⌘⌥U and ⌘⌃V"),
-            (true, false, false) => Some("a dictation shortcut"),
-            (false, true, false) => Some("⌘⌥U"),
-            (false, false, true) => Some("⌘⌃V"),
-            _ => None,
+        // Shift is 56/60, with either left or right Command and Control.
+        let raw = self.uses_shifted_paste()
+            && [
+                "54+56+59+9",
+                "54+56+62+9",
+                "54+59+60+9",
+                "54+60+62+9",
+                "55+56+59+9",
+                "55+56+62+9",
+                "55+59+60+9",
+                "55+60+62+9",
+            ]
+            .iter()
+            .any(|key| bindings.contains_key(*key));
+        let conflicts: Vec<_> = [
+            voice.then_some("dictation"),
+            spelling.then_some("⌘⌥U"),
+            paste.then_some("⌘⌃V"),
+            raw.then_some("⌘⌃⇧V"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match conflicts.as_slice() {
+            [] => None,
+            ["dictation"] => Some("a dictation shortcut".into()),
+            [one] => Some((*one).to_owned()),
+            [others @ .., last] => Some(format!("{} and {last}", others.join(", "))),
         }
     }
 
@@ -114,6 +144,9 @@ impl crate::settings::Hotkeys {
             (SPELL_CHECK.into(), self.spell_check.clone()),
             (PASTE_LAST.into(), self.paste_last.clone()),
         ];
+        if !self.paste_raw.is_empty() {
+            bindings.push((PASTE_RAW.into(), self.paste_raw.clone()));
+        }
         if mode == Mode::Active {
             bindings.push((CANCEL.into(), self.cancel.clone()));
         }
@@ -155,6 +188,7 @@ impl Event {
             DICTATE => Action::Dictate,
             SPELL_CHECK => Action::SpellCheck,
             PASTE_LAST => Action::PasteLast,
+            PASTE_RAW => Action::PasteRaw,
             CANCEL => Action::Cancel,
             _ => return None,
         };
@@ -660,6 +694,7 @@ impl State {
         if keys.dictate != "Fn"
             && !matches!(keys.spell_check.as_str(), "Cmd+Alt+U" | "Alt+Cmd+U")
             && !matches!(keys.paste_last.as_str(), "Cmd+Ctrl+V" | "Ctrl+Cmd+V")
+            && !keys.uses_shifted_paste()
         {
             return;
         }
@@ -793,8 +828,7 @@ impl State {
         self.initialize(&mut ports, startup);
         let mut quiet_since = Instant::now();
         let mut idle_since = None;
-        let mut last: Option<String> = None;
-        let mut last_run = None;
+        let mut last = job::Last::default();
         // Let the overlay subscribe before the first shortcut warning.
         let period = Duration::from_secs(1);
         let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -821,8 +855,7 @@ impl State {
                 continue;
             }
             if let Event::Account(credentials, reply) = event {
-                last = None;
-                last_run = None;
+                last = job::Last::default();
                 self.change_account(&ports, &mut rx, credentials, reply)
                     .await;
                 quiet_since = Instant::now();
@@ -856,12 +889,12 @@ impl State {
             self.bind(&ports, Mode::Active);
             let mut job = Job::new(at, &self, ports.clone());
             if matches!(action, Action::Dictate | Action::SpellCheck) {
-                last_run = Some(job.id);
+                last.started = Some(job.id);
             }
             let (control, release) = watch::channel(recording);
             let result = self
                 .drive(
-                    job.prepare(action, release, last.as_deref(), last_run),
+                    job.prepare(action, release, &mut last),
                     &mut rx,
                     &ports,
                     control,

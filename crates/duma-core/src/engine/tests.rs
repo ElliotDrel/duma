@@ -1,6 +1,7 @@
 //! The actual engine, driven by shortcut events. Nothing talks to a device or a service.
 use super::*;
 use crate::backend::Error;
+use crate::history::{self, Version};
 use duma_openai::transcribe::Transcript;
 use duma_platform::{FieldState, Focus, InsertReport, PasteOutcome};
 use std::sync::Mutex;
@@ -33,6 +34,7 @@ struct World {
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
     newest: Option<Result<(Uuid, String), Error>>,
+    newest_dictation: Option<Uuid>,
     reads: usize,
     observed: usize,
     unverified: bool,
@@ -89,7 +91,10 @@ impl Backend for Fake {
         if path == "/auth/v1/token?grant_type=refresh_token" {
             let wait = self.world().refresh_wait.take();
             if let Some((started, resume)) = wait {
-                assert_eq!(self.world().bindings.len(), 3);
+                assert_eq!(
+                    self.world().bindings,
+                    Settings::default().hotkeys.bindings(Mode::Idle)
+                );
                 started.send(()).unwrap();
                 resume.await.unwrap();
             }
@@ -142,6 +147,16 @@ impl Backend for Fake {
                     return Err(error);
                 }
                 Ok(json!({"text":w.answer, "model":"server-model"}))
+            }
+            "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1" =>
+            {
+                assert!(body.is_none());
+                if let Some(app) = w.switch_to.take() {
+                    w.app = app;
+                }
+                Ok(w.newest_dictation.map_or_else(|| json!([]), |id| {
+                    json!([{"id":id, "mode":"dictate", "input":"hello world", "output":"Hello, world!"}])
+                }))
             }
             "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
                 assert!(body.is_none());
@@ -391,14 +406,17 @@ fn mac_paste_last_matches_wispr_on_either_side_and_in_either_modifier_order() {
     let mut keys = Channel::Prod.hotkeys();
     assert_eq!(keys.paste_last, "Cmd+Ctrl+V");
     let config = json!({"prefs":{"user":{"shortcuts":{"63":"ptt","32+55+58":"polish_prompt_2","55+59+9":"paste_last_text"}}}});
-    assert_eq!(keys.wispr_conflict(&config), Some("dictation, ⌘⌥U and ⌘⌃V"));
+    assert_eq!(
+        keys.wispr_conflict(&config).as_deref(),
+        Some("dictation, ⌘⌥U and ⌘⌃V")
+    );
     keys.dictate = "Ctrl+Alt+1".into();
     keys.spell_check = "Ctrl+Alt+2".into();
     for code in ["55+59+9", "54+59+9", "55+62+9", "54+62+9"] {
         let config = json!({"prefs":{"user":{"shortcuts":{(code):"paste_last_text"}}}});
         for binding in ["Cmd+Ctrl+V", "Ctrl+Cmd+V"] {
             keys.paste_last = binding.into();
-            assert_eq!(keys.wispr_conflict(&config), Some("⌘⌃V"));
+            assert_eq!(keys.wispr_conflict(&config).as_deref(), Some("⌘⌃V"));
         }
         keys.paste_last = "Ctrl+Alt+V".into();
         assert_eq!(keys.wispr_conflict(&config), None);
@@ -407,12 +425,36 @@ fn mac_paste_last_matches_wispr_on_either_side_and_in_either_modifier_order() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn raw_paste_uses_shift_and_warns_only_when_flow_also_binds_it() {
+    let mut keys = Channel::Prod.hotkeys();
+    assert_eq!(keys.paste_raw, "Cmd+Ctrl+Shift+V");
+    let mut idle = keys.bindings(Mode::Idle);
+    assert_eq!(idle.pop(), Some((PASTE_RAW.into(), keys.paste_raw.clone())));
+    assert!(duma_platform::hotkeys::validate(&keys.paste_raw, &idle).is_ok());
+    let config =
+        json!({"prefs":{"user":{"shortcuts":{"55+56+59+9":"custom","54+62+9":"paste_last_text"}}}});
+    assert_eq!(
+        keys.wispr_conflict(&config).as_deref(),
+        Some("⌘⌃V and ⌘⌃⇧V")
+    );
+    keys.paste_raw = "Ctrl+Shift+Cmd+V".into();
+    let config = json!({"prefs":{"user":{"shortcuts":{"54+60+62+9":"custom"}}}});
+    assert_eq!(keys.wispr_conflict(&config).as_deref(), Some("⌘⌃⇧V"));
+    keys.paste_raw = "Alt+K".into();
+    assert_eq!(keys.wispr_conflict(&config), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn wispr_warning_matches_the_saved_shortcuts_and_ignores_unrelated_bindings() {
     let mut keys = Channel::Prod.hotkeys();
     let config = json!({"prefs":{"user":{"shortcuts":{"63":"ptt","32+55+58":"polish_prompt_2"}}}});
-    assert_eq!(keys.wispr_conflict(&config), Some("dictation and ⌘⌥U"));
+    assert_eq!(
+        keys.wispr_conflict(&config).as_deref(),
+        Some("dictation and ⌘⌥U")
+    );
     keys.dictate = "Ctrl+Alt+1".into();
-    assert_eq!(keys.wispr_conflict(&config), Some("⌘⌥U"));
+    assert_eq!(keys.wispr_conflict(&config).as_deref(), Some("⌘⌥U"));
     keys.spell_check = "Ctrl+Alt+2".into();
     assert_eq!(keys.wispr_conflict(&config), None);
     let other = json!({"prefs":{"user":{"shortcuts":{"54+61":"ptt"}}}});
@@ -615,6 +657,75 @@ fn spell_check_counts_characters_at_the_selection_limit() {
     rig.fake.world().selection.pop();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+}
+
+#[test]
+fn polish_choice_survives_restart_and_raw_paste_is_one_shot() {
+    let rig = Rig::new();
+    let paths = Paths {
+        root: rig.dir.path().into(),
+    };
+    rig.fake.world().live.text = " hello world ".into();
+    rig.dictate();
+    let id = serde_json::from_value(rig.runs()[0]["run_id"].clone()).unwrap();
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    rig.pulse(PASTE_RAW, Instant::now());
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == " hello world "));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "Hello, world!"));
+    history::set_version(&paths, id, Version::Raw).unwrap();
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == " hello world "));
+    assert_eq!(rig.fake.world().requests.len(), 1);
+    drop(rig.engine);
+
+    let rig = Rig::start(rig.dir);
+    let history = crate::history::recent(&paths).unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].raw);
+    assert_eq!(history[0].text, "Hello, world!");
+    rig.fake.world().newest = Some(Ok((id, "Hello, world!".into())));
+    rig.fake.world().newest_dictation = Some(id);
+    for action in [Action::PasteRaw, Action::PasteLast] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == " hello world "));
+    }
+    history::set_version(&paths, id, Version::Polished).unwrap();
+    assert!(!crate::history::recent(&paths).unwrap()[0].raw);
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "Hello, world!"));
+    assert_eq!(rig.fake.world().requests.len(), 0);
+}
+
+#[test]
+fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
+    let rig = Rig::new();
+    rig.dictate();
+    rig.fake.world().selection = "typo".into();
+    rig.fake.world().answer = "fixed".into();
+    rig.press(Action::SpellCheck);
+    rig.finish();
+    let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
+    let paths = Paths {
+        root: rig.dir.path().into(),
+    };
+    assert!(history::set_version(&paths, id, Version::Raw).is_err());
+    rig.press(Action::PasteRaw);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "hello world"));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done {text,..} if text == "fixed"));
+}
+
+#[test]
+fn paste_raw_after_restart_keeps_the_original_target() {
+    let rig = Rig::new();
+    rig.fake.world().newest_dictation = Some(Uuid::now_v7());
+    rig.fake.world().switch_to = Some("Mail".into());
+    rig.press(Action::PasteRaw);
+    assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("field changed")));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.press(Action::PasteRaw);
+    assert!(matches!(rig.finish(),UiEvent::Done{text,..} if text == "hello world"));
 }
 
 #[test]
@@ -911,7 +1022,12 @@ fn smoke_never_reads_a_saved_credential() {
 #[test]
 fn signed_out_opens_settings_without_recording() {
     let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| w.keychain = None);
-    for action in [Action::Dictate, Action::SpellCheck, Action::PasteLast] {
+    for action in [
+        Action::Dictate,
+        Action::SpellCheck,
+        Action::PasteLast,
+        Action::PasteRaw,
+    ] {
         rig.press(action);
         assert!(matches!(rig.next(), UiEvent::ShowSettings));
         assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text == backend::SIGN_IN));
@@ -1010,6 +1126,8 @@ async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
         .unwrap();
     assert!(rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_some());
+    rig.press(Action::PasteRaw);
+    assert!(matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("No dictation")));
     rig.press(Action::PasteLast);
     assert!(
         matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("Nothing to paste"))
@@ -1116,11 +1234,14 @@ fn custom_shortcut_and_audio_preference_are_loaded() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("settings.json"),
-        r#"{"hotkeys":{"dictate":"Alt+D"},"capture":{"save_audio":false}}"#,
+        r#"{"hotkeys":{"dictate":"Alt+D","paste_last":"Alt+V"},"capture":{"save_audio":false}}"#,
     )
     .unwrap();
     let rig = Rig::start(dir);
-    assert_eq!(rig.engine.settings().unwrap().hotkeys.dictate, "Alt+D");
+    let keys = rig.engine.settings().unwrap().hotkeys;
+    assert_eq!(keys.dictate, "Alt+D");
+    assert_eq!(keys.paste_last, "Alt+V");
+    assert_eq!(keys.paste_raw, Channel::current().hotkeys().paste_raw);
     assert!(
         rig.fake
             .world()
@@ -1544,7 +1665,10 @@ fn recording_a_shortcut_releases_the_hook_but_never_interrupts_a_run() {
     rig.engine.set_shortcut_mode(ShortcutMode::Record).unwrap();
     assert_eq!(rig.fake.world().bindings.len(), 0);
     rig.engine.set_shortcut_mode(ShortcutMode::Global).unwrap();
-    assert_eq!(rig.fake.world().bindings.len(), 3);
+    assert_eq!(
+        rig.fake.world().bindings,
+        Settings::default().hotkeys.bindings(Mode::Idle)
+    );
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
     assert!(rig.engine.set_shortcut_mode(ShortcutMode::Record).is_err());
@@ -1563,11 +1687,14 @@ fn unknown_shortcuts_are_ignored() {
 
 #[test]
 fn registered_shortcuts_round_trip_at_the_boundary() {
-    let bindings = Settings::default().hotkeys.bindings(Mode::Active);
+    let mut keys = Settings::default().hotkeys;
+    keys.paste_raw = "Ctrl+Alt+Shift+R".into();
+    let bindings = keys.bindings(Mode::Active);
     let expected = [
         Action::Dictate,
         Action::SpellCheck,
         Action::PasteLast,
+        Action::PasteRaw,
         Action::Cancel,
     ];
     assert_eq!(bindings.len(), expected.len());

@@ -8,6 +8,7 @@ export type Rating = { helpful: boolean; note: string };
 
 export type HistoryItem = {
   id: string;
+  raw: boolean;
   feedback: Rating | null;
   action: "dictate" | "spell_check";
   original: string | null;
@@ -22,7 +23,7 @@ export type HistoryItem = {
 
 export type Settings = {
   show_menu_bar_icon?: boolean;
-  hotkeys: { dictate: string; spell_check: string; paste_last: string; cancel: string };
+  hotkeys: { dictate: string; spell_check: string; paste_last: string; paste_raw: string; cancel: string };
   microphone: string | null;
   capture: { save_audio: boolean; excluded_apps: string[] };
 };
@@ -50,6 +51,7 @@ export type UiEvent =
 
 export const api = {
   recent: () => invoke<HistoryItem[]>("recent_history"),
+  setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),
   feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),

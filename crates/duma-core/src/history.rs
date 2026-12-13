@@ -1,6 +1,6 @@
 //! Local dictation and spell check history with feedback stored separately by run ID.
 
-use std::{fs, io, io::Write, path::PathBuf};
+use std::{collections::HashSet, fs, io, io::Write, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +9,54 @@ use uuid::Uuid;
 use crate::paths::Paths;
 
 const LIMIT: usize = 100;
+
+// Only store exceptions. Both versions of the text already live in the run log.
+fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
+    let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY)")?;
+    Ok(db)
+}
+
+pub(crate) fn raw_ids(paths: &Paths) -> io::Result<HashSet<String>> {
+    if !paths.root.join("history.sqlite3").try_exists()? {
+        return Ok(HashSet::new());
+    }
+    let db = preferences(paths).map_err(io::Error::other)?;
+    db.prepare("SELECT id FROM raw_dictations")
+        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
+        .map_err(io::Error::other)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Version {
+    Raw,
+    Polished,
+}
+
+pub fn set_version(paths: &Paths, id: Uuid, version: Version) -> io::Result<()> {
+    if !recent(paths)?.iter().any(|item| {
+        item.id == id
+            && item.action == "dictate"
+            && item
+                .original
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty() && s != &item.text)
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No alternate transcript available",
+        ));
+    }
+    let statement = match version {
+        Version::Raw => "INSERT OR IGNORE INTO raw_dictations (id) VALUES (?1)",
+        Version::Polished => "DELETE FROM raw_dictations WHERE id = ?1",
+    };
+    preferences(paths)
+        .and_then(|db| db.execute(statement, [id.to_string()]))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
@@ -44,6 +92,7 @@ pub struct HistoryItem {
     pub started_at: String,
     pub action: String,
     pub original: Option<String>,
+    pub raw: bool,
     pub text: String,
     pub outcome: String,
     pub duration_ms: u64,
@@ -114,6 +163,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         started_at: row["started_at"].as_str()?.to_owned(),
         action: action.to_owned(),
         original: original.map(str::to_owned),
+        raw: false,
         text: text.to_owned(),
         outcome: outcome.to_owned(),
         timings: timings(&row),
@@ -142,11 +192,13 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
         }
     }
     logs.sort_unstable();
+    let raw = raw_ids(paths)?;
     let mut history = Vec::new();
     for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
-            if let Some(item) = history_item(paths, line) {
+            if let Some(mut item) = history_item(paths, line) {
+                item.raw = item.action == "dictate" && raw.contains(&item.id.to_string());
                 history.push(item);
                 if history.len() == LIMIT {
                     return Ok(history);

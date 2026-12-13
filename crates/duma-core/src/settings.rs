@@ -1,4 +1,4 @@
-//! User settings, stored as JSON in the channel's data folder: the four hotkeys, the microphone, audio
+//! User settings, stored as JSON in the channel's data folder: hotkeys, the microphone, audio
 //! saving and excluded apps. Missing fields fall back to defaults.
 
 use std::path::Path;
@@ -17,6 +17,8 @@ pub struct Hotkeys {
     pub spell_check: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
     pub paste_last: String,
+    /// Paste the last dictation as transcribed, before cleanup.
+    pub paste_raw: String,
     /// Only registered while Duma is listening or working.
     pub cancel: String,
 }

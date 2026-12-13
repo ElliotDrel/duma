@@ -58,6 +58,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
   play: (id: string) => void; copy: (id: string, text: string) => void;
 }) {
   const [view, setView] = useState("inline");
+  const [raw, setRaw] = useState(item.raw);
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [timing, setTiming] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [long, setLong] = useState(false);
@@ -65,7 +68,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
   const spell = item.action === "spell_check";
   const final = item.outcome === "unchanged" ? original ?? "" : item.text;
   const changed = original != null && original !== final;
-  const source = view === "original" && original != null;
+  const source = (raw || view === "original") && original != null;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => changed ? proseDiff(original, final) : [], [changed, original, final]);
@@ -78,7 +81,22 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [expanded, view, original, final]);
+  }, [expanded, view, raw, original, final]);
+
+  async function togglePolish() {
+    setSaving(true);
+    setSaveFailed(false);
+    try {
+      await api.setVersion(item.id, raw ? "polished" : "raw");
+      setRaw(!raw);
+      setView("final");
+      setExpanded(false);
+    } catch {
+      setSaveFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   function highlight(side: "before" | "after" | "both") {
     return parts.map((part, i) => {
@@ -102,7 +120,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
         aria-pressed={active} onClick={() => play(item.id)}>
         <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
       </button>}
-      {changed && <select aria-label="Comparison view" value={view}
+      {changed && !raw && <select aria-label="Comparison view" value={view}
         onChange={event => { setView(event.target.value); setExpanded(false); }}>
         <option value="inline">Inline diff</option>
         <option value="split">Side by side</option>
@@ -117,19 +135,22 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
       </button>}
     </div>
     <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
-      {changed && view === "split" ? <div className="split">
+      {changed && !raw && view === "split" ? <div className="split">
         <div><small>{spell ? "Selection" : "Transcript"}</small>
           <p title="Copy original text" onClick={() => copyClick(original)}>{highlight("before")}</p></div>
         <div><small>{spell ? "Corrected" : "Final"}</small>
           <p title="Copy final text" onClick={() => copyClick(final)}>{highlight("after")}</p></div>
       </div> : <p title={copyLabel} onClick={() => copyClick(source ? original : final)}>
-        {changed && view === "inline" ? highlight("both") : source ? original : final}
+        {changed && !raw && view === "inline" ? highlight("both") : source ? original : final}
       </p>}
     </div>
     {(long || expanded) && <button className="expand" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
     <div className="result-footer">
       <small>
+        {!spell && changed && original.trim() && <button className="polish" disabled={saving}
+          onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
+        {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
         {original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === final ? "No changes" : null}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}

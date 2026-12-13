@@ -50,15 +50,22 @@ impl Channel {
     }
 
     pub(crate) fn hotkeys(self) -> Hotkeys {
-        let (dictate, spell_check, paste_last, cancel) = match self {
+        let (dictate, spell_check, paste_last, paste_raw, cancel) = match self {
             #[cfg(target_os = "macos")]
-            Self::Prod => ("Fn", "Cmd+Alt+U", "Cmd+Ctrl+V", "Escape"),
+            Self::Prod => (
+                "Fn",
+                "Cmd+Alt+U",
+                "Cmd+Ctrl+V",
+                "Cmd+Ctrl+Shift+V",
+                "Escape",
+            ),
             #[cfg(not(target_os = "macos"))]
-            Self::Prod => ("Ctrl+Alt+Space", "Ctrl+Alt+1", "Ctrl+Alt+V", "Escape"),
+            Self::Prod => ("Ctrl+Alt+Space", "Ctrl+Alt+1", "Ctrl+Alt+V", "", "Escape"),
             Self::Dev => (
                 "Ctrl+Alt+Shift+Space",
                 "Ctrl+Alt+Shift+1",
                 "Ctrl+Alt+Shift+V",
+                "",
                 "Shift+Escape",
             ),
         };
@@ -66,6 +73,7 @@ impl Channel {
             dictate: dictate.into(),
             spell_check: spell_check.into(),
             paste_last: paste_last.into(),
+            paste_raw: paste_raw.into(),
             cancel: cancel.into(),
         }
     }

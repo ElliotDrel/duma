@@ -136,6 +136,8 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .comparison del.rewrite + ins.rewrite { margin: 3px 0; }
 .result-footer { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; margin-top: 6px; }
 .result-footer small span { display: block; }
+.polish { border: 0; padding: 6px 0; color: var(--accent); font-size: 12px; }
+.polish:hover { text-decoration: underline; }
 .feedback { display: flex; flex-wrap: wrap; justify-content: end; gap: 3px; }
 .feedback button { display: flex; align-items: center; gap: 5px; font-size: 12px; border: 0; padding: 6px 8px; }
 .feedback button:not(.error) { color: var(--muted); }

@@ -14,6 +14,8 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 On Mac, open Duma from Spotlight, the Dock or Applications. **History** shows the latest 100 completed dictations and spell checks on this computer. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. Click text to copy it, use **Show more** for long entries or open the clock for timing details. The copy button copies the full final result unless you’re viewing the original. Saved dictations also have a play button.
 
+On a changed dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
+
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Choose **Helpful** or **Needs work** to rate a result. **Needs work** opens an optional note immediately. Notes autosave on this device and can be edited later.
 
 History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Paste sent · unverified** means Duma sent the displayed result but couldn’t confirm the field changed.
@@ -23,7 +25,7 @@ Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma 
 1. Choose **Sign in with Google**. Finish in your browser. Duma returns to the foreground and shows your account or an error. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
 2. Select an input or keep **System default**, then choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.
 3. On macOS, grant Accessibility access. Duma reconnects shortcuts automatically. Wait for **Ready to dictate** and check the shortcut shown there.
-4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌘⌃V** to paste the last result. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
+4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 

@@ -38,7 +38,9 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 **Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
-There is no local database and no sync. The app reads the cloud on demand.
+**Paste last raw dictation** uses the last transcript in memory, skipping spell checks. After restart it looks up the latest completed dictation for the signed-in account. A matching local history entry preserves exact whitespace. Changing accounts clears both caches. Both shortcuts recheck the target field before delivery.
+
+**Remove AI Polish** stores only the run ID in the local `history.sqlite3` database. **Add AI Polish** removes that preference. History and Paste last use the saved choice. Neither action edits run logs, syncs preferences or calls the model.
 
 ## Data
 
@@ -66,4 +68,4 @@ Recording starts before the socket connects. Prefetching the client secret remov
 
 ## Removed from the prototype
 
-The prototype’s threads, versions, voice edits, presets, undo, edit watch, vocabulary, selection modes and local SQLite store were removed on 2026-12-10. Hands-free dictation returned on Mac on 2026-12-13. Settings cover Google sign-in, four hotkeys, microphone selection and testing, launch at login, audio saving and excluded apps. The OS manages launch at login.
+The prototype’s threads, versions, voice edits, presets, undo, edit watch, vocabulary, selection modes and local SQLite store were removed on 2026-12-10. Hands-free dictation returned on Mac on 2026-12-13. Settings cover Google sign-in, hotkeys, microphone selection and testing, launch at login, audio saving and excluded apps. The OS manages launch at login.

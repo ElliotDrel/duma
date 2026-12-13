@@ -13,10 +13,11 @@ use uuid::Uuid;
 
 use super::ports::Ports;
 use super::{Action, Level, Recording, State, UiEvent};
+use crate::backend::Latest;
 use crate::log::now_rfc3339;
 use crate::settings::Settings;
 use crate::text;
-use crate::{backend, config};
+use crate::{backend, config, history};
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,8 +74,15 @@ enum Audio {
 }
 
 pub(super) enum Ready {
-    Paste(String, Option<Box<Focus>>),
+    Paste(String, Box<Focus>),
     Unchanged,
+}
+
+#[derive(Default)]
+pub(super) struct Last {
+    pub(super) started: Option<Uuid>,
+    result: Option<(Uuid, String)>,
+    dictation: Option<(Uuid, String)>,
 }
 
 pub(super) struct Job<P> {
@@ -117,12 +125,20 @@ impl<P: Ports> Job<P> {
         action: Action,
         result: Option<Result<Ready>>,
         settings: &Settings,
-        last: &mut Option<String>,
+        last: &mut Last,
     ) -> UiEvent {
         let result = match result {
             Some(Ok(Ready::Paste(text, target))) => {
-                *last = Some(text.clone());
-                self.paste(&text, target.as_deref(), settings)
+                // Preserve results even if focus moved. Re-pasting never changes either slot.
+                if matches!(action, Action::Dictate | Action::SpellCheck) {
+                    last.result = Some((self.id, text.clone()));
+                    if action == Action::Dictate {
+                        last.dictation = self.evidence["transcript"]["text"]
+                            .as_str()
+                            .map(|raw| (self.id, raw.to_owned()));
+                    }
+                }
+                self.paste(&text, &target, settings, action)
                     .map(|report| Outcome::Completed {
                         text,
                         delivery: report,
@@ -182,29 +198,91 @@ impl<P: Ports> Job<P> {
         self.snapshot.log.event("run_completed", data);
     }
 
+    async fn previous(&self, last: &mut Last, latest: Latest) -> Result<String> {
+        let raw = latest == Latest::Dictation;
+        if raw && let Some((_, transcript)) = &last.dictation {
+            return Ok(transcript.clone());
+        }
+        let empty = if raw {
+            "No dictation to paste yet."
+        } else {
+            "Nothing to paste yet."
+        };
+        let newest = self
+            .snapshot
+            .session
+            .newest(self.ports.backend(), latest)
+            .await;
+        match newest {
+            Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
+                let mut text = run.text;
+                if let Some(mut transcript) = run.transcript {
+                    // A matching local run preserves exact spacing omitted by the server.
+                    if let Some(item) =
+                        history::recent(&self.snapshot.paths)
+                            .ok()
+                            .and_then(|items| {
+                                items
+                                    .into_iter()
+                                    .find(|i| i.id == run.id && i.action == "dictate")
+                            })
+                    {
+                        transcript = item.original.unwrap_or(transcript);
+                        text = item.text;
+                    }
+                    last.dictation = Some((run.id, transcript));
+                }
+                if !raw {
+                    last.started = Some(run.id);
+                    last.result = Some((run.id, text));
+                }
+            }
+            Err(error) if raw || last.result.is_none() => bail!(error.message(empty)),
+            _ => {}
+        }
+        if raw {
+            return last
+                .dictation
+                .as_ref()
+                .map(|(_, text)| text.clone())
+                .ok_or_else(|| anyhow!(empty));
+        }
+        let (id, text) = last.result.as_ref().ok_or_else(|| anyhow!(empty))?;
+        if let Some((dictation_id, transcript)) = &last.dictation
+            && dictation_id == id
+            && history::raw_ids(&self.snapshot.paths)
+                .map_err(|_| anyhow!("Couldn’t read the saved polish choice."))?
+                .contains(&id.to_string())
+        {
+            return Ok(transcript.clone());
+        }
+        Ok(text.clone())
+    }
+
     pub(super) async fn prepare(
         &mut self,
         action: Action,
         release: watch::Receiver<Recording>,
-        last: Option<&str>,
-        last_run: Option<Uuid>,
+        last: &mut Last,
     ) -> Result<Ready> {
         if !self.snapshot.session.account().signed_in {
             (self.snapshot.ui)(UiEvent::ShowSettings);
             bail!(backend::SIGN_IN);
         }
-        if action == Action::PasteLast {
+        if matches!(action, Action::PasteLast | Action::PasteRaw) {
             self.stage = Stage::LastResult;
-            let newest = self.snapshot.session.newest(self.ports.backend()).await;
-            let text = match newest {
-                Ok(Some((id, text))) if last.is_none() || Some(id) > last_run => {
-                    return Ok(Ready::Paste(text, None));
-                }
-                _ if let Some(text) = last => text,
-                Err(error) => bail!(error.message("Nothing to paste yet.")),
-                Ok(_) => bail!("Nothing to paste yet."),
-            };
-            return Ok(Ready::Paste(text.to_owned(), None));
+            let focus = capture(&self.ports, &self.snapshot.settings);
+            let text = self
+                .previous(
+                    last,
+                    if action == Action::PasteRaw {
+                        Latest::Dictation
+                    } else {
+                        Latest::Result
+                    },
+                )
+                .await?;
+            return Ok(Ready::Paste(text, Box::new(focus)));
         }
         if action == Action::Dictate {
             return self.dictate(release).await;
@@ -230,7 +308,7 @@ impl<P: Ports> Job<P> {
         if output == source {
             return Ok(Ready::Unchanged);
         }
-        Ok(Ready::Paste(output, Some(Box::new(focus))))
+        Ok(Ready::Paste(output, Box::new(focus)))
     }
 
     async fn wait_for_stop(
@@ -352,7 +430,7 @@ impl<P: Ports> Job<P> {
         };
         Ok(Ready::Paste(
             text::join_with_before(before_cursor.as_deref(), &output),
-            Some(Box::new(focus)),
+            Box::new(focus),
         ))
     }
 
@@ -442,39 +520,38 @@ impl<P: Ports> Job<P> {
     fn paste(
         &mut self,
         text: &str,
-        original: Option<&Focus>,
+        field: &Focus,
         settings: &Settings,
+        action: Action,
     ) -> Result<InsertReport> {
         self.stage = Stage::Delivery;
         let mut now = self.ports.focus();
         let private = redact_if_excluded(&mut now, settings);
         self.evidence
             .insert("focus_at_paste".into(), json!(now.app));
-        if let Some(field) = original {
-            ensure!(
-                !field.info.is_secure
-                    && field.app.pid == now.app.pid
-                    && (!private || field.state == duma_platform::FieldState::default())
-                    && self.ports.focused(field),
-                "The field changed. Press {} to insert the result.",
-                settings.hotkeys.paste_last
-            );
-        }
+        ensure!(
+            !field.info.is_secure && !now.info.is_secure,
+            "The focused field is a password field; Duma won't paste there."
+        );
+        ensure!(
+            field.app.pid == now.app.pid
+                && (!private || field.state == duma_platform::FieldState::default())
+                && self.ports.focused(field),
+            "The field changed. Press {} to insert the result.",
+            if action == Action::PasteRaw {
+                &settings.hotkeys.paste_raw
+            } else {
+                &settings.hotkeys.paste_last
+            }
+        );
         if now.app.is_elevated {
             self.ports.clipboard(text)?;
             bail!(
                 "This app runs as administrator, so Duma can't type into it. The text is on your clipboard."
             );
         }
-        ensure!(
-            !now.info.is_secure,
-            "The focused field is a password field; Duma won't paste there."
-        );
-        if original.is_none() && !private {
-            self.ports.read(&mut now);
-        }
         self.mark("paste_started");
-        let report = self.ports.paste(text, original.unwrap_or(&now))?;
+        let report = self.ports.paste(text, field)?;
         if let Some(released) = self.timings.get("key_released") {
             let sent = self.timings["paste_started"] + u128::from(report.paste_sent_ms);
             self.timings

@@ -294,6 +294,8 @@ mod tests {
             names: [
                 ("Fn".parse().unwrap(), "dictate".into()),
                 ("Cmd+Alt+U".parse().unwrap(), "spell_check".into()),
+                ("Cmd+Ctrl+V".parse().unwrap(), "paste_last".into()),
+                ("Cmd+Ctrl+Shift+V".parse().unwrap(), "paste_raw".into()),
             ]
             .into(),
             held: std::collections::HashSet::new(),
@@ -306,6 +308,16 @@ mod tests {
                 Some(Key::U),
                 Modifiers::CMD_LEFT | Modifiers::OPT_LEFT,
                 "spell_check",
+            ),
+            (
+                Some(Key::V),
+                Modifiers::CMD_LEFT | Modifiers::CTRL_LEFT,
+                "paste_last",
+            ),
+            (
+                Some(Key::V),
+                Modifiers::CMD_LEFT | Modifiers::CTRL_LEFT | Modifiers::SHIFT_RIGHT,
+                "paste_raw",
             ),
         ] {
             for (down, reported) in [(true, true), (true, false), (false, true)] {

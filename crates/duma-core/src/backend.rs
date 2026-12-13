@@ -25,6 +25,19 @@ const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
 const NEWEST: &str =
     "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
+const NEWEST_DICTATION: &str = "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Latest {
+    Result,
+    Dictation,
+}
+
+pub(crate) struct SavedRun {
+    pub id: uuid::Uuid,
+    pub text: String,
+    pub transcript: Option<String>,
+}
 const MARGIN: i64 = 60;
 
 fn challenge(verifier: &str) -> String {
@@ -496,22 +509,34 @@ impl Session {
     pub(crate) async fn newest(
         self: &Arc<Self>,
         backend: &impl Backend,
-    ) -> Result<Option<(uuid::Uuid, String)>, Error> {
-        let rows = self.request(backend, NEWEST, None).await?;
+        latest: Latest,
+    ) -> Result<Option<SavedRun>, Error> {
+        let path = if latest == Latest::Dictation {
+            NEWEST_DICTATION
+        } else {
+            NEWEST
+        };
+        let rows = self.request(backend, path, None).await?;
         let Some(output) = rows[0]["output"].as_str() else {
             return Ok(None);
         };
         let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
             .map_err(|_| Error::Other)?;
         let mut text = crate::text::strip_wrapping(output);
+        let mut transcript = None;
         // The server saves model output before the originating client validates it.
         if rows[0]["mode"] == "dictate" {
             let spoken = rows[0]["input"].as_str().ok_or(Error::Other)?;
+            transcript = Some(spoken.to_owned()).filter(|s| !s.trim().is_empty());
             if crate::text::dictation_guard(spoken, &text).is_err() {
                 text = crate::text::rules_cleanup(spoken);
             }
         }
-        Ok((!text.trim().is_empty()).then_some((id, text)))
+        Ok((!text.trim().is_empty()).then_some(SavedRun {
+            id,
+            text,
+            transcript,
+        }))
     }
 }
 

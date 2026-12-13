@@ -60,6 +60,16 @@ async fn recent_history(engine: State<'_, Engine>) -> CommandResult<Vec<history:
 }
 
 #[tauri::command]
+async fn set_version(id: String, version: history::Version) -> CommandResult<()> {
+    history::set_version(
+        &Paths::for_channel(Channel::current()),
+        id.parse().map_err(err)?,
+        version,
+    )
+    .map_err(err)
+}
+
+#[tauri::command]
 async fn save_feedback(id: String, feedback: history::Feedback) -> CommandResult<()> {
     history::save_feedback(&Paths::for_channel(Channel::current()), &id, &feedback).map_err(err)
 }
@@ -363,6 +373,7 @@ pub fn run() -> tauri::Result<()> {
             get_settings,
             save_settings,
             recent_history,
+            set_version,
             save_feedback,
             missing_spell_inputs,
             recording_audio,

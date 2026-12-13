@@ -8,6 +8,7 @@ export const labels = {
   dictate: "Dictate (hold to talk)",
   spell_check: "Spell check selection",
   paste_last: "Paste last result",
+  paste_raw: "Paste last raw dictation",
   cancel: "Cancel while active",
 };
 

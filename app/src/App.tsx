@@ -219,7 +219,7 @@ export function App() {
 
         <h2>Shortcuts</h2>
         <section className="card">
-          {(["dictate", "spell_check", "paste_last", "cancel"] as const).map((action) => (
+          {(["dictate", "spell_check", "paste_last", "paste_raw", "cancel"] as const).map((action) => (
             <Shortcut key={action} action={action} value={hotkeys[action]}
               error={status.shortcut_errors.find(([name]) => name === action)?.[1]}
               save={(value) => save({ ...settings, hotkeys: { ...hotkeys, [action]: value } })} />
