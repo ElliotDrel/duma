@@ -90,10 +90,19 @@ impl crate::settings::Hotkeys {
             && ["32+55+58", "32+54+58", "32+55+61", "32+54+61"]
                 .iter()
                 .any(|key| bindings.contains_key(*key));
-        match (voice, spelling) {
-            (true, true) => Some("dictation and ⌘⌥U"),
-            (true, false) => Some("a dictation shortcut"),
-            (false, true) => Some("⌘⌥U"),
+        // Flow sorts key codes as strings. Command is 55/54, Control is 59/62 and V is 9.
+        let paste = matches!(self.paste_last.as_str(), "Cmd+Ctrl+V" | "Ctrl+Cmd+V")
+            && ["55+59+9", "54+59+9", "55+62+9", "54+62+9"]
+                .iter()
+                .any(|key| bindings.contains_key(*key));
+        match (voice, spelling, paste) {
+            (true, true, true) => Some("dictation, ⌘⌥U and ⌘⌃V"),
+            (true, true, false) => Some("dictation and ⌘⌥U"),
+            (true, false, true) => Some("dictation and ⌘⌃V"),
+            (false, true, true) => Some("⌘⌥U and ⌘⌃V"),
+            (true, false, false) => Some("a dictation shortcut"),
+            (false, true, false) => Some("⌘⌥U"),
+            (false, false, true) => Some("⌘⌃V"),
             _ => None,
         }
     }
@@ -608,8 +617,8 @@ impl State {
     fn check_wispr(&mut self) {
         let keys = &self.settings.hotkeys;
         if keys.dictate != "Fn"
-            && keys.spell_check != "Cmd+Alt+U"
-            && keys.spell_check != "Alt+Cmd+U"
+            && !matches!(keys.spell_check.as_str(), "Cmd+Alt+U" | "Alt+Cmd+U")
+            && !matches!(keys.paste_last.as_str(), "Cmd+Ctrl+V" | "Ctrl+Cmd+V")
         {
             return;
         }

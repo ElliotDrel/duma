@@ -114,13 +114,30 @@ impl Focus {
     /// Recheck the original field and any known range after waiting for modifiers.
     pub fn still_targeted(&self) -> bool {
         let Some(field) = &self.field else {
+            log::warn!("target check failed: no original field");
             return false;
         };
-        field.is_focused()
-            && ((self.state.selection.is_none() && self.state.selected_text.is_none())
-                || field
-                    .read()
-                    .is_ok_and(|now| same_selection(&self.state, &now)))
+        if !field.is_focused() {
+            log::warn!("target check failed: original field lost focus");
+            return false;
+        }
+        if self.state.selection.is_none() && self.state.selected_text.is_none() {
+            return true;
+        }
+        let Ok(now) = field.read() else {
+            log::warn!("target check failed: original field no longer readable");
+            return false;
+        };
+        if !same_selection(&self.state, &now) {
+            log::warn!(
+                "target check failed: selection {:?} -> {:?}, selected text changed: {}",
+                self.state.selection,
+                now.selection,
+                self.state.selected_text != now.selected_text
+            );
+            return false;
+        }
+        true
     }
 }
 

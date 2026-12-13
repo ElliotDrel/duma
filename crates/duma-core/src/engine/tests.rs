@@ -379,6 +379,26 @@ impl Rig {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn mac_paste_last_matches_wispr_on_either_side_and_in_either_modifier_order() {
+    let mut keys = Channel::Prod.hotkeys();
+    assert_eq!(keys.paste_last, "Cmd+Ctrl+V");
+    let config = json!({"prefs":{"user":{"shortcuts":{"63":"ptt","32+55+58":"polish_prompt_2","55+59+9":"paste_last_text"}}}});
+    assert_eq!(keys.wispr_conflict(&config), Some("dictation, ⌘⌥U and ⌘⌃V"));
+    keys.dictate = "Ctrl+Alt+1".into();
+    keys.spell_check = "Ctrl+Alt+2".into();
+    for code in ["55+59+9", "54+59+9", "55+62+9", "54+62+9"] {
+        let config = json!({"prefs":{"user":{"shortcuts":{(code):"paste_last_text"}}}});
+        for binding in ["Cmd+Ctrl+V", "Ctrl+Cmd+V"] {
+            keys.paste_last = binding.into();
+            assert_eq!(keys.wispr_conflict(&config), Some("⌘⌃V"));
+        }
+        keys.paste_last = "Ctrl+Alt+V".into();
+        assert_eq!(keys.wispr_conflict(&config), None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn wispr_warning_matches_the_saved_shortcuts_and_ignores_unrelated_bindings() {
     let mut keys = Channel::Prod.hotkeys();
     let config = json!({"prefs":{"user":{"shortcuts":{"63":"ptt","32+55+58":"polish_prompt_2"}}}});
