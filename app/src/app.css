@@ -140,9 +140,9 @@ article > small { margin-top: 6px; }
   .comparison del { background: #542934; color: #ffb4b1; }
   .comparison ins { background: #143f33; color: #9ae7c6; }
 }
-.meta span { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta span:not(:empty) { padding-left: 10px; border-left: 1px solid var(--line); }
-.meta button { border: 0; padding: 6px; }
+.meta button { flex: none; border: 0; padding: 6px; }
 .meta .play { gap: 4px; padding: 5px 9px; border-radius: 15px; background: var(--panel); }
 .play svg { width: 12px; height: 12px; }
 .play[aria-pressed=true], .copy[aria-label=Copied] { color: var(--accent); }
