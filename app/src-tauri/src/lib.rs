@@ -158,6 +158,10 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    if startup == Startup::Normal && Channel::current() == Channel::Prod {
+        duma_core::platform::globe::restore();
+    }
     let handle = app.handle().clone();
     if let Err(error) = overlay::create(&handle) {
         if startup == Startup::Smoke {
@@ -302,5 +306,14 @@ pub fn run() -> tauri::Result<()> {
             request_microphone,
             set_shortcut_mode,
         ])
-        .run(context)
+        .build(context)?
+        .run(|_, event| {
+            #[cfg(not(target_os = "macos"))]
+            let _ = event;
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Exit) {
+                duma_core::platform::globe::release();
+            }
+        });
+    Ok(())
 }

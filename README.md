@@ -23,6 +23,8 @@ Open Settings from the menu bar on macOS or the system tray on Windows. Duma ope
 
 During dictation, Duma mutes the Mac’s current output if the device supports mute. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
 
+While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
+
 Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## Develop

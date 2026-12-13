@@ -6,6 +6,8 @@
 
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(target_os = "macos")]
+pub mod globe;
 pub mod hotkeys;
 mod insert;
 

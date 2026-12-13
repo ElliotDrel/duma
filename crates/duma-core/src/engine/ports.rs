@@ -88,9 +88,24 @@ impl Ports for Native {
         &self.client
     }
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)> {
-        self.hotkeys
+        let errors = self
+            .hotkeys
             .as_ref()
-            .map_or_default(|keys| keys.set_bindings(bindings))
+            .map_or_default(|keys| keys.set_bindings(bindings));
+        #[cfg(target_os = "macos")]
+        if crate::paths::Channel::current() == crate::paths::Channel::Prod {
+            if self.running()
+                && bindings
+                    .iter()
+                    .any(|(name, key)| name == super::DICTATE && key == "Fn")
+                && !errors.iter().any(|(name, _)| name == super::DICTATE)
+            {
+                duma_platform::globe::acquire();
+            } else {
+                duma_platform::globe::release();
+            }
+        }
+        errors
     }
     fn connect_keys(&mut self) {
         match Hotkeys::start(self.events.clone()) {
@@ -108,6 +123,8 @@ impl Ports for Native {
         }
     }
     fn disconnect_keys(&mut self) {
+        #[cfg(target_os = "macos")]
+        duma_platform::globe::release();
         self.hotkeys = None;
     }
     fn running(&self) -> bool {
