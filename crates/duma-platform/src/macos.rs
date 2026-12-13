@@ -55,6 +55,7 @@ unsafe extern "C" {
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CGEventPostToPid(pid: i32, event: *mut c_void);
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
 }
@@ -303,10 +304,19 @@ impl FieldHandle {
     }
 }
 
-fn frontmost_pid() -> Option<i32> {
+pub(crate) fn frontmost_pid() -> Option<i32> {
     autoreleasepool(|_| {
         NSWorkspace::sharedWorkspace()
             .frontmostApplication()
+            .map(|app| app.processIdentifier())
+    })
+}
+
+/// Identify a running Mac app without activating it or reading its windows.
+pub fn running_pid(bundle: &str) -> Option<i32> {
+    autoreleasepool(|_| {
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle))
+            .firstObject()
             .map(|app| app.processIdentifier())
     })
 }
@@ -465,6 +475,25 @@ pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
         Shortcut::Paste => KEY_V,
         Shortcut::Copy => KEY_C,
     };
+    post_key(key, FLAG_COMMAND, None)
+}
+
+/// Return an unpaired Right Option + Space or period to its original app.
+/// Posting directly avoids capturing the key again in our global listener.
+pub(crate) fn return_option_key(pid: i32, key: handy_keys::Key) {
+    let code = match key {
+        handy_keys::Key::Period => 47,
+        handy_keys::Key::Space => 49,
+        _ => return,
+    };
+    if frontmost_pid() == Some(pid)
+        && let Err(error) = post_key(code, FLAG_OPTION, Some(pid))
+    {
+        log::warn!("returning Option key: {error}");
+    }
+}
+
+fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
     // SAFETY: HID_SYSTEM_STATE is a valid CGEventSourceStateID.
     let source = unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) };
     let source = CgObject(source);
@@ -480,13 +509,18 @@ pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
             bail!("CGEventCreateKeyboardEvent failed");
         }
         let event = CgObject(event);
-        // SAFETY: event is a live CGEvent and FLAG_COMMAND is the command modifier flag.
-        unsafe { CGEventSetFlags(event.0, if down { FLAG_COMMAND } else { 0 }) };
+        // SAFETY: event is live and flags contains only CG modifier flags.
+        unsafe { CGEventSetFlags(event.0, if down { flags } else { 0 }) };
         // SAFETY: The live event accepts an i64 in the user data field.
         unsafe { CGEventSetIntegerValueField(event.0, EVENT_SOURCE_USER_DATA, marker) };
-        // SAFETY: The live event may be posted to the hardware event tap.
-        unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
-        if down {
+        if let Some(pid) = target {
+            // SAFETY: The event is live and pid identifies the original app.
+            unsafe { CGEventPostToPid(pid, event.0) };
+        } else {
+            // SAFETY: The live event may be posted to the hardware event tap.
+            unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
+        }
+        if down && target.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }

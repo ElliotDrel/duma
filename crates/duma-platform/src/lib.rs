@@ -26,6 +26,8 @@ use serde::Serialize;
 
 pub use insert::{InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text};
 use native::ClipboardSnapshot;
+#[cfg(target_os = "macos")]
+pub use native::running_pid;
 pub use native::{
     FieldHandle, accessibility_trusted, focus as focus_without_text, request_accessibility,
 };

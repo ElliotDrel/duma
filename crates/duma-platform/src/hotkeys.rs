@@ -26,6 +26,41 @@ struct State {
     names: HashMap<Hotkey, String>,
     held: HashSet<Hotkey>,
     events: Sender<HotkeyEvent>,
+    #[cfg(target_os = "macos")]
+    option_key: Option<(handy_keys::Key, Option<i32>)>,
+}
+
+#[cfg(target_os = "macos")]
+fn add_hands_free(wanted: &mut HashMap<String, Hotkey>) {
+    use handy_keys::{Key, Modifiers};
+    if !wanted
+        .get("dictate")
+        .is_some_and(|k| k.key.is_none() && k.modifiers == Modifiers::FN)
+    {
+        return;
+    }
+    // The listener blocks one non-modifier per shortcut. Combine the two
+    // right-Option keys below, without overriding a user's explicit binding.
+    if !wanted.values().any(|k| {
+        matches!(k.key, Some(Key::Space | Key::Period)) && k.modifiers.matches(Modifiers::OPT_RIGHT)
+    }) {
+        for (name, key) in [("option_space", Key::Space), ("option_period", Key::Period)] {
+            wanted.insert(
+                name.into(),
+                Hotkey {
+                    modifiers: Modifiers::OPT_RIGHT,
+                    key: Some(key),
+                },
+            );
+        }
+    }
+    let latch = Hotkey {
+        modifiers: Modifiers::FN,
+        key: Some(Key::Space),
+    };
+    if !wanted.values().any(|k| *k == latch) {
+        wanted.insert("latch".into(), latch);
+    }
 }
 
 impl State {
@@ -54,6 +89,26 @@ impl State {
                 released && self.held.remove(&hotkey)
             };
             if changed {
+                #[cfg(target_os = "macos")]
+                if matches!(name.as_str(), "option_space" | "option_period") {
+                    if pressed {
+                        if self.option_key.take().is_some() {
+                            self.events.send(HotkeyEvent {
+                                name: "hands_free".into(),
+                                pressed,
+                                at,
+                            })?;
+                        } else if let Some(key) = hotkey.key {
+                            self.option_key = Some((key, crate::native::frontmost_pid()));
+                        }
+                    } else if let Some((key, Some(pid))) = self.option_key.take() {
+                        crate::native::return_option_key(pid, key);
+                    }
+                    continue;
+                }
+                if name == "latch" && !pressed {
+                    continue;
+                }
                 self.events.send(HotkeyEvent {
                     name: name.clone(),
                     pressed,
@@ -119,6 +174,8 @@ impl Hotkeys {
             names: HashMap::new(),
             held: HashSet::new(),
             events,
+            #[cfg(target_os = "macos")]
+            option_key: None,
         }));
         let thread_state = Arc::downgrade(&state);
         let worker = std::thread::Builder::new()
@@ -179,11 +236,13 @@ impl Hotkeys {
         {
             match binding.parse::<Hotkey>() {
                 Ok(hotkey) => {
-                    wanted.insert(name, hotkey);
+                    wanted.insert(name.clone(), hotkey);
                 }
                 Err(_) => failed.push((name.clone(), format!("{binding}: not a valid shortcut"))),
             }
         }
+        #[cfg(target_os = "macos")]
+        add_hands_free(&mut wanted);
         let (Ok(mut state), Ok(mut blocking)) = (self.hook.state.lock(), self.hook.blocking.lock())
         else {
             return bindings
@@ -199,6 +258,10 @@ impl Hotkeys {
                 continue;
             }
             blocking.remove(&hotkey);
+            #[cfg(target_os = "macos")]
+            if matches!(name.as_str(), "option_space" | "option_period") {
+                state.option_key = None;
+            }
             if state.held.remove(&hotkey) {
                 let _ = state.events.send(HotkeyEvent {
                     name,
@@ -209,9 +272,9 @@ impl Hotkeys {
         }
         for (name, hotkey) in wanted {
             if blocking.insert(hotkey) {
-                state.names.insert(hotkey, name.clone());
+                state.names.insert(hotkey, name);
             } else {
-                failed.push((name.clone(), format!("hotkey already registered: {hotkey}")));
+                failed.push((name, format!("hotkey already registered: {hotkey}")));
             }
         }
         failed
@@ -235,6 +298,7 @@ mod tests {
             .into(),
             held: std::collections::HashSet::new(),
             events,
+            option_key: None,
         };
         for (key, modifiers, name) in [
             (None, Modifiers::FN, "dictate"),

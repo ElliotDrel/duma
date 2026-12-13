@@ -8,6 +8,8 @@ type View = { tone: "listen" | "work" | "done" | "info" | "error"; label: string
 
 function reduce(view: View | null, event: UiEvent): View | null {
   switch (event.type) {
+    case "hands_free":
+      return { tone: "listen", label: "Hands-free · Fn to finish · Esc to cancel", text: "" };
     case "listening":
       return {
         tone: "listen",
@@ -34,7 +36,7 @@ function Overlay() {
   const [view, setView] = useState<View | null>(null);
   useEffect(() => {
     const unlisten = onUiEvent((event) => {
-      if (event.type === "listening") setLevels(Array(19).fill(0));
+      if (event.type === "listening" || event.type === "hands_free") setLevels(Array(19).fill(0));
       setView((current) => reduce(current, event));
     });
     const meter = listen<number>("duma-level", ({ payload }) => setLevels(old => [...old.slice(1), payload]));

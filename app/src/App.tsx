@@ -43,6 +43,7 @@ export function App() {
   useEffect(() => {
     const events = onUiEvent(event => {
       if (event.type === "listening") setActivity("Listening… Release to paste.");
+      if (event.type === "hands_free") setActivity("Hands-free · Fn to paste · Esc to cancel");
       if (event.type === "working") setActivity(event.label);
       if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
     });
@@ -163,7 +164,8 @@ export function App() {
           !micReady ? "Choose a microphone and allow access." :
           !status.accessibility_trusted ? "Enable Duma in System Settings → Privacy & Security → Accessibility. Shortcuts connect automatically." :
           !shortcutsReady ? "Check the shortcut settings below." :
-          <>Place your cursor in a text field. Hold <kbd>{display(hotkeys.dictate)}</kbd> while you speak, then release to paste.</>}</p>
+          <>Hold <kbd>{display(hotkeys.dictate)}</kbd> while you speak, then release to paste.
+            {hotkeys.dictate === "Fn" && <> For hands-free, double-tap <kbd>Fn</kbd> or press <kbd>Fn Space</kbd>. Tap <kbd>Fn</kbd> to finish.</>}</>}</p>
       </section>
       <fieldset disabled={testing}>
         <section className={setup ? "card setup" : "card"}>

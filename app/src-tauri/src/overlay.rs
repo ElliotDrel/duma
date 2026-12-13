@@ -168,7 +168,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
         UiEvent::ShowSettings | UiEvent::Level { .. } => (),
-        UiEvent::Listening | UiEvent::Working { .. } => show(app),
+        UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app),
         UiEvent::Done { .. } => hide_after(app, Duration::from_millis(900)),
         UiEvent::Message { .. } => {
             show(app);

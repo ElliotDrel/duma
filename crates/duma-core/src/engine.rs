@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::{
     OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-    oneshot,
+    oneshot, watch,
 };
 
 use crate::log::EventLog;
@@ -44,8 +44,60 @@ const DICTATE: &str = "dictate";
 const SPELL_CHECK: &str = "spell_check";
 const PASTE_LAST: &str = "paste_last";
 const CANCEL: &str = "cancel";
+const TAP_WINDOW: Duration = Duration::from_millis(500);
+const HANDS_FREE_LIMIT: Duration = Duration::from_mins(20);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recording {
+    Held,
+    AwaitingSecondTap,
+    HandsFree,
+    Stopped(Option<Instant>),
+}
+
+impl Recording {
+    fn transition(self, event: &Event, start: Instant, binding: &str) -> Option<Self> {
+        let tap_end = start + TAP_WINDOW;
+        match (self, event) {
+            (Self::Held, Event::Release(Action::Dictate, at)) => {
+                Some(if binding == "Fn" && *at < tap_end {
+                    Self::AwaitingSecondTap
+                } else {
+                    Self::Stopped(Some(*at))
+                })
+            }
+            (Self::AwaitingSecondTap, Event::Press(Action::Dictate, at)) if *at < tap_end => {
+                Some(Self::HandsFree)
+            }
+            (Self::Held, Event::Latch | Event::HandsFree(_)) => Some(Self::HandsFree),
+            (Self::HandsFree, Event::Press(Action::Dictate, at) | Event::HandsFree(at)) => {
+                Some(Self::Stopped((*at >= tap_end).then_some(*at)))
+            }
+            _ => None,
+        }
+    }
+}
 
 impl crate::settings::Hotkeys {
+    #[cfg(target_os = "macos")]
+    fn wispr_conflict(&self, config: &Value) -> Option<&'static str> {
+        let bindings = config.pointer("/prefs/user/shortcuts")?.as_object()?;
+        let voice = self.dictate == "Fn"
+            && bindings
+                .keys()
+                .any(|key| key.split('+').any(|code| code == "63") || key == "47+49+61");
+        let spelling = matches!(self.spell_check.as_str(), "Cmd+Alt+U" | "Alt+Cmd+U")
+            && ["32+55+58", "32+54+58", "32+55+61", "32+54+61"]
+                .iter()
+                .any(|key| bindings.contains_key(*key));
+        match (voice, spelling) {
+            (true, true) => Some("dictation and ⌘⌥U"),
+            (true, false) => Some("a dictation shortcut"),
+            (false, true) => Some("⌘⌥U"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn bindings(&self, mode: Mode) -> Vec<(String, String)> {
         let mut bindings = vec![
             (DICTATE.into(), self.dictate.clone()),
@@ -70,6 +122,8 @@ pub enum ShortcutMode {
 enum Event {
     Press(Action, Instant),
     Release(Action, Instant),
+    HandsFree(Instant),
+    Latch,
     RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
     Configure(Settings, mpsc::Sender<Result<()>>),
@@ -82,6 +136,8 @@ enum Event {
 impl Event {
     fn hotkey(event: &HotkeyEvent) -> Option<Self> {
         let action = match event.name.as_str() {
+            "hands_free" if event.pressed => return Some(Self::HandsFree(event.at)),
+            "latch" if event.pressed => return Some(Self::Latch),
             DICTATE => Action::Dictate,
             SPELL_CHECK => Action::SpellCheck,
             PASTE_LAST => Action::PasteLast,
@@ -102,6 +158,7 @@ impl Event {
 pub enum UiEvent {
     ShowSettings,
     Listening,
+    HandsFree,
     Level {
         peak: f32,
     },
@@ -171,7 +228,9 @@ pub enum Startup {
 /// The same recovery advice applies to a test recording and a dictation.
 pub fn microphone_message(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
-    if error.contains("released before microphone ready") {
+    if error.contains("keyboard shortcuts disconnected") {
+        "Keyboard shortcuts disconnected. Recording stopped."
+    } else if error.contains("released before microphone ready") {
         "The mic was still starting. Hold the shortcut until you see Listening, then speak."
     } else if error.contains("denied") || error.contains("permission") {
         "Microphone access is off, so allow Duma in system privacy settings."
@@ -203,6 +262,8 @@ struct State {
     session: Arc<Session>,
     shortcut_errors: Vec<(String, String)>,
     shortcut_mode: ShortcutMode,
+    #[cfg(target_os = "macos")]
+    checked_wispr: Option<i32>,
     ui: UiSink,
     log: EventLog,
 }
@@ -276,6 +337,8 @@ impl Engine {
             settings_warning,
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
+            #[cfg(target_os = "macos")]
+            checked_wispr: None,
             session: Session::new(refresh),
             ui,
             log: log.clone(),
@@ -457,6 +520,10 @@ impl State {
             }
             Event::Configure(settings, reply) => {
                 let result = settings.save(&self.paths.settings()).map(|()| {
+                    #[cfg(target_os = "macos")]
+                    if settings.hotkeys != self.settings.hotkeys {
+                        self.checked_wispr = None;
+                    }
                     self.settings = settings;
                     self.settings_warning = None;
                     self.log
@@ -472,7 +539,11 @@ impl State {
                 // During a job or account change we service commands but cannot exit.
                 let _ = reply.send(None);
             }
-            Event::Press(..) | Event::Release(..) | Event::SettingsBlurred => {}
+            Event::Press(..)
+            | Event::Release(..)
+            | Event::HandsFree(_)
+            | Event::Latch
+            | Event::SettingsBlurred => {}
         }
     }
 
@@ -531,6 +602,46 @@ impl State {
         );
     }
 
+    // Event taps can share a key silently. Check once per Flow launch, on the
+    // existing idle timer, without requesting notification permissions.
+    #[cfg(target_os = "macos")]
+    fn check_wispr(&mut self) {
+        let keys = &self.settings.hotkeys;
+        if keys.dictate != "Fn"
+            && keys.spell_check != "Cmd+Alt+U"
+            && keys.spell_check != "Alt+Cmd+U"
+        {
+            return;
+        }
+        let pid = duma_platform::running_pid("com.electron.wispr-flow");
+        if self.checked_wispr == pid {
+            return;
+        }
+        self.checked_wispr = pid;
+        if pid.is_none() {
+            return;
+        }
+        let Some(path) = dirs::data_local_dir().map(|d| d.join("Wispr Flow/config.json")) else {
+            return;
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        let Ok(config) = serde_json::from_reader::<_, Value>(std::io::BufReader::new(file)) else {
+            return;
+        };
+        if let Some(conflict) = keys.wispr_conflict(&config) {
+            self.log.event(
+                "shortcut_conflict",
+                json!({"app":"Wispr Flow", "keys":conflict}),
+            );
+            (self.ui)(UiEvent::message(
+                Level::Warning,
+                format!("Wispr Flow also uses {conflict}. Quit Flow or change the shortcut."),
+            ));
+        }
+    }
+
     async fn next_event(
         &mut self,
         rx: &mut UnboundedReceiver<Event>,
@@ -543,6 +654,10 @@ impl State {
                 event = rx.recv() => return event,
                 _ = check_keys.tick(), if startup == Startup::Normal => {
                     let trusted = ports.trusted();
+                    #[cfg(target_os = "macos")]
+                    if trusted && self.shortcut_mode == ShortcutMode::Global {
+                        self.check_wispr();
+                    }
                     if trusted && !ports.running() {
                         ports.connect_keys();
                         if ports.running() {
@@ -554,6 +669,66 @@ impl State {
                         (self.ui)(UiEvent::message(Level::Error, "Accessibility is off. Allow Duma in System Settings to use shortcuts."));
                     }
                 }
+            }
+        }
+    }
+
+    /// Keep a single recording alive across a hold, a double tap or a hands-free chord.
+    async fn drive(
+        &mut self,
+        work: impl Future<Output = Result<job::Ready>>,
+        rx: &mut UnboundedReceiver<Event>,
+        ports: &impl Ports,
+        control: watch::Sender<Recording>,
+        start: Instant,
+        check_keys: &mut tokio::time::Interval,
+    ) -> Option<Result<job::Ready>> {
+        tokio::pin!(work);
+        loop {
+            let mode = *control.borrow();
+            let recording = !matches!(mode, Recording::Stopped(_));
+            let deadline = start
+                + if mode == Recording::AwaitingSecondTap {
+                    TAP_WINDOW
+                } else {
+                    HANDS_FREE_LIMIT
+                };
+            let next = tokio::select! {
+                biased;
+                event = rx.recv() => match event {
+                    Some(Event::Press(Action::Cancel, _)) => {
+                        self.log.event("shortcut_pressed", json!({"action":Action::Cancel}));
+                        Recording::Stopped(None)
+                    }
+                    Some(event) => {
+                        let Some(next) = mode.transition(&event, start, &self.settings.hotkeys.dictate) else {
+                            self.command(event, ports, Mode::Active);
+                            continue;
+                        };
+                        next
+                    },
+                    None => Recording::Stopped(None),
+                },
+                _ = check_keys.tick(), if recording => {
+                    if ports.running() && ports.trusted() {
+                        continue;
+                    }
+                    let _ = control.send(Recording::Stopped(None));
+                    let _ = work.await;
+                    return Some(Err(anyhow::anyhow!("Keyboard shortcuts disconnected. Recording stopped.")));
+                }
+                () = tokio::time::sleep_until(deadline.into()), if recording && mode != Recording::Held => {
+                    Recording::Stopped((mode == Recording::HandsFree).then_some(deadline))
+                }
+                result = &mut work => return Some(result),
+            };
+            let _ = control.send(next);
+            if next == Recording::Stopped(None) {
+                if recording {
+                    // Recording cancellation still stops the device and keeps the WAV.
+                    let _ = work.await;
+                }
+                return None;
             }
         }
     }
@@ -570,7 +745,9 @@ impl State {
         let mut idle_since = None;
         let mut last: Option<String> = None;
         let mut last_run = None;
-        let mut check_keys = tokio::time::interval(Duration::from_secs(1));
+        // Let the overlay subscribe before the first shortcut warning.
+        let period = Duration::from_secs(1);
+        let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while let Some(event) = self
             .next_event(&mut rx, &mut ports, startup, &mut check_keys)
@@ -601,16 +778,21 @@ impl State {
                 quiet_since = Instant::now();
                 continue;
             }
-            let Event::Press(action, at) = event else {
-                let editing = matches!(
-                    event,
-                    Event::Configure(..) | Event::RecordShortcut(..) | Event::SettingsBlurred
-                );
-                self.command(event, &ports, Mode::Idle);
-                if editing {
-                    quiet_since = Instant::now();
+            let (action, at, recording) = match event {
+                Event::HandsFree(at) => (Action::Dictate, at, Recording::HandsFree),
+                Event::Press(Action::Dictate, at) => (Action::Dictate, at, Recording::Held),
+                Event::Press(action, at) => (action, at, Recording::Stopped(None)),
+                event => {
+                    let editing = matches!(
+                        event,
+                        Event::Configure(..) | Event::RecordShortcut(..) | Event::SettingsBlurred
+                    );
+                    self.command(event, &ports, Mode::Idle);
+                    if editing {
+                        quiet_since = Instant::now();
+                    }
+                    continue;
                 }
-                continue;
             };
             // Delivery blocks this loop for up to a few seconds. A press made during it queued
             // up behind the run and must not start a second one afterwards.
@@ -626,34 +808,17 @@ impl State {
             if matches!(action, Action::Dictate | Action::SpellCheck) {
                 last_run = Some(job.id);
             }
-            let (stop, release) = oneshot::channel();
-            let mut stop = (action == Action::Dictate).then_some(stop);
-            let result = {
-                let work = job.prepare(action, release, last.as_deref(), last_run);
-                tokio::pin!(work);
-                loop {
-                    tokio::select! {
-                        biased;
-                        event = rx.recv() => match event {
-                            Some(Event::Press(Action::Cancel, _)) => {
-                                self.log.event("shortcut_pressed", json!({"action":Action::Cancel}));
-                                if let Some(tx) = stop.take() {
-                                    // Recording cancellation still stops the device and keeps the WAV.
-                                    let _ = tx.send(None);
-                                    let _ = work.await;
-                                }
-                                break None;
-                            }
-                            Some(Event::Release(Action::Dictate, at)) => {
-                                if let Some(tx) = stop.take() { let _ = tx.send(Some(at)); }
-                            }
-                            Some(event) => self.command(event, &ports, Mode::Active),
-                            None => return,
-                        },
-                        result = &mut work => break Some(result),
-                    }
-                }
-            };
+            let (control, release) = watch::channel(recording);
+            let result = self
+                .drive(
+                    job.prepare(action, release, last.as_deref(), last_run),
+                    &mut rx,
+                    &ports,
+                    control,
+                    at,
+                    &mut check_keys,
+                )
+                .await;
             self.bind(&ports, Mode::Idle);
             let shown = job.finish(action, result, &self.settings, &mut last);
             quiet_since = Instant::now();

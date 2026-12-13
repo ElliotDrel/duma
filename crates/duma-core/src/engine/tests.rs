@@ -335,6 +335,24 @@ impl Rig {
             .send(Event::Release(Action::Dictate, Instant::now()))
             .unwrap();
     }
+    fn pulse(&self, name: &str, at: Instant) {
+        let event = HotkeyEvent {
+            name: name.into(),
+            pressed: true,
+            at,
+        };
+        self.engine
+            .events
+            .send(Event::hotkey(&event).unwrap())
+            .unwrap();
+    }
+    fn with_fn() -> Self {
+        let rig = Self::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.hotkeys.dictate = "Fn".into();
+        rig.engine.set_settings(settings).unwrap();
+        rig
+    }
     fn next(&self) -> UiEvent {
         self.ui
             .recv_timeout(Duration::from_secs(3))
@@ -357,6 +375,112 @@ impl Rig {
     fn reserve_restart(&self) -> Option<OwnedRwLockWriteGuard<()>> {
         self.engine.try_reserve_restart(Duration::ZERO)
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wispr_warning_matches_the_saved_shortcuts_and_ignores_unrelated_bindings() {
+    let mut keys = Channel::Prod.hotkeys();
+    let config = json!({"prefs":{"user":{"shortcuts":{"63":"ptt","32+55+58":"polish_prompt_2"}}}});
+    assert_eq!(keys.wispr_conflict(&config), Some("dictation and ⌘⌥U"));
+    keys.dictate = "Ctrl+Alt+1".into();
+    assert_eq!(keys.wispr_conflict(&config), Some("⌘⌥U"));
+    keys.spell_check = "Ctrl+Alt+2".into();
+    assert_eq!(keys.wispr_conflict(&config), None);
+    let other = json!({"prefs":{"user":{"shortcuts":{"54+61":"ptt"}}}});
+    assert_eq!(Channel::Prod.hotkeys().wispr_conflict(&other), None);
+}
+
+#[test]
+fn hands_free_latches_a_hold_and_stops_once_even_with_a_trailing_space() {
+    let rig = Rig::with_fn();
+    let start = Instant::now().checked_sub(TAP_WINDOW).unwrap();
+    rig.pulse(DICTATE, start);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.pulse("latch", Instant::now());
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    rig.release();
+    assert!(rig.engine.status().unwrap().busy);
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    rig.pulse("latch", Instant::now());
+    rig.pulse("hands_free", start);
+    assert!(!rig.engine.status().unwrap().busy);
+    assert_eq!(rig.fake.world().recordings, 1);
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    assert!(rig.runs()[0]["timings"]["hands_free"].is_number());
+}
+
+#[test]
+fn hands_free_custom_chord_toggles_and_escape_cancels() {
+    let rig = Rig::with_fn();
+    rig.pulse(
+        "hands_free",
+        Instant::now().checked_sub(TAP_WINDOW).unwrap(),
+    );
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    rig.pulse("hands_free", Instant::now());
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+
+    let rig = Rig::with_fn();
+    rig.pulse("hands_free", Instant::now());
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    cancel(&rig);
+}
+
+#[test]
+fn hands_free_double_tap_latches_and_a_third_fast_tap_cancels() {
+    let rig = Rig::with_fn();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    rig.press(Action::Dictate);
+    rig.release();
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().recordings, 1);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    assert_eq!(rig.fake.world().requests.len(), 0);
+}
+
+#[test]
+fn hands_free_single_tap_expires_but_a_normal_hold_still_pastes() {
+    let rig = Rig::with_fn();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().requests.len(), 0);
+
+    let rig = Rig::with_fn();
+    rig.pulse(DICTATE, Instant::now().checked_sub(TAP_WINDOW).unwrap());
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn hands_free_limit_finishes_the_run_without_a_keypress() {
+    let rig = Rig::with_fn();
+    let start = Instant::now().checked_sub(HANDS_FREE_LIMIT).unwrap() + Duration::from_millis(300);
+    rig.pulse("hands_free", start);
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn hands_free_lost_listener_stops_the_microphone_without_paste() {
+    let rig = Rig::with_fn();
+    rig.pulse("hands_free", Instant::now());
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    rig.fake.world().listener.stopped = true;
+    assert!(matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("disconnected")));
+    assert!(!rig.engine.status().unwrap().busy);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]

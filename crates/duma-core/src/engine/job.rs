@@ -7,12 +7,12 @@ use duma_openai::transcribe;
 use duma_platform::{Focus, InsertReport};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::Ports;
-use super::{Action, Level, State, UiEvent};
+use super::{Action, Level, Recording, State, UiEvent};
 use crate::log::now_rfc3339;
 use crate::settings::Settings;
 use crate::text;
@@ -185,7 +185,7 @@ impl<P: Ports> Job<P> {
     pub(super) async fn prepare(
         &mut self,
         action: Action,
-        release: oneshot::Receiver<Option<Instant>>,
+        release: watch::Receiver<Recording>,
         last: Option<&str>,
         last_run: Option<Uuid>,
     ) -> Result<Ready> {
@@ -231,7 +231,26 @@ impl<P: Ports> Job<P> {
         Ok(Ready::Paste(output, Some(Box::new(focus))))
     }
 
-    async fn dictate(&mut self, release: oneshot::Receiver<Option<Instant>>) -> Result<Ready> {
+    async fn wait_for_stop(
+        &mut self,
+        mut release: watch::Receiver<Recording>,
+    ) -> Result<Option<Instant>> {
+        // The chord may already have arrived while the microphone was opening.
+        loop {
+            match *release.borrow_and_update() {
+                Recording::Held => (self.snapshot.ui)(UiEvent::Listening),
+                Recording::AwaitingSecondTap => (),
+                Recording::HandsFree => {
+                    self.mark("hands_free");
+                    (self.snapshot.ui)(UiEvent::HandsFree);
+                }
+                Recording::Stopped(at) => return Ok(at),
+            }
+            release.changed().await?;
+        }
+    }
+
+    async fn dictate(&mut self, release: watch::Receiver<Recording>) -> Result<Ready> {
         self.stage = Stage::Microphone;
         // Capture the destination at key-down, even if macOS stalls opening the mic.
         let desktop = self.ports.clone();
@@ -262,8 +281,7 @@ impl<P: Ports> Job<P> {
             }
             Ok::<_, backend::Error>(record)
         });
-        (self.snapshot.ui)(UiEvent::Listening);
-        let released = release.await?;
+        let released = self.wait_for_stop(release).await?;
         let (samples, stats) = stop()?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
