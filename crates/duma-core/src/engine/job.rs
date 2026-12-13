@@ -40,6 +40,9 @@ enum Outcome {
         output_text: Option<String>,
         delivery: InsertReport,
     },
+    Retried {
+        output_text: String,
+    },
     Unchanged,
     Cancelled,
     Failed {
@@ -70,6 +73,7 @@ fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
 enum Audio {
     Skipped,
     Saved(std::path::PathBuf),
+    Reused(Uuid),
     Failed(String),
 }
 
@@ -192,7 +196,7 @@ impl<P: Ports> Job<P> {
             (_, Audio::Failed(_)) => {
                 UiEvent::message(Level::Warning, "The audio could not be saved.")
             }
-            (Outcome::Cancelled, _) => UiEvent::Idle,
+            (Outcome::Cancelled | Outcome::Retried { .. }, _) => UiEvent::Idle,
             (Outcome::Completed { delivery, .. }, _) => UiEvent::Done {
                 paste_outcome: delivery.paste_outcome,
             },
@@ -366,24 +370,7 @@ impl<P: Ports> Job<P> {
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
-        let speech = self.ports.clone();
-        let session = std::sync::Arc::clone(&self.snapshot.session);
-        let mut live = JoinSet::new();
-        live.spawn(async move {
-            let secret = session.secret(speech.backend()).await?;
-            let mut record = speech.live(&secret, rx).await;
-            if let Some(error) = &mut record.error {
-                // A server message or socket close reason can echo the bearer credential.
-                if let Some(start) = error.to_ascii_lowercase().find("authorization:") {
-                    error.replace_range(start.., "[redacted]");
-                }
-                *error = error.replace(&secret, "[redacted]");
-                if record.session_ready_ms.is_none() {
-                    session.forget_secret().await;
-                }
-            }
-            Ok::<_, backend::Error>(record)
-        });
+        let mut live = self.start_live(rx);
         let released = self.wait_for_stop(release).await?;
         let (samples, stats) = stop()?;
         self.mark("mic_stopped");
@@ -407,6 +394,56 @@ impl<P: Ports> Job<P> {
         );
         self.stage = Stage::Transcription;
         self.working("Transcribing");
+        let spoken = self.transcript(&mut live).await?;
+        let focus = focus.await?;
+        self.note_focus(&focus);
+        let before_cursor =
+            focus.state.text.as_deref().map(|t| {
+                text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
+            });
+        self.stage = Stage::Polish;
+        self.working("Cleaning up");
+        let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
+        Ok(Ready::Paste(
+            text::join_with_before(before_cursor.as_deref(), &output),
+            Box::new(focus),
+        ))
+    }
+
+    fn start_live(
+        &self,
+        rx: mpsc::UnboundedReceiver<Vec<i16>>,
+    ) -> JoinSet<Result<transcribe::Transcript, backend::Error>> {
+        let source = if matches!(self.audio, Audio::Reused(_)) {
+            transcribe::AudioSource::Recording
+        } else {
+            transcribe::AudioSource::Microphone
+        };
+        let speech = self.ports.clone();
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let mut live = JoinSet::new();
+        live.spawn(async move {
+            let secret = session.secret(speech.backend()).await?;
+            let mut record = speech.live(&secret, rx, source).await;
+            if let Some(error) = &mut record.error {
+                // A server message or socket close reason can echo the bearer credential.
+                if let Some(start) = error.to_ascii_lowercase().find("authorization:") {
+                    error.replace_range(start.., "[redacted]");
+                }
+                *error = error.replace(&secret, "[redacted]");
+                if record.session_ready_ms.is_none() {
+                    session.forget_secret().await;
+                }
+            }
+            Ok::<_, backend::Error>(record)
+        });
+        live
+    }
+
+    async fn transcript(
+        &mut self,
+        live: &mut JoinSet<Result<transcribe::Transcript, backend::Error>>,
+    ) -> Result<String> {
         let failure = "Transcription failed, so try again.";
         let record = live
             .join_next()
@@ -419,17 +456,13 @@ impl<P: Ports> Job<P> {
         ensure!(record.error.is_none(), failure);
         let spoken = record.text.trim();
         ensure!(!spoken.is_empty(), "Didn't catch anything.");
-        let focus = focus.await?;
-        self.note_focus(&focus);
-        let before_cursor =
-            focus.state.text.as_deref().map(|t| {
-                text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
-            });
-        self.stage = Stage::Polish;
-        self.working("Cleaning up");
+        Ok(spoken.to_owned())
+    }
+
+    async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
         // Short, punctuated speech is already usable. Don't let optional cleanup
         // hold it for several seconds. Longer passages keep the full cleanup window.
-        let polish = self.polish("dictate", spoken, &focus, before_cursor.as_deref());
+        let polish = self.polish("dictate", spoken, focus, before_cursor);
         let polished =
             if spoken.ends_with(['.', '?', '!']) && spoken.split_whitespace().count() <= 20 {
                 tokio::time::timeout(Duration::from_millis(1200), polish)
@@ -441,7 +474,7 @@ impl<P: Ports> Job<P> {
                 polish.await.ok()
             };
         // The user already spoke. A failed or rejected polish still delivers their words.
-        let output = match polished {
+        match polished {
             Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
                 Ok(()) => cleaned,
                 Err(reason) => {
@@ -450,11 +483,59 @@ impl<P: Ports> Job<P> {
                 }
             },
             None => text::rules_cleanup(spoken),
+        }
+    }
+
+    /// A retry has no live destination. Never capture the current field or paste.
+    pub(super) async fn retry(mut self, id: Uuid) -> Result<Uuid> {
+        ensure!(self.snapshot.session.account().signed_in, backend::SIGN_IN);
+        let paths = self.snapshot.paths.clone();
+        let (item, samples) = tokio::task::spawn_blocking(move || {
+            let (item, bytes) = history::recording(&paths, id)?;
+            let mut wav =
+                hound::WavReader::new(bytes.as_slice()).context("Couldn’t read this recording.")?;
+            ensure!(wav.spec() == wav_spec(), "Unsupported recording format.");
+            let samples = wav
+                .samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            ensure!(
+                samples.len() >= transcribe::MIN_SAMPLES,
+                "Recording is too short to transcribe."
+            );
+            ensure!(
+                samples.iter().any(|&s| s != 0),
+                "Recording contains only silence."
+            );
+            Ok::<_, anyhow::Error>((item, samples))
+        })
+        .await??;
+        self.audio = Audio::Reused(item.recording_id);
+        self.evidence.insert("source_run_id".into(), json!(id));
+        self.evidence
+            .insert("recording".into(), json!({"duration_ms":item.duration_ms}));
+        // Preserve the original app hint. History's focused field is unrelated.
+        let mut focus = Focus::default();
+        focus.app.app_name = item.app;
+        self.evidence.insert("app".into(), json!(focus.app));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut live = self.start_live(rx);
+        for chunk in samples.chunks(12_000) {
+            if tx.send(chunk.to_vec()).is_err() {
+                break;
+            }
+        }
+        drop(tx);
+        let outcome = match self.transcript(&mut live).await {
+            Ok(spoken) => Outcome::Retried {
+                output_text: self.clean(&spoken, &focus, None).await,
+            },
+            Err(error) => Outcome::Failed {
+                stage: Stage::Transcription,
+                error: error.to_string(),
+            },
         };
-        Ok(Ready::Paste(
-            text::join_with_before(before_cursor.as_deref(), &output),
-            Box::new(focus),
-        ))
+        self.log(Action::Dictate, &outcome);
+        Ok(self.id)
     }
 
     fn note_target(&mut self, focus: &Focus) {
@@ -622,15 +703,18 @@ impl<P: Ports> Job<P> {
     }
 }
 
-fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
-    let spec = hound::WavSpec {
+fn wav_spec() -> hound::WavSpec {
+    hound::WavSpec {
         channels: 1,
         sample_rate: transcribe::SAMPLE_RATE,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
-    };
+    }
+}
+
+fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
     let mut cursor = std::io::Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+    let mut writer = hound::WavWriter::new(&mut cursor, wav_spec())?;
     for sample in transcribe::pcm16(samples) {
         writer.write_sample(sample)?;
     }

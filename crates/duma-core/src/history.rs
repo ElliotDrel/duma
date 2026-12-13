@@ -50,9 +50,9 @@ pub enum Version {
 }
 
 pub fn set_version(paths: &Paths, id: Uuid, version: Version) -> io::Result<()> {
-    if !recent(paths)?.iter().any(|item| {
-        item.id == id
-            && item.action == "dictate"
+    if !find(paths, id)?.is_some_and(|item| {
+        item.action == "dictate"
+            && item.failure.is_none()
             && item
                 .original
                 .as_ref()
@@ -121,6 +121,9 @@ pub struct HistoryItem {
     pub timings: Vec<(&'static str, u64)>,
     pub app: Option<String>,
     pub has_audio: bool,
+    #[serde(skip)]
+    pub(crate) recording_id: Uuid,
+    pub failure: Option<String>,
     pub feedback: Option<Feedback>,
 }
 
@@ -158,13 +161,17 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let result = &run["outcome"];
     let (outcome, text) = if action == "spell_check" && result == "unchanged" {
         ("unchanged", original.unwrap_or_default())
-    } else if result["status"] == "failed" && result["stage"] == "delivery" {
-        (
-            "not_pasted",
-            evidence["prepared_text"]
-                .as_str()
-                .filter(|s| !s.is_empty())?,
-        )
+    } else if result["status"] == "failed"
+        && result["stage"] == "delivery"
+        && evidence["prepared_text"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        ("not_pasted", evidence["prepared_text"].as_str()?)
+    } else if action == "dictate" && result["status"] == "failed" {
+        ("failed", "")
+    } else if action == "dictate" && result["status"] == "retried" {
+        ("retried", result["output_text"].as_str()?.trim())
     } else if result["status"] == "completed" {
         let status = if result["delivery"]["paste_outcome"] == "Confirmed" {
             "confirmed"
@@ -179,12 +186,26 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         return None;
     };
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
+    let failure = (outcome == "failed").then(|| {
+        let error = result["error"].as_str().unwrap_or_default();
+        match result["stage"].as_str() {
+            Some("microphone") => crate::engine::microphone_message(error).to_owned(),
+            Some("delivery") => "Duma couldn’t insert the text.".into(),
+            _ if error.is_empty() => "Transcription failed.".into(),
+            _ => error.to_owned(),
+        }
+    });
+    // Each attempt has a separate run ID, but all retries share one WAV.
+    let reused = run["audio"]["reused"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let recording_id = reused.unwrap_or(id);
     // Never use a path supplied by a log entry or the webview.
     let has_audio = action == "dictate"
-        && run["audio"]["saved"].is_string()
+        && (run["audio"]["saved"].is_string() || reused.is_some())
         && paths
             .audio()
-            .join(format!("{id}.wav"))
+            .join(format!("{recording_id}.wav"))
             .symlink_metadata()
             .is_ok_and(|m| m.is_file());
     Some(HistoryItem {
@@ -201,6 +222,8 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
             .unwrap_or_default(),
         app: evidence["app"]["app_name"].as_str().map(str::to_owned),
         has_audio,
+        recording_id,
+        failure,
         feedback: fs::read(feedback_path(paths, id))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
@@ -209,6 +232,18 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
 
 /// Newest first. Daily filenames sort chronologically and events append in order.
 pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
+    list(paths, LIMIT)
+}
+
+fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
+    Ok(read(paths, 1, Some(id))?.pop())
+}
+
+pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
+    read(paths, limit.max(1), None)
+}
+
+fn read(paths: &Paths, limit: usize, wanted: Option<Uuid>) -> io::Result<Vec<HistoryItem>> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(paths.logs())? {
         let entry = entry?;
@@ -226,10 +261,12 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
     for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
-            if let Some(mut item) = history_item(paths, line) {
+            if let Some(mut item) = history_item(paths, line)
+                && wanted.is_none_or(|id| id == item.id)
+            {
                 item.raw = item.action == "dictate" && raw.contains(&item.id.to_string());
                 history.push(item);
-                if history.len() == LIMIT {
+                if history.len() == limit {
                     return Ok(history);
                 }
             }
@@ -242,13 +279,15 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
 pub fn audio(paths: &Paths, id: &str) -> io::Result<Vec<u8>> {
     let unavailable = || io::Error::new(io::ErrorKind::NotFound, "Recording unavailable");
     let id = Uuid::parse_str(id).map_err(|_| unavailable())?;
-    if !recent(paths)?
-        .iter()
-        .any(|item| item.id == id && item.has_audio)
-    {
-        return Err(unavailable());
-    }
-    fs::read(paths.audio().join(format!("{id}.wav")))
+    recording(paths, id).map(|(_, bytes)| bytes)
+}
+
+pub(crate) fn recording(paths: &Paths, id: Uuid) -> io::Result<(HistoryItem, Vec<u8>)> {
+    let item = find(paths, id)?
+        .filter(|item| item.has_audio)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Recording unavailable"))?;
+    let bytes = fs::read(paths.audio().join(format!("{}.wav", item.recording_id)))?;
+    Ok((item, bytes))
 }
 
 #[cfg(test)]
@@ -427,5 +466,10 @@ mod tests {
         assert_eq!(items.len(), LIMIT);
         assert_eq!(items[0].text, LIMIT.to_string());
         assert_eq!(items[LIMIT - 1].text, "1");
+        let older = list(&paths, LIMIT + 1).unwrap();
+        assert_eq!(older.len(), LIMIT + 1);
+        let id = older[LIMIT].id;
+        fs::write(paths.audio().join(format!("{id}.wav")), b"older").unwrap();
+        assert_eq!(audio(&paths, &id.to_string()).unwrap(), b"older");
     }
 }

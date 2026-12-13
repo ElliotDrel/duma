@@ -53,9 +53,9 @@ function duration(ms: number) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-function HistoryRow({ item, original, loading, active, copied, play, copy }: {
+function HistoryRow({ item, original, loading, active, copied, play, copy, retry, retrying, retryError }: {
   item: HistoryItem; original?: string; loading: boolean; active: boolean; copied: boolean;
-  play: (id: string) => void; copy: typeof api.copy;
+  play: (id: string) => void; copy: typeof api.copy; retry: (id: string) => void; retrying: string; retryError?: string;
 }) {
   const [view, setView] = useState("inline");
   const [raw, setRaw] = useState(item.raw);
@@ -67,7 +67,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
   const body = useRef<HTMLDivElement>(null);
   const spell = item.action === "spell_check";
   const final = item.outcome === "unchanged" ? original ?? "" : item.text;
-  const changed = original != null && original !== final;
+  const changed = !item.failure && original != null && original !== final;
   const source = (raw || view === "original") && original != null;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
@@ -112,7 +112,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
     if (text && !window.getSelection()?.toString()) void copy(item.id, fromOriginal ? "original" : "final", text);
   }
 
-  return <article>
+  return <article id={item.id} aria-busy={retrying === item.id}>
     <div className="meta">
       <strong>{spell ? "Spell check" : "Dictation"}</strong>
       <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
@@ -135,7 +135,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
         <Icon name={copied ? "check" : "copy"} />
       </button>}
     </div>
-    <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
+    {item.failure ? <div className="failed-run">
+      <strong>Dictation failed</strong> {item.failure}
+    </div> : <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
       {changed && !raw && view === "split" ? <div className="split">
         <div><small>{spell ? "Selection" : "Transcript"}</small>
           <p title="Copy original text" onClick={() => copyClick(true)}>{highlight("before")}</p></div>
@@ -144,15 +146,21 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
       </div> : <p title={copyLabel} onClick={() => copyClick(source)}>
         {changed && !raw && view === "inline" ? highlight("both") : source ? original : final}
       </p>}
-    </div>
+    </div>}
     {(long || expanded) && <button className="expand" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
     <div className="result-footer">
       <small>
+        {item.has_audio && <button className="retry" disabled={!!retrying}
+          title="Transcribe and polish this recording again. Saves a new result here without pasting."
+          onClick={() => retry(item.id)}>{retrying === item.id ? "Retrying…" : "Retry"}</button>}
         {!spell && changed && original.trim() && <button className="polish" disabled={saving}
           onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
+        {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
-        {original == null ? (loading ? "Loading selection…" : "Original unavailable") :
+        {item.failure ? (!item.has_audio && "No recording available") :
+          item.outcome === "retried" ? "Retry · Ready to copy" :
+          original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === final ? "No changes" : null}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
@@ -169,10 +177,14 @@ export function History({ shortcut, warning, openSettings }: {
   shortcut: string; warning: boolean; openSettings: () => void;
 }) {
   const [items, setItems] = useState<HistoryItem[] | null>(null);
+  const limit = useRef(100);
+  const [hasOlder, setHasOlder] = useState(false);
   const [failed, setFailed] = useState(false);
   const [earlier, setEarlier] = useState<Record<string, string> | null>(null);
   const [offline, setOffline] = useState(false);
   const [copied, setCopied] = useState("");
+  const [retrying, setRetrying] = useState("");
+  const [retryError, setRetryError] = useState<{ id: string; text: string }>();
   const [playing, setPlaying] = useState("");
   const [error, setError] = useState("");
   const copyTimer = useRef<number>(undefined);
@@ -193,7 +205,11 @@ export function History({ shortcut, warning, openSettings }: {
 
   const load = useCallback(async () => {
     try {
-      setItems((await api.recent()).filter(item => Number.isFinite(Date.parse(item.started_at))));
+      const count = limit.current;
+      const rows = await api.recent(count + 1);
+      if (count !== limit.current) return;
+      setHasOlder(rows.length > count);
+      setItems(rows.slice(0, count).filter(item => Number.isFinite(Date.parse(item.started_at))));
       setFailed(false);
     } catch {
       setFailed(true);
@@ -225,6 +241,22 @@ export function History({ shortcut, warning, openSettings }: {
       void events.then(unlisten => unlisten());
     };
   }, [load, stop]);
+
+  async function retry(id: string) {
+    if (retrying) return;
+    stop();
+    setRetryError(undefined);
+    setRetrying(id);
+    try {
+      const result = await api.retry(id);
+      await load();
+      requestAnimationFrame(() => document.getElementById(result)?.scrollIntoView({ block: "center" }));
+    } catch (cause) {
+      setRetryError({ id, text: typeof cause === "string" ? cause : "Couldn’t retry this recording." });
+    } finally {
+      setRetrying("");
+    }
+  }
 
   async function play(id: string) {
     stop();
@@ -280,8 +312,10 @@ export function History({ shortcut, warning, openSettings }: {
         {newDay && <h2>{dateLabel(date)}</h2>}
         <HistoryRow item={item} original={item.original ?? earlier?.[item.id]}
           loading={item.action === "spell_check" && !earlier && !offline}
-          copied={copied === item.id} active={playing === item.id} play={play} copy={copy} />
+          copied={copied === item.id} active={playing === item.id} play={play} copy={copy} retry={retry} retrying={retrying}
+          retryError={retryError?.id === item.id ? retryError.text : undefined} />
       </div>;
     })}
+    {hasOlder && <button onClick={() => { limit.current += 100; void load(); }}>Load older</button>}
   </main>;
 }

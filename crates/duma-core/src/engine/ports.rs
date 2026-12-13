@@ -14,6 +14,7 @@ pub(super) trait Ports: Clone + Send + 'static {
         &self,
         secret: &str,
         audio: UnboundedReceiver<Vec<i16>>,
+        source: duma_openai::transcribe::AudioSource,
     ) -> impl Future<Output = Transcript> + Send;
     fn backend(&self) -> &impl Backend;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
@@ -70,7 +71,12 @@ impl Ports for Native {
         }))
     }
 
-    async fn live(&self, secret: &str, audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+    async fn live(
+        &self,
+        secret: &str,
+        audio: UnboundedReceiver<Vec<i16>>,
+        source: duma_openai::transcribe::AudioSource,
+    ) -> Transcript {
         let connection = match Connection::open(secret).await {
             Ok(connection) => connection,
             Err(record) => return record,
@@ -79,7 +85,7 @@ impl Ports for Native {
         if !stream_audio(audio, |chunk| session.send_audio(chunk)).await {
             return Transcript::default();
         }
-        session.finish().await
+        session.finish(source).await
     }
 
     fn backend(&self) -> &impl Backend {

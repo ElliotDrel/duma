@@ -173,6 +173,12 @@ enum Command {
     Commit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioSource {
+    Microphone,
+    Recording,
+}
+
 #[derive(Debug)]
 pub struct LiveSession {
     tx: mpsc::UnboundedSender<Command>,
@@ -191,13 +197,20 @@ impl LiveSession {
     }
 
     /// Commits the audio and waits for the final transcript (bounded). Check `error` on the result.
-    pub async fn finish(self) -> Transcript {
+    pub async fn finish(self, source: AudioSource) -> Transcript {
         let _ = self.tx.send(Command::Commit);
         let failure = Transcript {
             session_ready_ms: self.session_ready_ms,
             ..Transcript::default()
         };
-        match timeout(COMPLETION_TIMEOUT + SEND_TIMEOUT * 2, self.done).await {
+        // On replay the entire recording may still be queued. The socket task
+        // still limits each send and starts its final-response timer at commit.
+        let limit = if source == AudioSource::Recording {
+            Duration::from_mins(3)
+        } else {
+            COMPLETION_TIMEOUT + SEND_TIMEOUT * 2
+        };
+        match timeout(limit, self.done).await {
             Ok(Ok(record)) => record,
             Ok(Err(_)) => failure.failed("transcription task ended unexpectedly".into()),
             Err(_) => failure.failed("timed out waiting for the transcription task".into()),

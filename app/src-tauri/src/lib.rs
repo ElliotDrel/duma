@@ -54,9 +54,12 @@ fn save_settings(
 }
 
 #[tauri::command]
-async fn recent_history(engine: State<'_, Engine>) -> CommandResult<Vec<history::HistoryItem>> {
+async fn recent_history(
+    engine: State<'_, Engine>,
+    limit: usize,
+) -> CommandResult<Vec<history::HistoryItem>> {
     engine.flush_log();
-    history::recent(&Paths::for_channel(Channel::current())).map_err(err)
+    history::list(&Paths::for_channel(Channel::current()), limit).map_err(err)
 }
 
 #[tauri::command]
@@ -120,6 +123,11 @@ fn copy_result(
         }),
     );
     result.map_err(err)
+}
+
+#[tauri::command]
+async fn retry_recording(engine: State<'_, Engine>, id: uuid::Uuid) -> CommandResult<uuid::Uuid> {
+    engine.retry_recording(id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -410,6 +418,7 @@ pub fn run() -> tauri::Result<()> {
             save_feedback,
             missing_spell_inputs,
             recording_audio,
+            retry_recording,
             copy_result,
             sign_in,
             sign_out,

@@ -203,9 +203,19 @@ impl Ports for Fake {
         }))
     }
 
-    async fn live(&self, secret: &str, mut audio: UnboundedReceiver<Vec<i16>>) -> Transcript {
+    async fn live(
+        &self,
+        secret: &str,
+        mut audio: UnboundedReceiver<Vec<i16>>,
+        source: duma_openai::transcribe::AudioSource,
+    ) -> Transcript {
         assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
-        audio.recv().await.expect("recorded chunk");
+        let first = audio.recv().await.expect("recorded chunk");
+        if source == duma_openai::transcribe::AudioSource::Recording {
+            assert_eq!(first.len(), 12_000);
+            assert_eq!(audio.recv().await.unwrap().len(), 500);
+            assert_eq!(audio.recv().await, None);
+        }
         self.pause(Block::Live).await;
         self.world().live.clone()
     }
@@ -1854,4 +1864,69 @@ fn revoking_accessibility_disconnects_shortcuts_and_warns() {
         matches!(rig.next(), UiEvent::Message { level: Level::Error, text } if text.contains("Accessibility"))
     );
     assert!(!rig.engine.status().unwrap().listener_running);
+}
+
+#[tokio::test]
+async fn history_retries_an_existing_wav_without_recording_or_pasting() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.samples = Some(vec![0.25; 12_500]);
+        w.live.error = Some("disconnected".into());
+    });
+    let paths = Paths {
+        root: rig.dir.path().to_owned(),
+    };
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    rig.engine.flush_log();
+    let items = history::recent(&paths).unwrap();
+    let failed = &items[0];
+    assert_eq!(failed.outcome, "failed");
+    assert!(failed.failure.is_some() && failed.has_audio && failed.text.is_empty());
+    let wav = history::audio(&paths, &failed.id.to_string()).unwrap();
+    let reads = rig.fake.world().reads;
+    let again = rig.engine.retry_recording(failed.id).await.unwrap();
+    assert_ne!(again, failed.id);
+    assert_eq!(history::recent(&paths).unwrap()[0].outcome, "failed");
+    rig.fake.world().live.error = None;
+    rig.fake.world().before = "unrelated active field".into();
+    let result = rig.engine.retry_recording(again).await.unwrap();
+    let items = history::recent(&paths).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].id, result);
+    assert_eq!(items[0].outcome, "retried");
+    assert_eq!(items[0].text, "Hello, world!");
+    assert_eq!(items[0].original.as_deref(), Some("hello world"));
+    assert_eq!(history::audio(&paths, &result.to_string()).unwrap(), wav);
+    assert_eq!(rig.runs()[2]["evidence"]["source_run_id"], json!(again));
+    let second = rig.engine.retry_recording(result).await.unwrap();
+    assert_ne!(second, result);
+    assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 1);
+    let w = rig.fake.world();
+    assert_eq!(w.recordings, 1);
+    assert_eq!(w.reads, reads);
+    assert_eq!(w.pastes.len(), 0);
+    assert_eq!(w.requests.len(), 2);
+    assert_eq!(w.requests[0]["context"], json!({}));
+}
+
+#[tokio::test]
+async fn retry_refuses_missing_corrupt_or_silent_recordings_before_ai() {
+    let rig = Rig::new();
+    rig.fake.world().samples = Some(vec![0.0; 3_000]);
+    rig.dictate();
+    let id = Uuid::parse_str(rig.runs()[0]["run_id"].as_str().unwrap()).unwrap();
+    let path = rig.dir.path().join("audio").join(format!("{id}.wav"));
+    assert!(
+        rig.engine
+            .retry_recording(id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("silence")
+    );
+    std::fs::write(&path, b"invalid").unwrap();
+    assert!(rig.engine.retry_recording(id).await.is_err());
+    std::fs::remove_file(path).unwrap();
+    assert!(rig.engine.retry_recording(id).await.is_err());
+    assert!(rig.engine.retry_recording(Uuid::now_v7()).await.is_err());
+    assert_eq!(rig.fake.world().requests.len(), 0);
 }

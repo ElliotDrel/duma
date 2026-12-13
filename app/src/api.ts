@@ -12,7 +12,8 @@ export type HistoryItem = {
   feedback: Rating | null;
   action: "dictate" | "spell_check";
   original: string | null;
-  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted";
+  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried";
+  failure: string | null;
   started_at: string;
   text: string;
   app: string | null;
@@ -50,10 +51,11 @@ export type UiEvent =
   | { type: "idle" };
 
 export const api = {
-  recent: () => invoke<HistoryItem[]>("recent_history"),
+  recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
   setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),
   feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
+  retry: (id: string) => invoke<string>("retry_recording", { id }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
   copy: (id: string, side: "original" | "final", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),

@@ -169,6 +169,7 @@ enum Event {
     Latch,
     RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
+    Retry(uuid::Uuid, oneshot::Sender<Result<uuid::Uuid>>),
     SpellInputs(
         Vec<uuid::Uuid>,
         oneshot::Sender<Result<HashMap<String, String>>>,
@@ -460,6 +461,17 @@ impl Engine {
         self.request(Event::Settings)
     }
 
+    pub async fn retry_recording(&self, id: uuid::Uuid) -> Result<uuid::Uuid> {
+        let _activity = self.settings_activity()?;
+        let (tx, rx) = oneshot::channel();
+        self.events
+            .send(Event::Retry(id, tx))
+            .context("Duma engine is unavailable")?;
+        let retried = rx.await.context("Duma engine stopped before replying")??;
+        self.flush_log();
+        Ok(retried)
+    }
+
     /// Only query older local spell checks that predate exact selection logging.
     pub async fn missing_spell_inputs(&self, paths: &Paths) -> Result<HashMap<String, String>> {
         let ids: Vec<_> = crate::history::recent(paths)?
@@ -590,6 +602,12 @@ impl State {
             }
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
+            }
+            Event::Retry(id, reply) => {
+                let job = Job::new(Instant::now(), self, ports.clone());
+                tokio::spawn(async move {
+                    let _ = reply.send(job.retry(id).await);
+                });
             }
             Event::SpellInputs(ids, reply) => {
                 let session = Arc::clone(&self.session);
