@@ -6,7 +6,7 @@ Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the c
 
 ## Core features
 
-1. **Dictate:** hold the hotkey, speak, release. Duma records, transcribes, polishes, and pastes the text at the cursor.
+1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](../README.md#first-run). Duma records, transcribes, polishes and pastes at the original cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
 3. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
 
@@ -28,7 +28,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 1. A stored refresh token counts as signed in, even offline. After binding shortcuts at startup, Duma refreshes in the background to learn the email and prefetch a two-hour client secret from `token`. Duma also prefetches after sign-in. It reuses the secret until 60 seconds before expiry or until a connection fails before the session is ready.
 2. Key down starts recording immediately. Audio queues while the app obtains a fresh secret if needed and opens the realtime transcription WebSocket with that secret as its bearer token.
-3. While the key is held, audio streams to OpenAI. On release Duma commits the audio and waits for the final transcript. If transcription fails, the run ends. There is no file upload.
+3. Audio streams to OpenAI while recording. Switching to hands-free keeps the same microphone session and destination. Releasing a normal hold or finishing hands-free commits the audio for transcription. Escape cancels without pasting. If transcription fails, the run ends. There is no file upload.
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
 5. Duma checks the original field and any visible selection again before pasting. If they changed, the result stays available through **Paste last**. Failed or rejected cleanup falls back to the transcript. For punctuated speech up to 20 words, cleanup has 1.2 seconds before that fallback.
 
@@ -64,4 +64,4 @@ Recording starts before the socket connects. Prefetching the client secret remov
 
 ## Removed from the prototype
 
-Done 2026-12-10: threads and versions, voice edit, presets (spell check is now one built-in action with its own hotkey), undo, edit watch, vocabulary, selection modes, hands-free tap-to-toggle recording, the local SQLite store, the Threads and Presets screens, and most of the Settings page. Settings cover Google sign-in, four hotkeys, microphone selection and testing, launch at login, audio saving and excluded apps. The OS manages launch at login.
+The prototype’s threads, versions, voice edits, presets, undo, edit watch, vocabulary, selection modes and local SQLite store were removed on 2026-12-10. Hands-free dictation returned on Mac on 2026-12-13. Settings cover Google sign-in, four hotkeys, microphone selection and testing, launch at login, audio saving and excluded apps. The OS manages launch at login.
