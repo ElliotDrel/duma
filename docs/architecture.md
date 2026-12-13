@@ -32,7 +32,9 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
 5. Duma checks the result and pastes it at the cursor. If polish fails or the guard rejects the output, it applies simple local cleanup to the spoken words and pastes those.
 
-**Spell check.** Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
+**Spell check.** When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field is still focused. A failed request leaves the field untouched.
+
+**Silent input.** If every sample quantizes to zero, Duma reports a microphone problem. A connection may open, but Duma sends no silent recording for transcription. The local audio preference still applies.
 
 **Paste last.** Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 

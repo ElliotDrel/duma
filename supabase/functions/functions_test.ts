@@ -229,6 +229,10 @@ Deno.test("desktop spell check accepts app-only context and rejects blank select
   const result = await invoke(polish, { body });
   assert.equal(result.status, 200);
   assert.equal(result.calls[1].body.app_name, "TextEdit");
+  assert.deepEqual(result.calls[1].body.stages, body.timings);
+  const { polish_ms } = result.calls[3].body.stages;
+  assert.ok(Number.isInteger(polish_ms) && polish_ms >= 0);
+  assert.deepEqual(result.calls[3].body.stages, { ...body.timings, polish_ms });
   assert.equal(result.calls[2].body.input, "<text>\n  helo world\r\n\n</text>");
 
   const blank = await invoke(polish, {

@@ -343,12 +343,24 @@ impl<P: Ports> Job<P> {
     }
 
     fn selection(&self, focus: &mut Focus) -> Result<String> {
-        if let Some(text) = focus.state.selected_text.take().filter(|s| !s.is_empty()) {
+        if let Some(text) = focus
+            .state
+            .selected_text
+            .take()
+            .filter(|s| !s.trim().is_empty())
+        {
             return Ok(text);
         }
-        if focus.state.text.is_none()
+        // Some editors expose a selected space through Accessibility for a real selection.
+        // Avoid Copy at a known empty caret: editors can copy the entire line.
+        let can_copy = match focus.state.selection {
+            Some((_, len)) => len > 0 && self.ports.focused(focus),
+            None => focus.state.text.is_none(),
+        };
+        if can_copy
             && !text::is_terminal(&focus.app)
             && let Some(text) = self.ports.copy_selection()?
+            && (focus.state.selection.is_none() || self.ports.focused(focus))
         {
             return Ok(text);
         }

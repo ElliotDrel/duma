@@ -38,6 +38,7 @@ struct World {
     unverified: bool,
     before: String,
     selection: String,
+    copied: Option<String>,
     app: String,
     switch_to: Option<String>,
     requests: Vec<Value>,
@@ -230,7 +231,9 @@ impl Ports for Fake {
         reason = "unexpected clipboard access or target must fail the test"
     )]
     fn copy_selection(&self) -> Result<Option<String>> {
-        panic!("unexpected clipboard read")
+        let mut w = self.world();
+        assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
+        Ok(w.copied.take())
     }
     #[expect(
         clippy::panic_in_result_fn,
@@ -378,6 +381,18 @@ fn spell_check_replaces_selection() {
 }
 
 #[test]
+fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
+    let rig = Rig::new();
+    rig.fake.world().selection = " ".into();
+    rig.fake.world().copied = Some("helo world".into());
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.requests[0]["text"], "helo world");
+    assert_eq!(w.before, "Hello, world!");
+}
+
+#[test]
 fn spell_check_stops_blank_selections_before_polish() {
     let rig = Rig::new();
     let blank = " \t\r\n\u{85}\u{2003}";
@@ -387,8 +402,8 @@ fn spell_check_stops_blank_selections_before_polish() {
         matches!(rig.finish(), UiEvent::Message { text, .. } if text == "Select some text first.")
     );
     let w = rig.fake.world();
-    assert!(w.requests.is_empty());
-    assert!(w.pastes.is_empty());
+    assert_eq!(w.requests.len(), 0);
+    assert_eq!(w.pastes.len(), 0);
     assert_eq!(w.selection, blank);
     assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "selection");
 }
