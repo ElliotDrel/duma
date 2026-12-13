@@ -175,11 +175,7 @@ impl<P: Ports> Job<P> {
                 UiEvent::message(Level::Warning, "The audio could not be saved.")
             }
             (Outcome::Cancelled, _) => UiEvent::Idle,
-            (Outcome::Completed { text, delivery }, _) => UiEvent::Done {
-                paste_outcome: delivery.paste_outcome,
-                text,
-                ms: self.at.elapsed().as_millis(),
-            },
+            (Outcome::Completed { .. }, _) => UiEvent::Done,
         }
     }
 

@@ -62,8 +62,8 @@ export function App() {
 
   useEffect(() => {
     const events = onUiEvent(event => {
-      if (event.type === "listening") setActivity("Listening… Release to paste.");
-      if (event.type === "hands_free") setActivity("Hands-free · Fn to paste · Esc to cancel");
+      if (event.type === "listening") setActivity("Listening");
+      if (event.type === "hands_free") setActivity("Hands-free");
       if (event.type === "working") setActivity(event.label);
       if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
     });

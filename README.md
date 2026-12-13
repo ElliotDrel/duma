@@ -18,7 +18,7 @@ On a changed dictation, **Remove AI Polish** switches to the raw transcript. **A
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Choose **Helpful** or **Needs work** to rate a result. **Needs work** opens an optional note immediately. Notes autosave on this device and can be edited later.
 
-History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Paste sent · unverified** means Duma sent the displayed result but couldn’t confirm the field changed.
+History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. The pill says **Pasted** when Duma sends a paste. If Duma couldn’t confirm a field change, History shows **Paste sent · unverified**.
 
 Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.
 

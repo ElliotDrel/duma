@@ -207,21 +207,10 @@ pub enum UiEvent {
     ShowSettings,
     Listening,
     HandsFree,
-    Level {
-        peak: f32,
-    },
-    Working {
-        label: &'static str,
-    },
-    Done {
-        text: String,
-        ms: u128,
-        paste_outcome: duma_platform::PasteOutcome,
-    },
-    Message {
-        level: Level,
-        text: String,
-    },
+    Level { peak: f32 },
+    Working { label: &'static str },
+    Done,
+    Message { level: Level, text: String },
     Idle,
 }
 
