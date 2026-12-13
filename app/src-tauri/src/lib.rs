@@ -60,6 +60,11 @@ async fn recent_history(engine: State<'_, Engine>) -> CommandResult<Vec<history:
 }
 
 #[tauri::command]
+async fn save_feedback(id: String, feedback: history::Feedback) -> CommandResult<()> {
+    history::save_feedback(&Paths::for_channel(Channel::current()), &id, &feedback).map_err(err)
+}
+
+#[tauri::command]
 async fn missing_spell_inputs(
     engine: State<'_, Engine>,
 ) -> CommandResult<std::collections::HashMap<String, String>> {
@@ -358,6 +363,7 @@ pub fn run() -> tauri::Result<()> {
             get_settings,
             save_settings,
             recent_history,
+            save_feedback,
             missing_spell_inputs,
             recording_audio,
             copy_result,

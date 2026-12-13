@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { diffWordsWithSpace } from "diff";
+import { proseDiff } from "./proseDiff";
+import { Feedback } from "./Feedback";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
 import { api, onUiEvent, type HistoryItem } from "./api";
@@ -67,12 +68,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
   const source = view === "original" && original != null;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
-  // Limit work on full rewrites. Always preserve both exact strings.
-  const parts = useMemo(() => {
-    if (original == null || original === final) return [];
-    return diffWordsWithSpace(original, final, { maxEditLength: 400, timeout: 25 })
-      ?? [{ value: original, removed: true, added: false }, { value: final, removed: false, added: true }];
-  }, [original, final]);
+  const parts = useMemo(() => changed ? proseDiff(original, final) : [], [changed, original, final]);
 
   useEffect(() => {
     const element = body.current;
@@ -86,8 +82,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
 
   function highlight(side: "before" | "after" | "both") {
     return parts.map((part, i) => {
-      if (part.removed) return side === "after" ? null : <del key={i}>{part.value}</del>;
-      if (part.added) return side === "before" ? null : <ins key={i}>{part.value}</ins>;
+      const style = part.rewrite && side === "both" ? "rewrite" : undefined;
+      if (part.removed) return side === "after" ? null : <del key={i} className={style}>{part.value}</del>;
+      if (part.added) return side === "before" ? null : <ins key={i} className={style}>{part.value}</ins>;
       return part.value;
     });
   }
@@ -131,9 +128,14 @@ function HistoryRow({ item, original, loading, active, copied, play, copy }: {
     </div>
     {(long || expanded) && <button className="expand" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
-    {original == null && <small>{loading ? "Loading selection…" : "Original unavailable"}</small>}
-    {original === final && <small>No changes</small>}
-    {item.outcome === "unverified" && <small>Paste sent · unverified</small>}
+    <div className="result-footer">
+      <small>
+        {original == null ? (loading ? "Loading selection…" : "Original unavailable") :
+          original === final ? "No changes" : null}
+        {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
+      </small>
+      <Feedback id={item.id} initial={item.feedback} />
+    </div>
     {timing && <dl className="timing">{item.timings.map(([name, ms]) =>
       <div key={name}><dt>{name}</dt><dd>{ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s"}</dd></div>
     )}</dl>}

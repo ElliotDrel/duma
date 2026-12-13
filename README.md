@@ -14,6 +14,8 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 On Mac, open Duma from Spotlight, the Dock or Applications. **History** shows the latest 100 completed dictations and spell checks on this computer. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. Click text to copy it, use **Show more** for long entries or open the clock for timing details. The copy button copies the full final result unless you’re viewing the original. Saved dictations also have a play button.
 
+Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Choose **Helpful** or **Needs work** to rate a result. **Needs work** opens an optional note immediately. Notes autosave on this device and can be edited later.
+
 History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Paste sent · unverified** means Duma sent the displayed result but couldn’t confirm the field changed.
 
 Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.

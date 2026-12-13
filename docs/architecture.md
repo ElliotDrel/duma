@@ -46,6 +46,7 @@ There is no local database and no sync. The app reads the cloud on demand.
 - **Cloud (`runs` table, per run):** run id, user, mode (`dictate` / `spellcheck`), transcript or input text, polished text, app name, model, stage timings, error, created at. Row-level security: users read only their own runs.
 - **Local files.** Settings, optional `audio/{run_id}.wav` files and the JSONL event log live in the app data folder. Logs can contain transcripts, spell-check selections, output and field context. Excluded apps contribute no field text or window title. Audio goes only to OpenAI for live transcription.
 - **History.** Compare the saved transcript or exact spell-check selection with the text sent to paste. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste.
+- **Feedback.** Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. Match the ID to the original run for review. Duma does not upload feedback or use it to update the model automatically.
 - **Credentials.** The OpenAI API key stays on the backend. Duma keeps session credentials out of Settings and logs.
 
 ## Paying for users' AI

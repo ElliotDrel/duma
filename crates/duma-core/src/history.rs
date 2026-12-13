@@ -1,14 +1,42 @@
-//! Read-only dictation and spell check history from the local event log.
+//! Local dictation and spell check history with feedback stored separately by run ID.
 
-use std::{fs, io};
+use std::{fs, io, io::Write, path::PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::paths::Paths;
 
 const LIMIT: usize = 100;
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Feedback {
+    pub helpful: bool,
+    pub note: String,
+}
+
+fn feedback_path(paths: &Paths, id: Uuid) -> PathBuf {
+    paths.root.join("feedback").join(format!("{id}.json"))
+}
+
+/// Replace a rating atomically without copying the transcript or changing the log.
+pub fn save_feedback(paths: &Paths, id: &str, feedback: &Feedback) -> io::Result<()> {
+    let id = Uuid::parse_str(id)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid run ID"))?;
+    let path = feedback_path(paths, id);
+    fs::create_dir_all(paths.root.join("feedback"))?;
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::now_v7()));
+    let bytes = serde_json::to_vec(feedback)?;
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
 
 #[derive(Debug, Serialize)]
 pub struct HistoryItem {
@@ -22,6 +50,7 @@ pub struct HistoryItem {
     pub timings: Vec<(&'static str, u64)>,
     pub app: Option<String>,
     pub has_audio: bool,
+    pub feedback: Option<Feedback>,
 }
 
 // Several pipeline stages overlap. Only compare timestamps within the same stage.
@@ -93,6 +122,9 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
             .unwrap_or_default(),
         app: evidence["app"]["app_name"].as_str().map(str::to_owned),
         has_audio,
+        feedback: fs::read(feedback_path(paths, id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
     })
 }
 
@@ -162,6 +194,51 @@ mod tests {
                          "app": {"app_name": "Notes", "window_title": "private"},
                          "field": {"text": "private"}}
         })
+    }
+
+    #[test]
+    fn feedback_replaces_only_the_rating_and_bad_data_does_not_hide_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        let log = paths.logs().join("duma-2026-12-12.jsonl");
+        let row = run(id, "private transcript").to_string();
+        fs::write(&log, &row).unwrap();
+        let mut feedback = Feedback {
+            helpful: true,
+            note: String::new(),
+        };
+        assert_eq!(
+            save_feedback(&paths, "../settings.json", &feedback)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        save_feedback(&paths, &id.to_string(), &feedback).unwrap();
+        assert_eq!(
+            recent(&paths).unwrap()[0].feedback.as_ref(),
+            Some(&feedback)
+        );
+        feedback.helpful = false;
+        feedback.note = "Wrong spelling".into();
+        save_feedback(&paths, &id.to_string(), &feedback).unwrap();
+        assert_eq!(recent(&paths).unwrap()[0].feedback, Some(feedback));
+        assert_eq!(
+            fs::read_dir(paths.root.join("feedback")).unwrap().count(),
+            1
+        );
+        assert_eq!(fs::read_to_string(log).unwrap(), row);
+        let path = feedback_path(&paths, id);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("private transcript")
+        );
+        fs::write(path, "{").unwrap();
+        assert!(recent(&paths).unwrap()[0].feedback.is_none());
     }
 
     #[test]

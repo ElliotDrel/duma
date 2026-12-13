@@ -132,7 +132,22 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .timing { display: flex; flex-wrap: wrap; gap: 14px 20px; margin: 10px 0 0; padding: 12px; background: var(--panel); border-radius: 8px; }
 .timing dt { font-size: 12px; color: var(--muted); }
 .timing dd { font-size: 13px; font-variant-numeric: tabular-nums; margin: 3px 0 0; }
-article > small { margin-top: 6px; }
+.comparison .rewrite { display: block; width: fit-content; }
+.comparison del.rewrite + ins.rewrite { margin: 3px 0; }
+.result-footer { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; margin-top: 6px; }
+.result-footer small span { display: block; }
+.feedback { display: flex; flex-wrap: wrap; justify-content: end; gap: 3px; }
+.feedback button { display: flex; align-items: center; gap: 5px; font-size: 12px; border: 0; padding: 6px 8px; }
+.feedback button:not(.error) { color: var(--muted); }
+.feedback button:hover { background: var(--panel); }
+.feedback button[aria-pressed=true] { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg)); }
+.feedback-note { grid-column: 1 / -1; }
+.feedback-note textarea { margin: 0 0 8px; padding: 9px 11px; }
+.feedback-note button { font-size: 13px; }
+@media (max-width: 620px) {
+  .result-footer { grid-template-columns: 1fr; gap: 2px; }
+  .feedback { justify-content: start; }
+}
 .comparison del, .comparison ins { border-radius: 3px; box-decoration-break: clone; }
 .comparison del { background: #ffeded; color: #99322e; }
 .comparison ins { background: #dff6ea; color: #146742; text-underline-offset: 3px; }
