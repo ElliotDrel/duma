@@ -69,7 +69,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const [expanded, setExpanded] = useState(false);
   const [long, setLong] = useState(false);
   const body = useRef<HTMLDivElement>(null);
-  const spell = item.action === "spell_check";
+  const math = item.action === "solve_math";
+  const spell = item.action === "spell_check" || math;
   const final = item.outcome === "unchanged" ? original ?? "" : item.text;
   const changed = !item.failure && original != null && original !== final;
   const source = (raw || view === "original") && original != null;
@@ -119,7 +120,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const retryMode = retrying?.id === item.id ? retrying.mode : undefined;
   return <article id={item.id} aria-busy={!!retryMode}>
     <div className="meta">
-      <strong>{spell ? "Spell check" : "Dictation"}</strong>
+      <strong>{math ? "Solve math" : spell ? "Spell check" : "Dictation"}</strong>
       <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
       <span>{item.app}</span>
       {item.has_audio && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
@@ -141,13 +142,13 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       </button>}
     </div>
     {item.failure && <div className="failed-run">
-      <strong>{spell ? "Not checked" : "Dictation failed"}</strong> {item.failure}
+      <strong>{math ? "Not solved" : spell ? "Not checked" : "Dictation failed"}</strong> {item.failure}
     </div>}
     {(!item.failure || (spell && original != null)) && <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
       {item.failure ? <p>{original}</p> : changed && !raw && view === "split" ? <div className="split">
         <div><small>{spell ? "Selection" : "Transcript"}</small>
           <p title="Copy original text" onClick={() => copyClick(true)}>{highlight("before")}</p></div>
-        <div><small>{spell ? "Corrected" : "Final"}</small>
+        <div><small>{math ? "Solved" : spell ? "Corrected" : "Final"}</small>
           <p title="Copy final text" onClick={() => copyClick(false)}>{highlight("after")}</p></div>
       </div> : <p title={copyLabel} onClick={() => copyClick(source)}>
         {changed && !raw && view === "inline" ? highlight("both") : source ? original : final}
@@ -312,7 +313,7 @@ export function History({ shortcut, warning, openSettings }: {
     {!failed && !items && <small>Loading history…</small>}
     {items?.length === 0 && <div className="empty">
       <Icon name="history" />
-      <h2>Your dictations and spell checks will appear here</h2>
+      <h2>Your dictations, spell checks and math will appear here</h2>
       <p>{warning ? "Open Settings to finish setup." : "Hold " + shortcut + " in a text field, speak, then release to paste."}</p>
     </div>}
     {items?.map((item, index) => {

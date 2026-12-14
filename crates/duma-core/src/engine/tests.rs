@@ -1367,6 +1367,13 @@ fn custom_shortcut_and_audio_preference_are_loaded() {
     let rig = Rig::start(dir);
     let keys = rig.engine.settings().unwrap().hotkeys;
     assert_eq!(keys.dictate, "Alt+D");
+    assert_eq!(keys.solve_math, "");
+    assert!(
+        !keys
+            .bindings(Mode::Idle)
+            .iter()
+            .any(|(name, _)| name == SOLVE_MATH)
+    );
     assert_eq!(keys.paste_last, "Alt+V");
     assert_eq!(keys.paste_raw, Channel::current().hotkeys().paste_raw);
     assert!(
@@ -2098,6 +2105,7 @@ fn registered_shortcuts_round_trip_at_the_boundary() {
         Action::Dictate,
         Action::SpellCheck,
         Action::PasteLast,
+        Action::SolveMath,
         Action::PasteRaw,
         Action::Cancel,
     ];
@@ -2358,4 +2366,149 @@ async fn retry_polish_reports_failure_and_keeps_the_source_recording() {
     assert_eq!(item.recording_id, id);
     assert!(item.has_audio);
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn solve_selection_is_local_and_keeps_misspellings() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| w.keychain = None);
+    rig.fake.world().selection = "  teh answr is 3*4= today.\r\n".into();
+    rig.pulse(SOLVE_MATH, Instant::now());
+    rig.assert_pasted(&rig.finish(), "  teh answr is 3 * 4=12 today.\r\n");
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    let history = history_of(&rig);
+    assert_eq!(
+        history[0].original.as_deref(),
+        Some("  teh answr is 3*4= today.\r\n")
+    );
+    assert_eq!(history[0].action, "solve_math");
+    rig.fake.world().selection = "teh 3*4=12".into();
+    rig.press(Action::SolveMath);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn math_runs_only_on_the_enabled_final_output() {
+    for (dictate, spell) in [(false, false), (true, false), (false, true), (true, true)] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = dictate;
+        settings.math_spell_check = spell;
+        rig.engine.set_settings(settings).unwrap();
+        {
+            let mut w = rig.fake.world();
+            w.selection = "teh result is 3+4=".into();
+            w.live.text = "the result is three plus four equals".into();
+            w.answer = "The result is 3+4=.".into();
+        }
+        let expected = |on| {
+            if on {
+                "The result is 3+4=7."
+            } else {
+                "The result is 3+4=."
+            }
+        };
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), expected(spell));
+        rig.assert_pasted(&rig.dictate(), &format!(" {}", expected(dictate)));
+        let w = rig.fake.world();
+        assert_eq!(
+            w.requests[0]["context"]["math_mode"]
+                .as_bool()
+                .unwrap_or(false),
+            spell
+        );
+        assert_eq!(
+            w.requests[1]["context"]["math_mode"]
+                .as_bool()
+                .unwrap_or(false),
+            dictate
+        );
+    }
+}
+
+#[test]
+fn spoken_numbers_can_contract_without_dropping_prose() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    {
+        let mut w = rig.fake.world();
+        w.live.text =
+            "one million four hundred forty thousand divided by one hundred twenty thousand equals"
+                .into();
+        w.answer = "1440000/120000=".into();
+    }
+    rig.assert_pasted(&rig.dictate(), "1440000/120000=12");
+    rig.fake.world().live.text =
+        "open paren 108 minus 92 close paren divided by open paren 6 times 3 close paren equals."
+            .into();
+    rig.fake.world().answer = "(108-92)/(6*3)=".into();
+    rig.assert_pasted(&rig.dictate(), " (108-92)/(6 * 3)=8/9=0.88889...");
+    let numbers = "one two three four five six seven eight nine ten three plus four equals";
+    rig.fake.world().live.text = numbers.into();
+    rig.fake.world().answer = "3+4=".into();
+    rig.assert_pasted(
+        &rig.dictate(),
+        " One two three four five six seven eight nine ten three plus four equals",
+    );
+    let prose = "please keep the rest of the words in this message about three plus four equals";
+    rig.fake.world().live.text = prose.into();
+    rig.fake.world().answer = "3+4=".into();
+    rig.assert_pasted(
+        &rig.dictate(),
+        " Please keep the rest of the words in this message about three plus four equals",
+    );
+}
+
+#[test]
+fn paste_last_recovers_solved_text_after_math_is_disabled() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().selection = "teh total is 4+5=".into();
+    rig.fake.world().answer = "The total is 4+5=".into();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "The total is 4+5=9");
+    let id = history_of(&rig)[0].id;
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = false;
+    rig.engine.set_settings(settings).unwrap();
+    let rig = Rig::start(rig.dir);
+    rig.fake.world().newest = Some(Ok((id, "The total is 4+5=".into())));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "The total is 4+5=9");
+}
+
+#[tokio::test]
+async fn math_on_retry_preserves_raw_speech_and_never_pastes() {
+    let rig = Rig::new();
+    rig.fake.world().samples = Some(vec![0.25; 12_500]);
+    rig.fake.world().live.text = "two times three equals".into();
+    rig.fake.world().answer = "2*3=".into();
+    rig.assert_pasted(&rig.dictate(), "2*3=");
+    let id = history_of(&rig)[0].id;
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    for mode in [RetryMode::Polish, RetryMode::Full] {
+        rig.engine.retry_recording(id, mode).await.unwrap();
+        let items = history_of(&rig);
+        assert_eq!(items[0].original.as_deref(), Some("two times three equals"));
+        assert_eq!(items[0].text, "2 * 3=6");
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn local_math_outranks_an_older_cloud_result() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "old result".into())));
+    rig.fake.world().selection = "3+4=".into();
+    rig.press(Action::SolveMath);
+    assert!(matches!(rig.finish(), UiEvent::Done { run_id: None, .. }));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "3+4=7");
 }

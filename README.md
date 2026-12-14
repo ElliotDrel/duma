@@ -4,7 +4,7 @@ Open-source voice typing for Mac and Windows. Hold a key, speak, release: polish
 
 **Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. See [backend setup](supabase/README.md).
 
-Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. Duma’s backend receives the transcript or selected text and context, calls OpenAI and saves the result. **Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
+Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. Duma’s backend receives the transcript or spell-check selection and context, calls OpenAI and saves the result. **Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [v1 architecture](docs/architecture.md) for data handling and failure cases.
 
 ## Install
 
@@ -44,6 +44,14 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
 Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+
+## Math mode
+
+On an existing install, set **Settings → Shortcuts → Solve math selection** first. On a fresh Mac install, select text and press **⌘⌥M** to solve unfinished equations locally, even when signed out. **Solve math selection** leaves spelling and surrounding text alone. It spaces multiplication signs in equations it solves. For example, `teh total is 3*4=` becomes `teh total is 3 * 4=12`. If nothing can be solved, Duma skips the paste. Rebind it in **Settings → Shortcuts** if you use that shortcut in Wispr Flow or for Minimize All Windows.
+
+Under **Settings → Preferences**, enable **Math mode for voice typing** or **Math mode for spell check** independently. Both start off. The usual AI cleanup runs first. Voice typing asks for spoken equations as symbols. Duma calculates locally as the last step, leaving raw transcripts intact. Local History keeps the solved result. The cloud saves the AI output before calculation, so **Paste last** on another device may return the unfinished equation.
+
+Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End arithmetic with `=`. Separate equations with prose, a semicolon or a new line. A single linear unknown can be a letter or a short uppercase name, as in `3250=1400+(CS+1140) -> CS=710`. Use explicit multiplication. Duma mirrors thousands separators, includes simplified fractions for non-integer division, rounds to five decimal places and marks repeating decimals with `...`.
 
 ## Develop
 

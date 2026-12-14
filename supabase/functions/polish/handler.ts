@@ -14,6 +14,7 @@ const limits = { app_name: 200, window_title: 300, before_cursor: 600 };
 
 function isContext(value: unknown): value is PromptContext {
   return isObject(value) &&
+    (value.math_mode === undefined || typeof value.math_mode === "boolean") &&
     Object.entries(limits).every(([field, limit]) =>
       value[field] === undefined ||
       (typeof value[field] === "string" && [...value[field]].length <= limit)

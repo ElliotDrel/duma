@@ -10,6 +10,7 @@ pub mod config;
 pub mod engine;
 pub mod history;
 pub mod log;
+mod math;
 pub mod paths;
 mod secrets;
 pub mod settings;

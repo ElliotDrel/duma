@@ -79,7 +79,9 @@ fn read_selection(
     let (source, text) = if private {
         (
             None,
-            Err(anyhow!("Spell check is unavailable in excluded apps.")),
+            Err(anyhow!(
+                "Selection shortcuts are unavailable in excluded apps."
+            )),
         )
     } else if focus.info.is_secure {
         (None, Err(anyhow!("Cannot check a password field.")))
@@ -192,9 +194,13 @@ impl<P: Ports> Job<P> {
                         .as_deref()
                         .map(|value| text::context_around(value, target.state.selection, 1).0);
                     text = text::join_with_before(before.as_deref(), &text);
+                    text = self.finish_dictation(text);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
-                let original = matches!(action, Action::Dictate | Action::SpellCheck);
+                let original = matches!(
+                    action,
+                    Action::Dictate | Action::SpellCheck | Action::SolveMath
+                );
                 if original {
                     last.result = Some((self.id, text.clone()));
                     if action == Action::Dictate {
@@ -235,6 +241,9 @@ impl<P: Ports> Job<P> {
         });
         self.log(action, &outcome);
         match (outcome, &self.audio) {
+            (Outcome::Unchanged, _) if action == Action::SolveMath => {
+                UiEvent::message(Level::Info, "No unfinished equations found.")
+            }
             (Outcome::Unchanged, _) => {
                 UiEvent::message(Level::Info, "Spell check: no changes needed.")
             }
@@ -309,19 +318,20 @@ impl<P: Ports> Job<P> {
         match newest {
             Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
                 let mut text = run.text;
+                // The server saves polish before local math and cursor spacing.
+                let local = history::recent(&self.snapshot.paths)
+                    .ok()
+                    .and_then(|items| {
+                        items
+                            .into_iter()
+                            .find(|i| i.id == run.id && !i.text.is_empty())
+                    });
+                if let Some(item) = &local {
+                    text.clone_from(&item.text);
+                }
                 if let Some(mut transcript) = run.transcript {
-                    // A matching local run preserves exact spacing omitted by the server.
-                    if let Some(item) =
-                        history::recent(&self.snapshot.paths)
-                            .ok()
-                            .and_then(|items| {
-                                items
-                                    .into_iter()
-                                    .find(|i| i.id == run.id && i.action == "dictate")
-                            })
-                    {
+                    if let Some(item) = local {
                         transcript = item.original.unwrap_or(transcript);
-                        text = item.text;
                     }
                     last.dictation = Some((run.id, transcript));
                 }
@@ -364,9 +374,11 @@ impl<P: Ports> Job<P> {
         release: watch::Receiver<Recording>,
         last: &tokio::sync::Mutex<Last>,
     ) -> Result<Ready> {
-        self.require_sign_in()?;
-        if action == Action::SpellCheck {
-            return self.spell().await;
+        if action != Action::SolveMath {
+            self.require_sign_in()?;
+        }
+        if matches!(action, Action::SolveMath | Action::SpellCheck) {
+            return self.selection(action).await;
         }
         if matches!(action, Action::PasteLast | Action::PasteRaw) {
             self.stage = Stage::LastResult;
@@ -385,7 +397,7 @@ impl<P: Ports> Job<P> {
         self.dictate(release).await
     }
 
-    async fn spell(&mut self) -> Result<Ready> {
+    async fn selection(&mut self, action: Action) -> Result<Ready> {
         self.stage = Stage::Selection;
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
@@ -403,14 +415,31 @@ impl<P: Ports> Job<P> {
         ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
             source.chars().count() <= 20_000,
-            "That selection is too long to spell check."
+            "That selection is too long to {}.",
+            if action == Action::SolveMath {
+                "solve"
+            } else {
+                "spell check"
+            }
         );
+        if action == Action::SolveMath {
+            let output = crate::math::solve(&source);
+            self.evidence.insert("selection".into(), json!(source));
+            return Ok(if output == source {
+                Ready::Unchanged
+            } else {
+                Ready::Paste(output)
+            });
+        }
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let output = result?;
+        let mut output = result?;
+        if self.snapshot.settings.math_spell_check {
+            output = crate::math::solve(&output);
+        }
         if output == source {
             return Ok(Ready::Unchanged);
         }
@@ -543,23 +572,60 @@ impl<P: Ports> Job<P> {
         Ok(spoken.to_owned())
     }
 
+    fn guard(&self, spoken: &str, output: &str) -> Result<(), String> {
+        if self.snapshot.settings.math_dictation && output.contains('=') {
+            // A spoken operator or parenthesis becomes punctuation, which the guard
+            // would otherwise count as dropped speech. Only adjust the guard's copy.
+            let symbols = output.replace(['+', '-', '*', '/', '%', '=', '(', ')'], " 0 ");
+            // Magnitude words fold into digits. Keep each independent number in
+            // a list so a missing sequence still counts as dropped content.
+            let source = spoken
+                .split_whitespace()
+                .filter(|word| {
+                    !matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "hundred" | "thousand" | "million" | "billion" | "trillion"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            return text::dictation_guard(&source, &symbols);
+        }
+        text::dictation_guard(spoken, output)
+    }
+
+    fn finish_dictation(&self, text: String) -> String {
+        if self.snapshot.settings.math_dictation {
+            crate::math::solve(&text)
+        } else {
+            text
+        }
+    }
+
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
         // Short, punctuated speech is already usable. Don't let optional cleanup
         // hold it for several seconds. Longer passages keep the full cleanup window.
+        let spoken_equation = self.snapshot.settings.math_dictation
+            && (spoken.contains('=')
+                || spoken.split(|c: char| !c.is_alphabetic()).any(|word| {
+                    word.eq_ignore_ascii_case("equals") || word.eq_ignore_ascii_case("equal")
+                }));
         let polish = self.polish("dictate", spoken, focus, before_cursor);
-        let polished =
-            if spoken.ends_with(['.', '?', '!']) && spoken.split_whitespace().count() <= 20 {
-                tokio::time::timeout(Duration::from_millis(1200), polish)
-                    .await
-                    .inspect_err(|_| self.mark("polish_timeout"))
-                    .ok()
-                    .and_then(Result::ok)
-            } else {
-                polish.await.ok()
-            };
+        let polished = if !spoken_equation
+            && spoken.ends_with(['.', '?', '!'])
+            && spoken.split_whitespace().count() <= 20
+        {
+            tokio::time::timeout(Duration::from_millis(1200), polish)
+                .await
+                .inspect_err(|_| self.mark("polish_timeout"))
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            polish.await.ok()
+        };
         // The user already spoke. A failed or rejected polish still delivers their words.
         match polished {
-            Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
+            Some(cleaned) => match self.guard(spoken, &cleaned) {
                 Ok(()) => cleaned,
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
@@ -623,7 +689,7 @@ impl<P: Ports> Job<P> {
             // A manual retry should report failure rather than silently use local cleanup.
             let spoken = raw.trim();
             match self.polish("dictate", spoken, &focus, None).await {
-                Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
+                Ok(output_text) => match self.guard(spoken, &output_text) {
                     Ok(()) => Outcome::Retried { output_text },
                     Err(reason) => {
                         self.evidence.insert("guard_rejected".into(), json!(reason));
@@ -638,6 +704,12 @@ impl<P: Ports> Job<P> {
                     error: "AI polish failed. The original transcript is unchanged.".into(),
                 },
             }
+        };
+        let outcome = match outcome {
+            Outcome::Retried { output_text } => Outcome::Retried {
+                output_text: self.finish_dictation(output_text),
+            },
+            other => other,
         };
         self.log(Action::Dictate, &outcome);
         Ok(self.id)
@@ -711,6 +783,11 @@ impl<P: Ports> Job<P> {
         let mut context = json!({});
         if let Some(name) = clip(&focus.app.app_name, config::APP_NAME_CHARS) {
             context["app_name"] = json!(name);
+        }
+        if mode == "dictate" && self.snapshot.settings.math_dictation
+            || mode == "spellcheck" && self.snapshot.settings.math_spell_check
+        {
+            context["math_mode"] = json!(true);
         }
         if mode == "dictate" {
             if let Some(title) = clip(&focus.app.window_title, config::WINDOW_TITLE_CHARS) {

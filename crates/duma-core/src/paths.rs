@@ -72,6 +72,12 @@ impl Channel {
         Hotkeys {
             dictate: dictate.into(),
             spell_check: spell_check.into(),
+            solve_math: match self {
+                Self::Dev => "Ctrl+Alt+Shift+M",
+                Self::Prod if cfg!(target_os = "macos") => "Cmd+Alt+M",
+                Self::Prod => "Ctrl+Alt+M",
+            }
+            .into(),
             paste_last: paste_last.into(),
             paste_raw: paste_raw.into(),
             cancel: cancel.into(),
