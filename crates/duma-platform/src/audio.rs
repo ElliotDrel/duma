@@ -12,6 +12,11 @@ mod output;
 #[cfg(target_os = "macos")]
 pub use output::mute_output;
 
+// The stable Core Audio UID on this Mac. A Bluetooth output change can also
+// move the system input to the headset, switching it to call-quality audio.
+#[cfg(target_os = "macos")]
+const BUILT_IN: &str = "coreaudio:BuiltInMicrophoneDevice";
+
 /// 50 ms chunks: small enough that little audio is pending when the user releases the key.
 const CHUNK_MS: u32 = 50;
 
@@ -99,10 +104,23 @@ pub fn test_microphone(
 
 /// Lists selectable inputs without starting a recording.
 pub fn input_devices() -> Result<Vec<InputDevice>> {
-    Ok(handy_recorder::list_input_devices()?
+    let devices = handy_recorder::list_input_devices()?
         .into_iter()
         .map(InputDevice::from)
-        .collect())
+        .collect();
+    #[cfg(target_os = "macos")]
+    let devices = preferred_first(devices);
+    Ok(devices)
+}
+
+#[cfg(target_os = "macos")]
+fn preferred_first(mut inputs: Vec<InputDevice>) -> Vec<InputDevice> {
+    inputs.sort_by_key(|d| (d.id != BUILT_IN, !d.is_default));
+    // Settings uses this flag to show what automatic selection will use.
+    for (i, input) in inputs.iter_mut().enumerate() {
+        input.is_default = i == 0;
+    }
+    inputs
 }
 
 /// Receives each chunk of mono samples on the capture thread.
@@ -170,6 +188,8 @@ pub fn start(
     on_chunk: ChunkHandler,
 ) -> Result<Recording> {
     let started = Instant::now();
+    #[cfg(target_os = "macos")]
+    let device = Some(device.unwrap_or_else(|| BUILT_IN.to_owned()));
     let config = RecorderConfig {
         device,
         sample_rate: Some(sample_rate),
@@ -179,9 +199,39 @@ pub fn start(
         )?),
         take_headset: false,
     };
-    let recorder = Recorder::open_with_failure_handler(config, |error| {
-        log::error!("microphone failed: {error}");
+    let open = |config| {
+        Recorder::open_with_failure_handler(config, |error| {
+            log::error!("microphone failed: {error}");
+        })
+    };
+    // Don't enumerate every device on every key-down. Re-resolve only on
+    // failure, and never overwrite the user's saved ID when falling back.
+    #[cfg(target_os = "macos")]
+    let recorder = open(config.clone()).or_else(|mut error| {
+        if error.kind() == handy_recorder::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        let inputs = input_devices().unwrap_or_default();
+        for input in inputs {
+            if config.device.as_deref() == Some(&input.id) {
+                continue;
+            }
+            log::warn!("microphone open failed ({error}), trying {}", input.name);
+            match open(RecorderConfig {
+                device: Some(input.id),
+                ..config.clone()
+            }) {
+                Ok(recorder) => return Ok(recorder),
+                Err(e) => error = e,
+            }
+            if error.kind() == handy_recorder::ErrorKind::PermissionDenied {
+                break;
+            }
+        }
+        Err(error)
     })?;
+    #[cfg(not(target_os = "macos"))]
+    let recorder = open(config)?;
     let device_name = recorder.info().device.name.clone();
     let open_ms = crate::duration_ms(started.elapsed());
     recorder
@@ -201,11 +251,11 @@ pub fn start(
 
 impl Recording {
     /// Stops and returns every sample recorded.
-    pub fn stop(self) -> Result<(Vec<f32>, RecordingStats)> {
+    pub fn stop(&self) -> Result<(Vec<f32>, RecordingStats)> {
         let sample_rate = self.recorder.info().format.sample_rate;
         let stopped = self.recorder.stop()?;
         let stats = RecordingStats {
-            device_name: self.device_name,
+            device_name: self.device_name.clone(),
             sample_rate,
             open_ms: self.open_ms,
             first_audio_ms: stopped
@@ -223,6 +273,33 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::level;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn automatic_input_prefers_mac_then_default_then_any_available_device() {
+        use super::{BUILT_IN, InputDevice, preferred_first};
+        let mic = |id: &str, default| InputDevice {
+            id: id.into(),
+            name: String::new(),
+            is_default: default,
+        };
+        let inputs = preferred_first(vec![
+            mic("usb", false),
+            mic("beats", true),
+            mic(BUILT_IN, false),
+        ]);
+        assert_eq!(
+            inputs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            [BUILT_IN, "beats", "usb"]
+        );
+        assert!(inputs[0].is_default);
+        assert!(!inputs[1].is_default);
+        assert_eq!(
+            preferred_first(vec![mic("usb", false), mic("beats", true)])[0].id,
+            "beats"
+        );
+        assert!(preferred_first(vec![mic("usb", false)])[0].is_default);
+    }
 
     #[test]
     fn meter_requires_a_representable_pcm16_sample() {

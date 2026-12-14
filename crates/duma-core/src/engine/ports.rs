@@ -50,6 +50,10 @@ impl Ports for Native {
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
         let ui = std::sync::Arc::clone(&self.ui);
         ui(super::UiEvent::Working { label: "Starting" });
+        // Bracket input with mute. Opening or closing a Bluetooth mic can
+        // change which output device Core Audio exposes.
+        #[cfg(target_os = "macos")]
+        let mute = duma_platform::audio::mute_output();
         let recording = duma_platform::audio::start(
             device,
             transcribe::SAMPLE_RATE,
@@ -60,12 +64,11 @@ impl Ports for Native {
                 let _ = chunks.send(transcribe::pcm16(samples).collect());
             }),
         )?;
-        #[cfg(target_os = "macos")]
-        let mute = duma_platform::audio::mute_output();
         Ok(Box::new(move || {
             let stopped = recording.stop();
             #[cfg(target_os = "macos")]
             drop(mute);
+            drop(recording);
             let (samples, stats) = stopped?;
             Ok((samples, serde_json::to_value(stats)?))
         }))

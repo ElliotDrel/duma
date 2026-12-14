@@ -121,7 +121,8 @@ export function App() {
 
   const { microphone, capture, hotkeys } = settings;
   const [devices, permission] = inputs ?? [[], "unknown"];
-  const selected = devices.find((d) => microphone ? d.id === microphone : d.is_default);
+  const preferred = devices.find(d => d.id === microphone);
+  const selected = preferred ?? (mac || !microphone ? devices.find(d => d.is_default) : undefined);
   const denied = permission === "denied";
   const prompt = permission === "prompt";
   const micReady = !inputRetry && !denied && !prompt && !!selected && !micError;
@@ -138,8 +139,8 @@ export function App() {
             setHeard("");
             save({ ...settings, microphone: event.target.value || null });
           }}>
-          <option value="">System default</option>
-          {microphone && !selected && <option value={microphone}>Unavailable</option>}
+          <option value="">{mac ? "Automatic (built-in first)" : "System default"}</option>
+          {microphone && !preferred && <option value={microphone}>Preferred microphone disconnected</option>}
           {devices.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
         </select>
         {denied || prompt ? <button onClick={() => void api.requestMicrophone().then(list).catch(e => setMicError(String(e)))}>
@@ -165,7 +166,7 @@ export function App() {
       </div>
       {inputRetry}
       {testing && <meter aria-label="Sound level" value={level} max="100" />}
-      {!testing && micReady && <small role="status">{heard === selected.id ? "Sound detected" : permission === "granted" ? "Access granted" : "Selected"} · {selected.name}</small>}
+      {!testing && micReady && <small role="status">{heard === selected.id ? "Sound detected" : microphone && !preferred ? "Using fallback" : permission === "granted" ? "Access granted" : "Selected"} · {selected.name}</small>}
       {prompt && <small>Duma needs your microphone to hear dictation. The optional sound check stays on this device.</small>}
       {(micError || denied || (inputs && !prompt && !selected)) && <small className="error" role="alert">{micError || (denied ? "Turn on Duma in Microphone settings." : "Connect a microphone or choose another input.")}</small>}
     </div>
