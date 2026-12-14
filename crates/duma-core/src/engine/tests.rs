@@ -1367,12 +1367,10 @@ fn custom_shortcut_and_audio_preference_are_loaded() {
     let rig = Rig::start(dir);
     let keys = rig.engine.settings().unwrap().hotkeys;
     assert_eq!(keys.dictate, "Alt+D");
-    assert_eq!(keys.solve_math, "");
+    assert_eq!(keys.solve_math, Channel::current().hotkeys().solve_math);
     assert!(
-        !keys
-            .bindings(Mode::Idle)
-            .iter()
-            .any(|(name, _)| name == SOLVE_MATH)
+        keys.bindings(Mode::Idle)
+            .contains(&(SOLVE_MATH.into(), keys.solve_math.clone()))
     );
     assert_eq!(keys.paste_last, "Alt+V");
     assert_eq!(keys.paste_raw, Channel::current().hotkeys().paste_raw);
