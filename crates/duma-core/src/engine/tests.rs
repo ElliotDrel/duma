@@ -2442,3 +2442,43 @@ fn spoken_numbers_can_contract_without_dropping_prose() {
         " Please keep the rest of the words in this message about three plus four equals",
     );
 }
+
+#[test]
+fn paste_last_recovers_solved_text_after_math_is_disabled() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().selection = "teh total is 4+5=".into();
+    rig.fake.world().answer = "The total is 4+5=".into();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "The total is 4+5=9");
+    let id = history_of(&rig)[0].id;
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = false;
+    rig.engine.set_settings(settings).unwrap();
+    let rig = Rig::start(rig.dir);
+    rig.fake.world().newest = Some(Ok((id, "The total is 4+5=".into())));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "The total is 4+5=9");
+}
+
+#[tokio::test]
+async fn math_on_retry_preserves_raw_speech_and_never_pastes() {
+    let rig = Rig::new();
+    rig.fake.world().samples = Some(vec![0.25; 12_500]);
+    rig.fake.world().live.text = "two times three equals".into();
+    rig.fake.world().answer = "2*3=".into();
+    rig.assert_pasted(&rig.dictate(), "2*3=");
+    let id = history_of(&rig)[0].id;
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    for mode in [RetryMode::Polish, RetryMode::Full] {
+        rig.engine.retry_recording(id, mode).await.unwrap();
+        let items = history_of(&rig);
+        assert_eq!(items[0].original.as_deref(), Some("two times three equals"));
+        assert_eq!(items[0].text, "2 * 3=6");
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
