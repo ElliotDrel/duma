@@ -578,7 +578,10 @@ impl<P: Ports> Job<P> {
 
     fn guard(&self, spoken: &str, output: &str) -> Result<(), String> {
         if self.snapshot.settings.math_dictation && output.contains('=') {
-            return text::dictation_guard(&crate::math::compact_numbers(spoken), output);
+            // A spoken operator or parenthesis becomes punctuation, which the guard
+            // would otherwise count as dropped speech. Only adjust the guard's copy.
+            let symbols = output.replace(['+', '-', '*', '/', '%', '=', '(', ')'], " 0 ");
+            return text::dictation_guard(&crate::math::compact_numbers(spoken), &symbols);
         }
         text::dictation_guard(spoken, output)
     }
@@ -594,17 +597,24 @@ impl<P: Ports> Job<P> {
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
         // Short, punctuated speech is already usable. Don't let optional cleanup
         // hold it for several seconds. Longer passages keep the full cleanup window.
+        let spoken_equation = self.snapshot.settings.math_dictation
+            && (spoken.contains('=')
+                || spoken.split(|c: char| !c.is_alphabetic()).any(|word| {
+                    word.eq_ignore_ascii_case("equals") || word.eq_ignore_ascii_case("equal")
+                }));
         let polish = self.polish("dictate", spoken, focus, before_cursor);
-        let polished =
-            if spoken.ends_with(['.', '?', '!']) && spoken.split_whitespace().count() <= 20 {
-                tokio::time::timeout(Duration::from_millis(1200), polish)
-                    .await
-                    .inspect_err(|_| self.mark("polish_timeout"))
-                    .ok()
-                    .and_then(Result::ok)
-            } else {
-                polish.await.ok()
-            };
+        let polished = if !spoken_equation
+            && spoken.ends_with(['.', '?', '!'])
+            && spoken.split_whitespace().count() <= 20
+        {
+            tokio::time::timeout(Duration::from_millis(1200), polish)
+                .await
+                .inspect_err(|_| self.mark("polish_timeout"))
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            polish.await.ok()
+        };
         // The user already spoke. A failed or rejected polish still delivers their words.
         match polished {
             Some(cleaned) => match self.guard(spoken, &cleaned) {

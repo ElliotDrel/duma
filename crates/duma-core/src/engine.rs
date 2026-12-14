@@ -158,9 +158,11 @@ impl crate::settings::Hotkeys {
         let mut bindings = vec![
             (DICTATE.into(), self.dictate.clone()),
             (SPELL_CHECK.into(), self.spell_check.clone()),
-            (SOLVE_MATH.into(), self.solve_math.clone()),
             (PASTE_LAST.into(), self.paste_last.clone()),
         ];
+        if !self.solve_math.is_empty() {
+            bindings.push((SOLVE_MATH.into(), self.solve_math.clone()));
+        }
         if !self.paste_raw.is_empty() {
             bindings.push((PASTE_RAW.into(), self.paste_raw.clone()));
         }

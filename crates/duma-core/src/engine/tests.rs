@@ -1367,6 +1367,13 @@ fn custom_shortcut_and_audio_preference_are_loaded() {
     let rig = Rig::start(dir);
     let keys = rig.engine.settings().unwrap().hotkeys;
     assert_eq!(keys.dictate, "Alt+D");
+    assert_eq!(keys.solve_math, "");
+    assert!(
+        !keys
+            .bindings(Mode::Idle)
+            .iter()
+            .any(|(name, _)| name == SOLVE_MATH)
+    );
     assert_eq!(keys.paste_last, "Alt+V");
     assert_eq!(keys.paste_raw, Channel::current().hotkeys().paste_raw);
     assert!(
@@ -2097,8 +2104,8 @@ fn registered_shortcuts_round_trip_at_the_boundary() {
     let expected = [
         Action::Dictate,
         Action::SpellCheck,
-        Action::SolveMath,
         Action::PasteLast,
+        Action::SolveMath,
         Action::PasteRaw,
         Action::Cancel,
     ];
@@ -2434,6 +2441,11 @@ fn spoken_numbers_can_contract_without_dropping_prose() {
         w.answer = "1440000/120000=".into();
     }
     rig.assert_pasted(&rig.dictate(), "1440000/120000=12");
+    rig.fake.world().live.text =
+        "open paren 108 minus 92 close paren divided by open paren 6 times 3 close paren equals."
+            .into();
+    rig.fake.world().answer = "(108-92)/(6*3)=".into();
+    rig.assert_pasted(&rig.dictate(), " (108-92)/(6 * 3)=8/9=0.88889...");
     let prose = "please keep the rest of the words in this message about three plus four equals";
     rig.fake.world().live.text = prose.into();
     rig.fake.world().answer = "3+4=".into();

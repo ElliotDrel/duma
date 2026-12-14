@@ -15,6 +15,8 @@ pub struct Hotkeys {
     pub dictate: String,
     /// Replace the selected text with a spelling- and grammar-corrected version.
     pub spell_check: String,
+    /// Upgrades keep existing system and Wispr shortcuts until the user opts in.
+    #[serde(default)]
     pub solve_math: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
     pub paste_last: String,

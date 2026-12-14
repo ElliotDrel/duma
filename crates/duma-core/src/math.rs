@@ -36,7 +36,10 @@ pub(crate) fn solve(text: &str) -> String {
         let mut expr = span.trim();
         // List markers and isolated prose words are outside the equation.
         if let Some((prefix, rest)) = expr.split_once(char::is_whitespace)
-            && (matches!(prefix, "-" | "*")
+            && (matches!(prefix, "-" | "*" | "**")
+                || prefix
+                    .strip_suffix(')')
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(char::is_alphanumeric))
                 || (prefix.chars().all(char::is_alphabetic)
                     && rest
                         .trim_start()
@@ -201,6 +204,19 @@ impl<'a> Parser<'a> {
 }
 
 fn equation(expr: &str) -> Option<String> {
+    // An ISO date followed by a label is not a subtraction problem.
+    if let Some(date) = expr.strip_suffix('=').map(str::trim_end)
+        && date.len() == 10
+        && date.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 4 | 7) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+    {
+        return None;
+    }
     let mut parser = Parser {
         rest: expr,
         variable: None,
@@ -214,7 +230,12 @@ fn equation(expr: &str) -> Option<String> {
         && parser.variable.is_none()
         && expr.contains(['+', '-', '*', '/', '%'])
     {
-        return Some(render(&left.b, expr));
+        let gap = if expr.strip_suffix('=')?.ends_with(char::is_whitespace) {
+            " "
+        } else {
+            ""
+        };
+        return Some(format!("{gap}{}", render(&left.b, expr)));
     }
     let right = parser.sum()?;
     let name = parser.variable?;
@@ -249,17 +270,20 @@ fn render(n: &Number, expr: &str) -> String {
     if n.is_integer() {
         return whole(&n.to_integer().to_string());
     }
-    let mut out = if expr.contains('/') || expr.contains(char::is_alphabetic) {
-        format!(
-            "{}/{}=",
-            whole(&n.numer().to_string()),
-            whole(&n.denom().to_string())
-        )
-    } else {
-        String::new()
-    };
     let scale = Number::from_integer(100_000.into());
     let rounded = (n * scale).round().to_integer();
+    let mut out = String::new();
+    if expr.contains('/') || expr.contains(char::is_alphabetic) || rounded.is_zero() {
+        let fraction = format!(
+            "{}/{}",
+            whole(&n.numer().to_string()),
+            whole(&n.denom().to_string())
+        );
+        if expr.trim_end_matches('=').trim() != fraction {
+            out.push_str(&fraction);
+            out.push('=');
+        }
+    }
     if rounded.is_negative() {
         out.push('-');
     }
@@ -273,7 +297,7 @@ fn render(n: &Number, expr: &str) -> String {
             d /= factor;
         }
     }
-    let places = if d.is_one() {
+    let places = if d.is_one() && !rounded.is_zero() {
         decimal.trim_end_matches('0')
     } else {
         decimal
@@ -308,14 +332,18 @@ mod tests {
             ),
             (
                 "  1/2=, 1/6=\r\n-2 * 3=  ",
-                "  1/2=1/2=0.5, 1/6=1/6=0.16667...\r\n-2 * 3=-6  ",
+                "  1/2=0.5, 1/6=0.16667...\r\n-2 * 3=-6  ",
             ),
             ("0.1+0.2= and 20%*50=", "0.1+0.2=0.3 and 20% * 50=10"),
             ("x*3-1=2+x", "x * 3-1=2+x -> x=3/2=1.5"),
             ("a 2+2= and 3+4= I think", "a 2+2=4 and 3+4=7 I think"),
             ("- 2+2=\nHomework - 12/4=", "- 2+2=4\nHomework - 12/4=3"),
             ("x+5=2", "x+5=2 -> x=-3"),
-            ("1/128=", "1/128=1/128=0.00781"),
+            ("3 + 4 = and 5 - 3 =", "3 + 4 = 7 and 5 - 3 = 2"),
+            ("2/4=", "2/4=1/2=0.5"),
+            ("0.000001*1=", "0.000001 * 1=1/1000000=0.00000"),
+            ("1) 2+2=\na) 4-3=", "1) 2+2=4\na) 4-3=1"),
+            ("1/128=", "1/128=0.00781"),
         ] {
             assert_eq!(solve(source), expected, "{source}");
             assert_eq!(solve(expected), expected, "second pass over {expected}");
@@ -324,6 +352,7 @@ mod tests {
     #[test]
     fn ambiguous_or_unsupported() {
         for s in [
+            "2026-12-14 = Monday",
             "x=2",
             "x=-3",
             "let x = 1/2",
