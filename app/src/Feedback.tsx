@@ -15,6 +15,11 @@ function guard(id: string, dirty: boolean) {
   if (wasDirty !== isDirty) void invoke("feedback_pending", { pending: isDirty });
 }
 
+// Drafts whose row unmounted before a save succeeded. The row gives up its
+// close guard, since nothing on screen could clear it, and reopens the draft
+// when it mounts again.
+const orphans = new Map<string, Rating>();
+
 // One listener for the whole History list. A save in the other window can
 // update a displayed rating, but must never replace a note being written.
 const receive = new Map<string, (feedback: Rating) => void>();
@@ -30,13 +35,15 @@ type Props = {
 };
 
 export function Feedback({ id, initial, compact = false, onEditing }: Props) {
-  const [rating, setRating] = useState(initial);
-  const [editing, setEditing] = useState(false);
+  const orphan = orphans.get(id);
+  const [rating, setRating] = useState(orphan ?? initial);
+  const [editing, setEditing] = useState(!!orphan);
   const [prompt, setPrompt] = useState(false);
-  const [status, setStatus] = useState("Saved");
+  const [status, setStatus] = useState(orphan ? "Save failed" : "Saved");
   const [fileError, setFileError] = useState("");
   const [attaching, setAttaching] = useState(false);
-  const draft = useRef(initial);
+  const draft = useRef(orphan ?? initial);
+  const mounted = useRef(false);
   const saved = useRef(initial);
   const queued = useRef<Rating | null>(null);
   const writes = useRef<Promise<void> | null>(null);
@@ -62,7 +69,10 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     const write = () => api.feedback(id, next);
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
-      if (ok) saved.current = next;
+      if (ok) {
+        saved.current = next;
+        orphans.delete(id);
+      }
       if (queued.current !== next) return;
       queued.current = null;
       writes.current = null;
@@ -97,6 +107,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     setRating(saved.current);
     setStatus("Saved");
     setFileError("");
+    orphans.delete(id);
     guard(id, false);
     setPrompt(false);
     setEditing(false);
@@ -111,6 +122,31 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     } else if (compact) void done();
   });
   const backup = useEffectEvent(() => { void save(); });
+
+  // After unmount no editor can retry or discard, so hand the draft to
+  // `orphans` and drop the guard once the last save and upload have settled.
+  function release() {
+    if (mounted.current || uploading.current) return;
+    if (draft.current && draft.current !== saved.current) orphans.set(id, draft.current);
+    guard(id, false);
+  }
+  const adopt = useEffectEvent(() => {
+    if (!orphans.delete(id)) return;
+    guard(id, true);
+    onEditing?.(true);
+  });
+  const abandon = useEffectEvent(() => {
+    if (pending.has(id)) void Promise.resolve(save()).then(release);
+  });
+
+  useEffect(() => {
+    mounted.current = true;
+    adopt();
+    return () => {
+      mounted.current = false;
+      abandon();
+    };
+  }, [id]);
 
   useEffect(() => {
     receive.set(id, next => {
@@ -169,6 +205,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     }
     uploading.current = false;
     setAttaching(false);
+    if (!mounted.current) return release();
     guard(id, draft.current !== saved.current);
     textarea.current?.focus();
   }

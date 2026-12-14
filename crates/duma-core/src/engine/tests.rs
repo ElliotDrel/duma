@@ -51,6 +51,8 @@ struct World {
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
+    /// Holds the next polish request until the test fails it.
+    held_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<Error>)>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
@@ -87,7 +89,7 @@ impl Backend for Fake {
         body: Option<Value>,
     ) -> Result<Value, Error> {
         if path == "/functions/v1/polish" {
-            self.pause(Block::Model).await;
+            self.wait_for_model().await?;
         }
         if path == "/auth/v1/token?grant_type=refresh_token" {
             let wait = self.world().refresh_wait.take();
@@ -1309,6 +1311,32 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
 }
 
 #[test]
+fn an_overlapped_failure_is_reported_after_the_later_result() {
+    let rig = Rig::new();
+    let (entered, started) = mpsc::channel();
+    let (fail, failure) = oneshot::channel();
+    rig.fake.world().selection = "helo".into();
+    rig.fake.world().held_polish = Some((entered, failure));
+    rig.press(Action::SpellCheck);
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.finish(), UiEvent::Listening));
+    rig.release();
+    fail.send(Error::Offline).unwrap();
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Done {
+            run_id: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        rig.ui.recv_timeout(Duration::from_secs(8)).unwrap(),
+        UiEvent::Message { level: Level::Warning, text } if text.contains("Check History")
+    ));
+}
+
+#[test]
 fn status_reports_busy_only_while_a_run_is_active() {
     let rig = Rig::new();
     assert!(!rig.engine.status().unwrap().busy);
@@ -1523,6 +1551,16 @@ enum Block {
     Model,
 }
 impl Fake {
+    async fn wait_for_model(&self) -> Result<(), Error> {
+        self.pause(Block::Model).await;
+        let held = self.world().held_polish.take();
+        if let Some((entered, fail)) = held {
+            entered.send(()).unwrap();
+            return Err(fail.await.unwrap());
+        }
+        Ok(())
+    }
+
     async fn pause(&self, stage: Block) {
         let blocked = self.world().blocked.clone();
         if let Some((target, entered)) = blocked

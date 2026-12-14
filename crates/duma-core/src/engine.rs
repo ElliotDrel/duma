@@ -916,6 +916,19 @@ impl State {
         })
     }
 
+    fn reserve_when_idle(
+        &self,
+        activity: &Arc<RwLock<()>>,
+        since: Instant,
+        quiet: Duration,
+    ) -> Option<OwnedRwLockWriteGuard<()>> {
+        if self.shortcut_mode == ShortcutMode::Global && since.elapsed() >= quiet {
+            Arc::clone(activity).try_write_owned().ok()
+        } else {
+            None
+        }
+    }
+
     async fn run(
         mut self,
         mut rx: UnboundedReceiver<Event>,
@@ -930,16 +943,14 @@ impl State {
         let mut control: Option<(Instant, watch::Sender<Recording>)> = None;
         let mut previous = None;
         let mut disconnected = false;
+        // An overlapped job's failure is held until the queue drains.
+        let mut missed = false;
         let (visible, _) = watch::channel(uuid::Uuid::nil());
         let period = Duration::from_secs(1);
         let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let mode = if jobs.is_empty() {
-                Mode::Idle
-            } else {
-                Mode::Active
-            };
+            let mode = control.as_ref().map_or(Mode::Idle, |_| Mode::Active);
             let current = control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
             let deadline = current.and_then(|(at, state)| state.deadline(at));
             let event = tokio::select! {
@@ -954,12 +965,19 @@ impl State {
                         (self.ui)(if std::mem::take(&mut disconnected) {
                             UiEvent::message(Level::Error, "Keyboard shortcuts disconnected. Recording stopped.")
                         } else { done });
+                    } else {
+                        missed |= matches!(done, UiEvent::Message { level: Level::Warning | Level::Error, .. });
                     }
                     continue;
                 }
                 event = rx.recv() => match event { Some(event) => event, None => return },
                 _ = check_keys.tick(), if startup == Startup::Normal => {
                     disconnected |= self.check_listener(&mut ports, mode, control.as_ref());
+                    continue;
+                }
+                () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed && mode == Mode::Idle => {
+                    missed = false;
+                    (self.ui)(UiEvent::message(Level::Warning, "An earlier action had a problem. Check History for saved results."));
                     continue;
                 }
                 () = tokio::time::sleep_until(deadline.unwrap_or(quiet_since).into()), if deadline.is_some() => {
@@ -987,13 +1005,7 @@ impl State {
                 continue;
             }
             if let Event::ReserveRestart(quiet, reply) = event {
-                let reservation = if self.shortcut_mode == ShortcutMode::Global
-                    && quiet_since.elapsed() >= quiet
-                {
-                    Arc::clone(&activity).try_write_owned().ok()
-                } else {
-                    None
-                };
+                let reservation = self.reserve_when_idle(&activity, quiet_since, quiet);
                 let _ = reply.send(reservation);
                 continue;
             }
