@@ -28,7 +28,7 @@ use crate::{ClipboardSnapshot, FieldState, Focus, save_clipboard};
 const PUBLISH_SETTLE: Duration = Duration::from_millis(30);
 /// Longest wait for the paste to appear in a readable field before restoring anyway.
 const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Grace period when the field cannot be read.
+/// Grace period when the field cannot be read, or reads as something other than the expected replacement.
 const PASTE_GRACE: Duration = Duration::from_millis(400);
 const COPY_TIMEOUT: Duration = Duration::from_millis(400);
 const MODIFIER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -108,6 +108,33 @@ fn confirm_window(before: &str) -> Duration {
     } else {
         PASTE_CONFIRM_TIMEOUT
     }
+}
+
+// Editors that reformat a paste never match exactly, so a changed or unreadable field
+// only gets the grace period. An unchanged one may still be waiting for the paste.
+fn watch_paste(
+    before: Option<&str>,
+    expected: &str,
+    mut read: impl FnMut() -> Result<FieldState>,
+) -> (PasteOutcome, &'static str) {
+    let sent = Instant::now();
+    let deadline = sent + confirm_window(before.unwrap_or_default());
+    let mut observation = "timeout";
+    while Instant::now() < deadline {
+        sleep(Duration::from_millis(15));
+        match read() {
+            Ok(after) if after.text.as_deref() == Some(expected) => {
+                return (PasteOutcome::Confirmed, "exact_replacement");
+            }
+            Ok(after) if after.text.as_deref() != before => observation = "other_change",
+            Err(_) => observation = "read_failed",
+            _ => continue,
+        }
+        if sent.elapsed() >= PASTE_GRACE {
+            break;
+        }
+    }
+    (PasteOutcome::Unverified, observation)
 }
 
 fn same_selection(saved: &FieldState, current: &FieldState) -> bool {
@@ -224,22 +251,11 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
 
     let before = &target.state;
     if let (Some(field), Some(expected)) = (field, expected_replacement(before, text)) {
-        let deadline = Instant::now() + confirm_window(before.text.as_deref().unwrap_or_default());
-        report.observation = "timeout";
-        while Instant::now() < deadline {
-            sleep(Duration::from_millis(15));
-            match field.read() {
-                Ok(after) if after.text.as_deref() == Some(&expected) => {
-                    report.paste_outcome = PasteOutcome::Confirmed;
-                    report.observation = "exact_replacement";
-                    report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
-                    sleep(Duration::from_millis(60));
-                    break;
-                }
-                Ok(after) if after.text != before.text => report.observation = "other_change",
-                Err(_) => report.observation = "read_failed",
-                _ => {}
-            }
+        (report.paste_outcome, report.observation) =
+            watch_paste(before.text.as_deref(), &expected, || field.read());
+        if report.paste_outcome == PasteOutcome::Confirmed {
+            report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
+            sleep(Duration::from_millis(60));
         }
     } else {
         report.observation = "no_comparable_range";
@@ -351,6 +367,62 @@ mod tests {
         assert_eq!(confirm_window(""), PASTE_GRACE);
         assert_eq!(confirm_window("\u{a0}"), PASTE_GRACE);
         assert_eq!(confirm_window("text"), PASTE_CONFIRM_TIMEOUT);
+    }
+
+    fn field(text: &str) -> FieldState {
+        FieldState {
+            text: Some(text.into()),
+            ..FieldState::default()
+        }
+    }
+
+    fn timed_watch(
+        mut read: impl FnMut(Duration) -> Result<FieldState>,
+    ) -> (PasteOutcome, &'static str, Duration) {
+        let started = Instant::now();
+        let (outcome, observation) = watch_paste(Some("helo"), "hello", || read(started.elapsed()));
+        (outcome, observation, started.elapsed())
+    }
+
+    #[test]
+    fn a_changed_or_unreadable_field_is_only_watched_for_the_grace_period() {
+        for (read, expected) in [
+            (Ok(field("helo, typed")), "other_change"),
+            (Err(anyhow::anyhow!("gone")), "read_failed"),
+        ] {
+            let (outcome, observation, waited) = timed_watch(|_| match &read {
+                Ok(state) => Ok(state.clone()),
+                Err(error) => bail!("{error}"),
+            });
+            assert_eq!((outcome, observation), (PasteOutcome::Unverified, expected));
+            assert!(waited >= PASTE_GRACE && waited < PASTE_CONFIRM_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn an_exact_match_during_the_grace_period_still_confirms() {
+        let (outcome, observation, _) = timed_watch(|elapsed| {
+            Ok(field(if elapsed < PASTE_GRACE / 2 {
+                "other"
+            } else {
+                "hello"
+            }))
+        });
+        assert_eq!(
+            (outcome, observation),
+            (PasteOutcome::Confirmed, "exact_replacement")
+        );
+    }
+
+    #[test]
+    fn an_unchanged_field_keeps_the_full_window() {
+        // An early failed read must not shorten the wait once the field reads unchanged again.
+        let (outcome, _, waited) = timed_watch(|elapsed| {
+            ensure!(elapsed > PASTE_GRACE / 4, "busy");
+            Ok(field("helo"))
+        });
+        assert_eq!(outcome, PasteOutcome::Unverified);
+        assert!(waited >= PASTE_CONFIRM_TIMEOUT);
     }
 
     #[test]
