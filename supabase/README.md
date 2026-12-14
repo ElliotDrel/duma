@@ -5,14 +5,14 @@ A signed-in user can read their own `runs`, which is what paste last needs.
 
 ## Text storage
 
-The hosted version 2 functions use `store: false` and save run summaries in
-`runs`. Pushing desktop changes to `main` does not deploy these functions.
-The following behavior requires the `openai_calls` migration and redeploying
-both functions.
+Production uses the [`openai_calls` migration](migrations/20261214020044_openai_calls.sql)
+and version 3 of `polish` and `token`. Traces start at deployment. Earlier runs
+retain their summaries. Signed-in users can read only their own traces.
+Pushing desktop changes to `main` does not deploy these functions.
 
-In this checkout, `polish` saves the input and exact Responses request before calling OpenAI
+`polish` saves the input and exact Responses request before calling OpenAI
 with `store: true`. The final write records the run summary and every attempt
-in `openai_calls`, including timing, status, request ID and the complete successful
+in `openai_calls`, including timing, status, request and response IDs and the complete successful
 response with usage. Errors keep structured codes instead of messages that can
 echo credentials. The function retries a failed final database write once with
 the same call ID. A persistent outage can leave the initial request without
