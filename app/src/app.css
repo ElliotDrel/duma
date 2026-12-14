@@ -132,8 +132,8 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .timing { display: flex; flex-wrap: wrap; gap: 14px 20px; margin: 10px 0 0; padding: 12px; background: var(--panel); border-radius: 8px; }
 .timing dt { font-size: 12px; color: var(--muted); }
 .timing dd { font-size: 13px; font-variant-numeric: tabular-nums; margin: 3px 0 0; }
-.comparison .rewrite { display: block; width: fit-content; }
-.comparison del.rewrite + ins.rewrite { margin: 3px 0; }
+.comparison del.rewrite { display: block; width: fit-content; margin-bottom: 3px; }
+.comparison del.rewrite + ins.rewrite { margin-left: 0; }
 .result-footer { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; margin-top: 6px; }
 .result-footer small span { display: block; }
 .failed-run { font-size: 14px; line-height: 1.5; color: var(--muted); }
@@ -150,6 +150,10 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 @media (prefers-color-scheme: dark) {
   .comparison del { background: #542934; color: #ffb4b1; }
   .comparison ins { background: #143f33; color: #9ae7c6; }
+}
+.comparison .math { background: #f1e8ff; color: #6a2fb5; }
+@media (prefers-color-scheme: dark) {
+  .comparison .math { background: #3d2a5e; color: #d9c2ff; }
 }
 .meta span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta span:not(:empty) { padding-left: 10px; border-left: 1px solid var(--line); }

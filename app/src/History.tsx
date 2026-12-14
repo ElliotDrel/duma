@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { proseDiff } from "./proseDiff";
+import { markMath, proseDiff } from "./proseDiff";
 import { Feedback } from "./Feedback";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
@@ -76,7 +76,13 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const source = (raw || view === "original") && original != null;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
-  const parts = useMemo(() => changed ? proseDiff(original, final) : [], [changed, original, final]);
+  const parts = useMemo(() => {
+    if (!changed) return [];
+    const diff = proseDiff(original, final);
+    // Solve math is all Math Mode; other runs mark only the inserted answers.
+    return math ? diff.map(part => part.added || part.removed ? { ...part, math } : part)
+      : markMath(diff, item.math_ranges ?? []);
+  }, [changed, original, final, math, item.math_ranges]);
 
   useEffect(() => {
     const element = body.current;
@@ -105,7 +111,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
 
   function highlight(side: "before" | "after" | "both") {
     return parts.map((part, i) => {
-      const style = part.rewrite && side === "both" ? "rewrite" : undefined;
+      const style = [part.rewrite && side === "both" && "rewrite", part.math && "math"].filter(Boolean).join(" ") || undefined;
       if (part.removed) return side === "after" ? null : <del key={i} className={style}>{part.value}</del>;
       if (part.added) return side === "before" ? null : <ins key={i} className={style}>{part.value}</ins>;
       return part.value;

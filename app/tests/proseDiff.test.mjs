@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { proseDiff } from "../src/proseDiff.ts";
+import { markMath, proseDiff } from "../src/proseDiff.ts";
 
 function compare(before, after) {
   const parts = proseDiff(before, after);
@@ -34,4 +34,24 @@ test("whitespace, punctuation, Unicode, new lines and large rewrites remain loss
   compare("x ".repeat(10000), "y ".repeat(10000));
   compare("", "New.");
   compare("Gone.", "");
+});
+
+test("Math Mode answers are marked inside larger additions", () => {
+  const before = "Total is two plus two and teh rest.";
+  const after = "Total is 2 + 2 = 4 and the rest.";
+  const start = after.indexOf("4");
+  const parts = markMath(compare(before, after), [[start, start + 1]]);
+  assert.equal(parts.filter(p => !p.removed).map(p => p.value).join(""), after);
+  assert.deepEqual(parts.filter(p => p.math).map(p => p.value), ["4"]);
+  assert.ok(parts.some(p => p.added && !p.math));
+  assert.ok(parts.every(p => !p.math || p.added));
+});
+
+test("Math ranges use UTF-16 offsets and ignore unchanged text", () => {
+  const before = "😀 x² is";
+  const after = "😀 x² is 4";
+  const start = after.indexOf("4");
+  const parts = markMath(compare(before, after), [[0, 3], [start, start + 1]]);
+  assert.deepEqual(parts.filter(p => p.math).map(p => p.value), ["4"]);
+  assert.deepEqual(markMath(parts, []), parts);
 });

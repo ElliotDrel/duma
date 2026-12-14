@@ -2411,6 +2411,15 @@ fn math_runs_only_on_the_enabled_final_output() {
         rig.press(Action::SpellCheck);
         rig.assert_pasted(&rig.finish(), expected(spell));
         rig.assert_pasted(&rig.dictate(), &format!(" {}", expected(dictate)));
+        let items = history_of(&rig);
+        assert_eq!(
+            items[0].math_ranges,
+            if dictate { vec![(19, 20)] } else { vec![] }
+        );
+        assert_eq!(
+            items[1].math_ranges,
+            if spell { vec![(18, 19)] } else { vec![] }
+        );
         let w = rig.fake.world();
         assert_eq!(
             w.requests[0]["context"]["math_mode"]

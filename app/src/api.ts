@@ -21,6 +21,7 @@ export type HistoryItem = {
   duration_ms: number;
   timings: [string, number][];
   has_audio: boolean;
+  math_ranges?: [number, number][];
 };
 
 export type Settings = {

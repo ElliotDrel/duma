@@ -12,12 +12,16 @@ static SPAN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("math span")
 });
 
-pub(crate) fn solve(text: &str) -> String {
+/// Answer ranges are half-open UTF-16 offsets into the final text for History.
+pub(crate) fn solve(text: &str) -> (String, Vec<(usize, usize)>) {
     if !text.contains('=') {
-        return text.to_owned();
+        return (text.to_owned(), Vec::new());
     }
-    SPAN.replace_all(text, |caps: &regex::Captures<'_>| {
-        let m = caps.get(0).expect("full match");
+    let mut output = String::with_capacity(text.len());
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    let mut offset = 0;
+    for m in SPAN.find_iter(text) {
         let span = m.as_str();
         let mut expr = span.trim();
         // List markers and isolated prose words are outside the equation.
@@ -43,7 +47,7 @@ pub(crate) fn solve(text: &str) -> String {
             expr = head.trim_end();
         }
         if !expr.contains('=') || expr.len() > 256 {
-            return span.to_owned();
+            continue;
         }
         let end = m.start() + span.trim_end().len() - trailing;
         let start = end - expr.len();
@@ -54,23 +58,27 @@ pub(crate) fn solve(text: &str) -> String {
             || after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             || after.trim_start().starts_with("->")
         {
-            return span.to_owned();
+            continue;
         }
         let Some(answer) = equation(expr) else {
-            return span.to_owned();
+            continue;
         };
         let spaced = expr
             .split('*')
             .map(str::trim)
             .collect::<Vec<_>>()
             .join(" * ");
-        format!(
-            "{}{spaced}{answer}{}",
-            &text[m.start()..start],
-            &text[end..m.end()]
-        )
-    })
-    .into_owned()
+        output.push_str(&text[cursor..start]);
+        output.push_str(&spaced);
+        offset += text[cursor..start].encode_utf16().count() + spaced.encode_utf16().count();
+        let answer_end = offset + answer.encode_utf16().count();
+        ranges.push((offset, answer_end));
+        output.push_str(&answer);
+        offset = answer_end;
+        cursor = end;
+    }
+    output.push_str(&text[cursor..]);
+    (output, ranges)
 }
 
 // A linear expression is a*x + b. Reject nonlinear operations at the point of use.
@@ -301,7 +309,21 @@ fn render(n: &Number, expr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::solve;
+    fn solve(text: &str) -> String {
+        super::solve(text).0
+    }
+
+    #[test]
+    fn history_offsets_include_emoji_and_spacing_but_highlight_only_answers() {
+        let (text, ranges) = super::solve("📝 2*3= and 1/2=");
+        let units = text.encode_utf16().collect::<Vec<_>>();
+        let answers = ranges
+            .into_iter()
+            .map(|(start, end)| String::from_utf16(&units[start..end]).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(answers, ["6", "0.5"]);
+    }
+
     #[test]
     fn examples() {
         for (source, expected) in [

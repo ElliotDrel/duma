@@ -423,7 +423,7 @@ impl<P: Ports> Job<P> {
             }
         );
         if action == Action::SolveMath {
-            let output = crate::math::solve(&source);
+            let output = self.solve_math(&source);
             self.evidence.insert("selection".into(), json!(source));
             return Ok(if output == source {
                 Ready::Unchanged
@@ -438,7 +438,7 @@ impl<P: Ports> Job<P> {
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
         if self.snapshot.settings.math_spell_check {
-            output = crate::math::solve(&output);
+            output = self.solve_math(&output);
         }
         if output == source {
             return Ok(Ready::Unchanged);
@@ -594,9 +594,17 @@ impl<P: Ports> Job<P> {
         text::dictation_guard(spoken, output)
     }
 
-    fn finish_dictation(&self, text: String) -> String {
+    fn solve_math(&mut self, text: &str) -> String {
+        let (solved, ranges) = crate::math::solve(text);
+        if !ranges.is_empty() {
+            self.evidence.insert("math_ranges".into(), json!(ranges));
+        }
+        solved
+    }
+
+    fn finish_dictation(&mut self, text: String) -> String {
         if self.snapshot.settings.math_dictation {
-            crate::math::solve(&text)
+            self.solve_math(&text)
         } else {
             text
         }
@@ -707,7 +715,7 @@ impl<P: Ports> Job<P> {
         };
         let outcome = match outcome {
             Outcome::Retried { output_text } => Outcome::Retried {
-                output_text: self.finish_dictation(output_text),
+                output_text: self.finish_dictation(output_text.trim().to_owned()),
             },
             other => other,
         };
