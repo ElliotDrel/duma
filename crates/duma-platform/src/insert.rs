@@ -59,13 +59,15 @@ pub enum PasteOutcome {
 /// Timing, clipboard restoration and field observations from a paste attempt.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct InsertReport {
-    /// Insertion method used.
+    /// Insertion method used: `accessibility` or `clipboard_paste`.
     pub method: &'static str,
     /// Whether the field's text was observed to change.
     pub paste_outcome: PasteOutcome,
     pub observation: &'static str,
     /// Time spent waiting for another Duma clipboard operation to finish.
     pub clipboard_wait_ms: u64,
+    /// Time spent replacing the selection through Accessibility and reading it back, if set.
+    pub accessibility_ms: Option<u64>,
     /// Time spent waiting for modifier keys to be released.
     pub modifier_wait_ms: u64,
     /// Time spent saving the previous clipboard contents.
@@ -157,6 +159,40 @@ fn watch_paste(
         }
     }
     (PasteOutcome::Unverified, observation)
+}
+
+/// A native Mac text control applies an Accessibility replacement before replying. A field
+/// that still reads unchanged after this window ignored it, so Duma pastes instead.
+#[cfg(target_os = "macos")]
+const DIRECT_APPLY_WINDOW: Duration = Duration::from_millis(50);
+
+/// Reads back a replacement set through Accessibility. Any other change, or an unreadable
+/// field, might hide the text, so it ends the delivery without a paste.
+#[cfg(target_os = "macos")]
+fn applied_directly(
+    before: Option<&str>,
+    expected: &Expected,
+    mut read: impl FnMut() -> Result<FieldState>,
+) -> Option<(PasteOutcome, &'static str)> {
+    let deadline = Instant::now() + DIRECT_APPLY_WINDOW;
+    loop {
+        match read() {
+            Ok(after)
+                if after
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| expected.matches(text)) =>
+            {
+                return Some((PasteOutcome::Confirmed, "exact_replacement"));
+            }
+            Ok(after) if after.text.as_deref() != before => {
+                return Some((PasteOutcome::Unverified, "other_change"));
+            }
+            Err(_) => return Some((PasteOutcome::Unverified, "read_failed")),
+            Ok(_) if Instant::now() >= deadline => return None,
+            Ok(_) => sleep(Duration::from_millis(1)),
+        }
+    }
 }
 
 fn same_selection(saved: &FieldState, current: &FieldState) -> bool {
@@ -268,7 +304,8 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<Expected> {
     (!values.is_empty()).then_some(Expected(values))
 }
 
-/// Send once and only confirm an exact replacement of the last observed selection.
+/// Replace the selection once, through Accessibility in a native Mac text field or with
+/// Paste elsewhere, and only confirm an exact replacement of the last observed selection.
 pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<InsertReport> {
     let started = Instant::now();
     let _guard = CLIPBOARD
@@ -278,11 +315,43 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
     let mut report = InsertReport {
         method: "clipboard_paste",
         clipboard_wait_ms,
-        modifier_wait_ms: wait_modifiers()?,
         ..Default::default()
     };
-
     let field = target.field.as_ref();
+    let before = &target.state;
+    let expected = expected_replacement(before, text);
+
+    // Paste last and Paste raw promise to leave the text on the clipboard, so they always paste.
+    #[cfg(target_os = "macos")]
+    let ignored = match (field, &expected, after) {
+        (Some(field), Some(expected), ClipboardAfter::Restore)
+            if !crate::is_terminal(&target.app) =>
+        {
+            let step = Instant::now();
+            // A worker failure leaves the field untouched, so paste instead.
+            let set = field.replace_selection(text).unwrap_or(false);
+            let sent_ms = crate::duration_ms(started.elapsed());
+            let applied =
+                set.then(|| applied_directly(before.text.as_deref(), expected, || field.read()));
+            report.accessibility_ms = set.then(|| crate::duration_ms(step.elapsed()));
+            if let Some(Some((outcome, observation))) = applied {
+                report.method = "accessibility";
+                report.paste_sent_ms = sent_ms;
+                (report.paste_outcome, report.observation) = (outcome, observation);
+                if outcome == PasteOutcome::Confirmed {
+                    report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
+                }
+                report.total_ms = crate::duration_ms(started.elapsed());
+                return Ok(report);
+            }
+            set
+        }
+        _ => false,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ignored = false;
+
+    report.modifier_wait_ms = wait_modifiers()?;
     let step = Instant::now();
     let backup = save_clipboard()?;
     report.backup_ms = crate::duration_ms(step.elapsed());
@@ -299,6 +368,13 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
         );
+        // A toolkit that applies the ignored replacement late must not also get the paste.
+        if ignored && let Some(field) = field {
+            ensure!(
+                field.read().ok().map(|state| state.text) == Some(before.text.clone()),
+                "The field changed before Paste. Check it before trying again."
+            );
+        }
         native::send_shortcut(Shortcut::Paste)?;
         Ok(())
     };
@@ -315,10 +391,9 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
     report.send_shortcut_ms = crate::duration_ms(step.elapsed());
     report.paste_sent_ms = crate::duration_ms(started.elapsed());
 
-    let before = &target.state;
-    if let (Some(field), Some(expected)) = (field, expected_replacement(before, text)) {
+    if let (Some(field), Some(expected)) = (field, &expected) {
         (report.paste_outcome, report.observation) =
-            watch_paste(before.text.as_deref(), &expected, || field.read());
+            watch_paste(before.text.as_deref(), expected, || field.read());
         if report.paste_outcome == PasteOutcome::Confirmed {
             report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
             sleep(Duration::from_millis(60));
@@ -533,6 +608,44 @@ mod tests {
         });
         assert_eq!(outcome, PasteOutcome::Unverified);
         assert!(waited >= PASTE_CONFIRM_TIMEOUT);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_direct_replacement_pastes_only_when_the_field_never_changed() {
+        let expected = Expected(vec!["hello".into()]);
+        let direct = |mut read: Box<dyn FnMut(Duration) -> Result<FieldState>>| {
+            let started = Instant::now();
+            let result = applied_directly(Some("helo"), &expected, || read(started.elapsed()));
+            (result, started.elapsed())
+        };
+        let (result, waited) = direct(Box::new(|_| Ok(field("hello"))));
+        assert_eq!(result, Some((PasteOutcome::Confirmed, "exact_replacement")));
+        assert!(waited < DIRECT_APPLY_WINDOW);
+        // A late native apply still confirms; an unchanged field falls back to Paste.
+        let late = |elapsed| {
+            Ok(field(if elapsed < DIRECT_APPLY_WINDOW / 2 {
+                "helo"
+            } else {
+                "hello"
+            }))
+        };
+        assert_eq!(
+            direct(Box::new(late)).0,
+            Some((PasteOutcome::Confirmed, "exact_replacement"))
+        );
+        let (result, waited) = direct(Box::new(|_| Ok(field("helo"))));
+        assert_eq!(result, None);
+        assert!(waited >= DIRECT_APPLY_WINDOW);
+        // Never paste over a field that changed some other way or can't be read.
+        assert_eq!(
+            direct(Box::new(|_| Ok(field("helo!")))).0,
+            Some((PasteOutcome::Unverified, "other_change"))
+        );
+        assert_eq!(
+            direct(Box::new(|_| bail!("gone"))).0,
+            Some((PasteOutcome::Unverified, "read_failed"))
+        );
     }
 
     #[test]

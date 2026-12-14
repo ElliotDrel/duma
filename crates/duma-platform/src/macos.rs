@@ -12,8 +12,9 @@ use accessibility_sys::{
     AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID,
     AXValueGetValue, kAXErrorCannotComplete, kAXErrorSuccess, kAXFocusedUIElementAttribute,
     kAXFocusedWindowAttribute, kAXRoleAttribute, kAXSecureTextFieldSubrole,
-    kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute, kAXSubroleAttribute,
-    kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute, kAXValueTypeCFRange,
+    kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute, kAXSubroleAttribute, kAXTextAreaRole,
+    kAXTextFieldRole, kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute,
+    kAXValueTypeCFRange,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::base::{CFEqual, CFGetTypeID, CFRelease, CFTypeRef, TCFType};
@@ -42,6 +43,8 @@ const KEY_C: u16 = 8;
 const KEY_V: u16 = 9;
 /// AX calls into a hung app otherwise block for up to six seconds.
 const AX_TIMEOUT_SECONDS: f32 = 0.5;
+/// Safari and Chromium web text has text markers. Native text controls don't support them.
+const WEB_TEXT_MARKER: &str = "AXStartTextMarker";
 /// Markers that tell clipboard managers to ignore Duma's temporary text (nspasteboard.org).
 const TRANSIENT_TYPES: [&str; 2] = [
     "org.nspasteboard.TransientType",
@@ -212,6 +215,11 @@ impl Element {
     }
 }
 
+fn release(value: CFTypeRef) {
+    // SAFETY: Callers pass an owned reference returned by a Copy function.
+    unsafe { CFRelease(value) };
+}
+
 #[repr(C)]
 struct CFRangeRaw {
     location: isize,
@@ -300,6 +308,13 @@ impl FieldHandle {
     /// Whether this element still has keyboard focus.
     pub fn is_focused(&self) -> Result<bool> {
         self.with_element(Element::is_focused)
+    }
+
+    /// Replaces the selection through Accessibility in a native text control.
+    /// Returns false, having changed nothing, for any other element.
+    pub(crate) fn replace_selection(&self, text: &str) -> Result<bool> {
+        let text = text.to_owned();
+        self.with_element(move |element| Ok(element.replace_selection(&text)))
     }
 }
 
@@ -467,6 +482,23 @@ impl Element {
             })
         };
         read().map_err(|_| anyhow!("the app is not responding to accessibility requests"))
+    }
+
+    /// Native Mac text controls apply this setter before replying. Safari and Chromium web
+    /// fields report it as settable and accept it, then leave the text unchanged.
+    fn replace_selection(&self, text: &str) -> bool {
+        let native_text = || -> Result<bool, Unresponsive> {
+            let role = self.string(kAXRoleAttribute)?.unwrap_or_default();
+            if ![kAXTextFieldRole, kAXTextAreaRole].contains(&role.as_str())
+                || self.string(kAXSubroleAttribute)?.as_deref() == Some(kAXSecureTextFieldSubrole)
+            {
+                return Ok(false);
+            }
+            Ok(self.copy(WEB_TEXT_MARKER)?.map(release).is_none())
+        };
+        !secure_input_active()
+            && native_text().unwrap_or(false)
+            && self.set(kAXSelectedTextAttribute, &CFString::new(text))
     }
 
     fn is_focused(&self) -> Result<bool> {
