@@ -423,7 +423,7 @@ impl<P: Ports> Job<P> {
             }
         );
         if action == Action::SolveMath {
-            let output = self.solve_math(&source);
+            let output = crate::math::solve_selection(&source);
             self.evidence.insert("selection".into(), json!(source));
             return Ok(if output == source {
                 Ready::Unchanged

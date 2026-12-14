@@ -2519,3 +2519,24 @@ fn local_math_outranks_an_older_cloud_result() {
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "3+4=7");
 }
+
+#[test]
+fn bare_arithmetic_requires_the_selection_shortcut() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    let input = "52,000 + 46,000";
+    {
+        let mut w = rig.fake.world();
+        w.selection = input.into();
+        w.live.text = input.into();
+        w.answer = input.into();
+    }
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    rig.press(Action::SolveMath);
+    rig.assert_pasted(&rig.finish(), "52,000 + 46,000 = 98,000");
+    rig.assert_pasted(&rig.dictate(), " 52,000 + 46,000");
+}

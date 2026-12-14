@@ -51,7 +51,7 @@ On Mac, select text and press **⌘⌥M** by default to solve unfinished equatio
 
 Under **Settings → Preferences**, enable **Math mode for voice typing** or **Math mode for spell check** independently. Both start off. The usual AI cleanup runs first. Voice typing asks for spoken equations as symbols. Duma calculates locally as the last step, leaving raw transcripts intact. History highlights Math Mode answers in purple and keeps the solved result locally. The cloud saves the AI output before calculation, so **Paste last** on another device may return the unfinished equation.
 
-Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End arithmetic with `=`. Separate equations with prose, a semicolon or a new line. A single linear unknown can be a letter or a short uppercase name, as in `3250=1400+(CS+1140) -> CS=710`. Use explicit multiplication. Duma mirrors thousands separators, includes simplified fractions for non-integer division, rounds to five decimal places and marks repeating decimals with `...`.
+Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End arithmetic with `=` in prose, voice typing and spell check. Only **Solve math selection** can infer it when the whole selection is a calculation, for example `52,000 + 46,000` becomes `52,000 + 46,000 = 98,000`. Separate equations with prose, a semicolon or a new line. A single linear unknown can be a letter or a short uppercase name, as in `3250=1400+(CS+1140) -> CS=710`. Use explicit multiplication. Duma mirrors thousands separators, includes simplified fractions for non-integer division, rounds to five decimal places and marks repeating decimals with `...`.
 
 ## Develop
 

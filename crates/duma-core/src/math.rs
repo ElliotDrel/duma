@@ -12,6 +12,45 @@ static SPAN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("math span")
 });
 
+/// Only an explicit selection gives us permission to infer a missing equals sign.
+/// Parse the entire selection so prose, phone numbers and dates stay untouched.
+pub(crate) fn solve_selection(text: &str) -> String {
+    static DATE_OR_PHONE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9]+(?:[-/][0-9]+){2,}$").expect("date or phone"));
+    if text.contains('=') {
+        return solve(text).0;
+    }
+    let expr = text.trim();
+    if expr.len() > 256
+        || !expr.trim_start_matches('-').contains(['+', '-', '*', '/'])
+        || DATE_OR_PHONE.is_match(expr)
+        || expr.starts_with("- ")
+        || !expr.bytes().all(|b| b"0123456789.,()+-*/% \t".contains(&b))
+    {
+        return text.to_owned();
+    }
+    let Some(answer) = equation(&format!("{expr}=")) else {
+        return text.to_owned();
+    };
+    let separator = if expr.contains([' ', '\t', '*']) {
+        " = "
+    } else {
+        "="
+    };
+    text.replacen(
+        expr,
+        &format!("{}{separator}{answer}", space_products(expr)),
+        1,
+    )
+}
+
+fn space_products(expr: &str) -> String {
+    expr.split('*')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" * ")
+}
+
 /// Answer ranges are half-open UTF-16 offsets into the final text for History.
 pub(crate) fn solve(text: &str) -> (String, Vec<(usize, usize)>) {
     if !text.contains('=') {
@@ -63,11 +102,7 @@ pub(crate) fn solve(text: &str) -> (String, Vec<(usize, usize)>) {
         let Some(answer) = equation(expr) else {
             continue;
         };
-        let spaced = expr
-            .split('*')
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(" * ");
+        let spaced = space_products(expr);
         output.push_str(&text[cursor..start]);
         output.push_str(&spaced);
         offset += text[cursor..start].encode_utf16().count() + spaced.encode_utf16().count();
@@ -322,6 +357,33 @@ mod tests {
             .map(|(start, end)| String::from_utf16(&units[start..end]).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(answers, ["6", "0.5"]);
+    }
+
+    #[test]
+    fn only_a_whole_selected_calculation_can_omit_equals() {
+        for (input, expected) in [
+            ("52,000 + 46,000", "52,000 + 46,000 = 98,000"),
+            ("  2+3\r\n", "  2+3=5\r\n"),
+            ("(108-92)/(6*3)", "(108-92)/(6 * 3) = 8/9=0.88889..."),
+            ("10 - 3", "10 - 3 = 7"),
+        ] {
+            assert_eq!(super::solve_selection(input), expected);
+            assert_eq!(super::solve_selection(expected), expected);
+            assert_eq!(solve(input), input);
+        }
+        for input in [
+            "teh cost is 52,000 + 46,000",
+            "2026-12-14",
+            "12/14/2026",
+            "317-555-0100",
+            "-123",
+            "42",
+            "1/0",
+            "2+2=4",
+            "2+3\n4+5",
+        ] {
+            assert_eq!(super::solve_selection(input), input);
+        }
     }
 
     #[test]
