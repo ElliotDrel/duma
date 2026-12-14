@@ -56,7 +56,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 Start with the local `logs/duma-YYYY-MM-DD.jsonl` file near the reported time. Match `shortcut_pressed` and `run_completed` by `run_id`, and use the process ID to find `engine_started` for the macOS version and signed build revision. A start without completion can indicate an interruption. Check for a nearby `panic` record.
 
 - In schema 4, check the failed stage, error, `evidence.cause`, `target`, `target_at_paste` and `focus_at_paste`. Only the Copy fallback checks the source field and selection.
-- For a sent paste inspect `run.outcome.delivery` for the observation, timings and clipboard restoration. Only an exact replacement of the UTF-16 range counts as confirmed. An unreadable field or a different edit stays unverified. Allow about 400 ms to see an exact match in those cases. A readable field that has not changed can take up to 1.5 seconds.
+- For a sent paste inspect `run.outcome.delivery` for the observation, timings and clipboard restoration. Only an exact replacement of the UTF-16 range counts as confirmed. A non-breaking space reads as a space, and on an empty line Chromium editors may drop the exposed line break or report the caret before it. An unreadable field or a different edit stays unverified. Allow about 400 ms to see an exact match in those cases. A readable field that has not changed can take up to 1.5 seconds.
 - `history_copy` and `history_version` record Duma actions by source run ID. Repeat paste runs record the action, source ID, original or final side, and outcome without duplicating the text. These local events do not monitor other apps’ clipboard use, typing or sends.
 
 ## Paying for users' AI

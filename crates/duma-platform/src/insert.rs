@@ -126,7 +126,7 @@ fn confirm_window(before: &str) -> Duration {
 // only gets the grace period. An unchanged one may still be waiting for the paste.
 fn watch_paste(
     before: Option<&str>,
-    expected: &str,
+    expected: &Expected,
     mut read: impl FnMut() -> Result<FieldState>,
 ) -> (PasteOutcome, &'static str) {
     let sent = Instant::now();
@@ -135,7 +135,12 @@ fn watch_paste(
     while Instant::now() < deadline {
         sleep(Duration::from_millis(15));
         match read() {
-            Ok(after) if after.text.as_deref() == Some(expected) => {
+            Ok(after)
+                if after
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| expected.matches(text)) =>
+            {
                 return (PasteOutcome::Confirmed, "exact_replacement");
             }
             Ok(after) if after.text.as_deref() != before => observation = "other_change",
@@ -207,7 +212,23 @@ impl Focus {
     }
 }
 
-fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
+/// Field values that prove the text replaced the original selection.
+#[derive(Debug)]
+struct Expected(Vec<String>);
+
+impl Expected {
+    fn matches(&self, value: &str) -> bool {
+        let value = same_spaces(value);
+        self.0.contains(&value)
+    }
+}
+
+// Rich web editors store a space next to inserted text as a non-breaking space.
+fn same_spaces(text: &str) -> String {
+    text.replace('\u{a0}', " ")
+}
+
+fn expected_replacement(state: &FieldState, text: &str) -> Option<Expected> {
     let before = state.text.as_deref()?;
     let (start, length) = state.selection?;
     let end = start.checked_add(length)?;
@@ -219,9 +240,27 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
     {
         return None;
     }
-    let mut expected = before.to_owned();
-    expected.replace_range(left..right, text);
-    (expected != before).then_some(expected)
+    let (head, tail) = (&before[..left], &before[right..]);
+    let mut values = vec![format!("{head}{text}{tail}")];
+    // Chromium exposes an empty line as a line break that disappears once the line has
+    // text, and reports a caret on an empty last line before the final line break.
+    if length == 0
+        && let Some(rest) = tail.strip_prefix('\n')
+    {
+        if head.is_empty() || head.ends_with('\n') {
+            values.push(format!("{head}{text}{rest}"));
+        }
+        if rest.is_empty() {
+            values.push(format!("{head}\n{text}"));
+        }
+    }
+    let before = same_spaces(before);
+    let values: Vec<String> = values
+        .iter()
+        .map(|value| same_spaces(value))
+        .filter(|value| *value != before)
+        .collect();
+    (!values.is_empty()).then_some(Expected(values))
 }
 
 /// Send once and only confirm an exact replacement of the last observed selection.
@@ -363,6 +402,15 @@ mod tests {
         assert_eq!(error.to_string(), "lost_focus");
     }
 
+    fn expected(text: &str, selection: (usize, usize), insert: &str) -> Option<Vec<String>> {
+        let state = FieldState {
+            text: Some(text.into()),
+            selection: Some(selection),
+            ..FieldState::default()
+        };
+        expected_replacement(&state, insert).map(|expected| expected.0)
+    }
+
     #[test]
     fn exact_replacement_uses_utf16_and_rejects_partial_or_opaque_ranges() {
         let mut state = FieldState {
@@ -371,19 +419,49 @@ mod tests {
             ..FieldState::default()
         };
         assert_eq!(
-            expected_replacement(&state, "hello").as_deref(),
-            Some("🎧 hello!")
+            expected("🎧 helo!", (3, 4), "hello"),
+            Some(vec!["🎧 hello!".into()])
         );
-        assert_eq!(expected_replacement(&state, "helo"), None);
-        state.selection = Some((3, 0));
+        assert_eq!(expected("🎧 helo!", (3, 4), "helo"), None);
         assert_eq!(
-            expected_replacement(&state, "x").as_deref(),
-            Some("🎧 xhelo!")
+            expected("🎧 helo!", (3, 0), "x"),
+            Some(vec!["🎧 xhelo!".into()])
         );
         for range in [None, Some((1, 0)), Some((100, 1)), Some((usize::MAX, 1))] {
             state.selection = range;
-            assert_eq!(expected_replacement(&state, "x"), None);
+            assert!(expected_replacement(&state, "x").is_none());
         }
+    }
+
+    #[test]
+    fn web_editor_spaces_and_empty_lines_still_confirm_only_the_exact_text() {
+        // Measured in Chrome and WebKit contenteditable: the leading space comes back as
+        // U+00A0, and a caret on an empty last line is reported before its line break.
+        let paragraph = expected_replacement(
+            &FieldState {
+                text: Some("Hi.\n".into()),
+                selection: Some((3, 0)),
+                ..FieldState::default()
+            },
+            " there",
+        )
+        .unwrap();
+        assert!(paragraph.matches("Hi.\n\u{a0}there"));
+        assert!(paragraph.matches("Hi. there\n"));
+        assert!(!paragraph.matches("Hi.\n\u{a0}there!"));
+        assert!(!paragraph.matches(" thereHi.\n"));
+        // An empty editor or line exposes "\n", which the inserted text replaces.
+        assert_eq!(
+            expected("\n", (0, 0), "Okay."),
+            Some(vec!["Okay.\n".into(), "Okay.".into(), "\nOkay.".into()])
+        );
+        assert_eq!(
+            expected("a\n\nb", (2, 0), "x"),
+            Some(vec!["a\nx\nb".into(), "a\nxb".into()])
+        );
+        // A caret before a line break that ends a non-empty line keeps it.
+        assert_eq!(expected("a\nb", (1, 0), "x"), Some(vec!["ax\nb".into()]));
+        assert_eq!(expected("ab\n", (0, 2), "x"), Some(vec!["x\n".into()]));
     }
 
     #[test]
@@ -404,7 +482,10 @@ mod tests {
         mut read: impl FnMut(Duration) -> Result<FieldState>,
     ) -> (PasteOutcome, &'static str, Duration) {
         let started = Instant::now();
-        let (outcome, observation) = watch_paste(Some("helo"), "hello", || read(started.elapsed()));
+        let (outcome, observation) =
+            watch_paste(Some("helo"), &Expected(vec!["hello".into()]), || {
+                read(started.elapsed())
+            });
         (outcome, observation, started.elapsed())
     }
 
