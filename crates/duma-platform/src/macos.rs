@@ -164,9 +164,11 @@ impl Element {
     fn element(&self, attribute: &str) -> Result<Option<Self>, Unresponsive> {
         // SAFETY: This returns the registered type ID without taking pointers.
         let type_id = unsafe { AXUIElementGetTypeID() };
+        // A messaging timeout belongs to one reference. A focused child doesn't inherit its
+        // application's, so without this a hung app blocks each read for the default 6 s.
         Ok(self
             .copy_typed(attribute, type_id)?
-            .map(|v| Self(v.cast_mut().cast())))
+            .and_then(|v| Self::with_timeout(v.cast_mut().cast())))
     }
 
     fn string(&self, attribute: &str) -> Result<Option<String>, Unresponsive> {
