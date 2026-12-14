@@ -223,9 +223,10 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
         return <button key={String(helpful)} title={label} aria-label={label}
           aria-pressed={rating?.helpful === helpful} onClick={() => edit(helpful)}>
           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
-            stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"
-            transform={helpful ? undefined : "rotate(180)"}>
-            <path d="M3 10h4v11H3z M7 11l5-6V2c3 0 4 2 3 7h5a2 2 0 0 1 2 2l-2 8a2 2 0 0 1-2 2H9l-2-1z" />
+            stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+            <path d={helpful
+              ? "M3 10h4v11H3z M7 11l5-6V2c3 0 4 2 3 7h5a2 2 0 0 1 2 2l-2 8a2 2 0 0 1-2 2H9l-2-1z"
+              : "M3 14h4V3H3z M7 13l5 6v3c3 0 4-2 3-7h5a2 2 0 0 0 2-2l-2-8a2 2 0 0 0-2-2H9L7 4z"} />
           </svg>
           {(!compact || editing) && label}
         </button>;
