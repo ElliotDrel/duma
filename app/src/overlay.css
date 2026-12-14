@@ -1,8 +1,10 @@
 .stage {
   height: 100vh;
   display: flex;
-  align-items: flex-end;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
 }
 
 .pill {
@@ -21,6 +23,17 @@
   white-space: nowrap;
 }
 
+.secondary {
+  pointer-events: none;
+  width: fit-content;
+  max-width: 440px;
+  height: auto;
+  padding: 2px 8px;
+  font-size: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.secondary .dot { width: 4px; height: 4px; }
 .wave { display: flex; align-items: center; gap: 2px; }
 .bar { width: 2px; height: 2px; border-radius: 1px; background: #fff; transition: height 50ms linear; }
 .b1 { height: 3px; }

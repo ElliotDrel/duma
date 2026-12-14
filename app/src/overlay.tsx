@@ -16,6 +16,7 @@ function Overlay() {
   // `event` always tracks the engine; `review` pins the result whose note is open
   // so new events update the status line without remounting the editor.
   const [event, setEvent] = useState<UiEvent>({ type: "idle" });
+  const [secondary, setSecondary] = useState<Extract<UiEvent, { type: "secondary" }> | null>(null);
   const [review, setReview] = useState<Done | null>(null);
   const editing = useRef(false);
   function edit(open: boolean, result: Done) {
@@ -32,20 +33,31 @@ function Overlay() {
       ? current : { type: "idle" });
   }
   useEffect(() => {
+    let dismiss: number | undefined;
     const unlisten = onUiEvent((next) => {
+      if (next.type === "secondary") {
+        window.clearTimeout(dismiss);
+        setSecondary(next);
+        if (!next.working) dismiss = window.setTimeout(() => setSecondary(null), 2500);
+        return;
+      }
+      if (next.type === "done" || next.type === "idle" || next.type === "message") setSecondary(null);
       if (next.type === "listening" || next.type === "hands_free") setLevels(quiet);
       setEvent(next);
     });
     const meter = listen<number>("duma-level", ({ payload }) => setLevels(old => [...old.slice(1), payload]));
-    return () => { void unlisten.then(f => f()); void meter.then(f => f()); };
+    return () => { window.clearTimeout(dismiss); void unlisten.then(f => f()); void meter.then(f => f()); };
   }, []);
 
   const result = review ?? (event.type === "done" ? event : null);
-  const status = event === review ? null : event;
+  const status = secondary ?? (event === review ? null : event);
   if (!review && event.type === "idle") return null;
-  const tone = (shown: UiEvent | null) => shown?.type === "message" ? shown.level : shown?.type ?? "idle";
+  const tone = (shown: UiEvent | null) => shown?.type === "message" || shown?.type === "secondary" ? shown.level : shown?.type ?? "idle";
   return (
     <div className="stage">
+      {secondary && !review && !result && <div className={`pill secondary ${tone(secondary)}`} role="status">
+        <Status event={secondary} levels={levels} />
+      </div>}
       <div className={`pill ${tone(review ?? event)}`} role="status">
         {review ? status && status.type !== "idle" &&
           <div className={`live ${tone(status)}`} aria-live="polite"><Status event={status} levels={levels} /></div>
@@ -66,6 +78,7 @@ function Status({ event, levels }: { event: UiEvent; levels: number[] }) {
     {event.type === "listening" && "Listening"}
     {event.type === "hands_free" && "Hands-free"}
     {event.type === "working" && event.label}
+    {event.type === "secondary" && <span>{keyboard.message(event.label)}</span>}
     {event.type === "done" && <span className="result">{event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent"}</span>}
     {event.type === "message" && <span className="message" title={keyboard.message(event.text)}>{keyboard.message(event.text)}</span>}
   </>;

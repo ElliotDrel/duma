@@ -17,7 +17,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 | Part | Job |
 | --- | --- |
 | Desktop app (Rust + Tauri, Mac and Windows) | Hotkeys, mic, overlay pill, selection copy, paste, sign-in. |
-| Supabase | Sign-in, one `runs` table, two edge functions (`token`, `polish`). Holds the OpenAI key. Nothing else. |
+| Supabase | Sign-in, run summaries, [OpenAI traces](../supabase/README.md#text-storage) and two edge functions (`token`, `polish`). Holds the OpenAI key. |
 | OpenAI | `gpt-live-transcribe` for speech, `gpt-6-luna` (reasoning effort `none`, standard tier) for polish and spell check. |
 
 ## Flows
@@ -32,7 +32,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
 5. The next recording can start while earlier jobs transcribe or polish. Delivery waits for earlier pastes and clipboard restoration. Duma reads the current destination for spacing and confirmation. Failed or rejected cleanup falls back to the transcript. For punctuated speech up to 20 words, cleanup has 1.2 seconds before that fallback.
 
-**Spell check.** When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. If the result changed, Duma pastes at the current selection or cursor, including in a different app. A failed request leaves the field untouched.
+**Spell check.** One check can run alongside recording or cleanup. It skips the dictation ordering queue. Both workflows serialize delivery and share the clipboard with the Copy fallback. Only the primary result offers feedback on the pill. All results stay available in History. When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. If the result changed, Duma pastes at the current selection or cursor, including in a different app. A failed request leaves the field untouched.
 
 **Silent input.** If every sample quantizes to zero, Duma reports a microphone problem. A connection may open, but Duma sends no silent recording for transcription. The local audio preference still applies.
 
@@ -65,7 +65,9 @@ Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-mana
 
 ## Speed
 
-Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. The local log records `release_to_paste_ms` from key release to sending Paste. Verification of the exact replacement and clipboard restoration are measured separately.
+Recording starts before the socket connects. Prefetching the client secret removes a network round trip from most first dictations. The local clock starts at the hotkey callback. For dictation, `release_to_paste_ms` ends when Duma sends Paste and `release_to_observed_ms` ends at the first exact Accessibility match. The `press_to_*` equivalents include the whole action. An unverified paste has no observed duration. Report confirmation coverage alongside latency. Neither keyboard hardware time nor pixel rendering is observable here.
+
+Use `timings` for monotonic offsets, `evidence.transcript` for socket events relative to `socket_started`, `evidence.server_timings` for optional handler durations and `run.outcome.delivery` for clipboard steps. Stages overlap. Subtract handler time from the HTTP round trip to estimate overhead outside the handler, including transport and gateway time. The existing log thread writes the local record. No timing request runs after paste.
 
 ## Non-negotiables
 

@@ -4,7 +4,7 @@ mod ports;
 #[cfg(test)]
 mod tests;
 
-use futures_util::{StreamExt, stream::FuturesOrdered};
+use futures_util::{StreamExt, future::OptionFuture, stream::FuturesOrdered};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -238,14 +238,55 @@ pub enum UiEvent {
         level: Level,
         text: String,
     },
+    /// Small click-through status above the primary action.
+    Secondary {
+        working: bool,
+        label: String,
+        level: Level,
+    },
     Idle,
 }
 
 impl UiEvent {
+    const CHECKING: Self = Self::Working {
+        label: "Spell check",
+    };
+
     fn message(level: Level, text: impl Into<String>) -> Self {
         Self::Message {
             level,
             text: text.into(),
+        }
+    }
+
+    fn needs_attention(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                level: Level::Warning | Level::Error,
+                ..
+            }
+        )
+    }
+
+    fn secondary(self, name: &str) -> Self {
+        let working = matches!(self, Self::Working { .. });
+        let (label, level) = match self {
+            Self::Working { label } => (label.to_owned(), Level::Info),
+            // Only a verified replacement may claim the paste happened.
+            Self::Done {
+                paste_outcome: duma_platform::PasteOutcome::Confirmed,
+                ..
+            } => (format!("{name} pasted"), Level::Info),
+            Self::Done { .. } => (format!("{name} sent"), Level::Info),
+            Self::Message { level, text } => (text, level),
+            Self::Idle => (format!("{name} cancelled"), Level::Info),
+            other => return other,
+        };
+        Self::Secondary {
+            label,
+            level,
+            working,
         }
     }
 }
@@ -876,38 +917,44 @@ impl State {
         mut job: Job<impl Ports>,
         action: Action,
         release: watch::Receiver<Recording>,
-        mut prior: Option<oneshot::Receiver<job::Last>>,
-        send: oneshot::Sender<job::Last>,
+        last: Arc<tokio::sync::Mutex<job::Last>>,
+        mut prior: Option<oneshot::Receiver<()>>,
+        send: Option<oneshot::Sender<()>>,
     ) -> UiEvent {
         // Only the paste and its clipboard restore are serialized. Speech and
         // polish for later jobs proceed while an earlier job is still working.
         let id = job.id;
-        let mut last = job::Last::default();
         let repeat = matches!(action, Action::PasteLast | Action::PasteRaw);
         if repeat && let Some(wait) = prior.take() {
-            last = wait.await.unwrap_or_default();
+            let _ = wait.await;
         }
         let mut cancel = release.clone();
         let result = tokio::select! {
             biased;
-            outcome = job.prepare(action, release, &mut last) => Some(outcome),
+            outcome = job.prepare(action, release, &last) => Some(outcome),
             // A newer job drops the previous sender. Only an explicit stop cancels.
             Ok(_) = cancel.wait_for(|r| *r == Recording::Stopped(None)) => None,
         };
+        job.mark("prepared");
         if let Some(wait) = prior {
-            last = wait.await.unwrap_or_default();
+            let _ = wait.await;
         }
-        if !repeat {
-            last.started = Some(id);
-        }
-        let result = if *cancel.borrow() == Recording::Stopped(None) {
-            None
-        } else {
-            result
-        };
         tokio::task::spawn_blocking(move || {
+            let mut last = last.blocking_lock();
+            // Escape while waiting for the clipboard must still cancel delivery.
+            let result = if *cancel.borrow() == Recording::Stopped(None) {
+                None
+            } else {
+                result
+            };
+            if !repeat {
+                last.started = Some(last.started.map_or(id, |previous| previous.max(id)));
+            }
             let shown = job.finish(action, result, &mut last);
-            let _ = send.send(last);
+            drop(last);
+            if let Some(send) = send {
+                let _ = send.send(());
+            }
             shown
         })
         .await
@@ -939,40 +986,53 @@ impl State {
         self.initialize(&mut ports, startup);
         let mut quiet_since = Instant::now();
         let mut idle_since = None;
-        let mut jobs = FuturesOrdered::new();
-        let mut control: Option<(Instant, watch::Sender<Recording>)> = None;
-        let mut previous = None;
+        let mut queue = Queue::new();
         let mut disconnected = false;
         // An overlapped job's failure is held until the queue drains.
         let mut missed = false;
-        let (visible, _) = watch::channel(uuid::Uuid::nil());
         let period = Duration::from_secs(1);
         let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let mode = control.as_ref().map_or(Mode::Idle, |_| Mode::Active);
-            let current = control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
+            let mode = queue.mode();
+            let current = queue.control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
             let deadline = current.and_then(|(at, state)| state.deadline(at));
             let event = tokio::select! {
                 biased;
                 // Poll releases before the next press so only one capture owns the mic.
-                Some(done) = jobs.next(), if mode == Mode::Active => {
-                    if jobs.is_empty() {
-                        control = None;
+                Some(done) = queue.jobs.next(), if !queue.jobs.is_empty() => {
+                    if queue.jobs.is_empty() {
+                        queue.control = None;
+                        if queue.check.is_none() {
+                            self.bind(&ports, Mode::Idle);
+                        }
+                        quiet_since = Instant::now();
+                        idle_since = Some(quiet_since);
+                        let result = if std::mem::take(&mut disconnected) {
+                            UiEvent::message(Level::Error, "Keyboard shortcuts disconnected. Recording stopped.")
+                        } else { done };
+                        missed |= queue.check.is_some() && result.needs_attention();
+                        queue.show_result(&self.ui, result);
+                    } else {
+                        missed |= done.needs_attention();
+                    }
+                    continue;
+                }
+                Some(done) = OptionFuture::from(queue.check.as_mut()), if queue.check.is_some() => {
+                    queue.check = None;
+                    // Settle before showing the result, so a press it prompts is never stale.
+                    if queue.mode() == Mode::Idle {
                         self.bind(&ports, Mode::Idle);
                         quiet_since = Instant::now();
                         idle_since = Some(quiet_since);
-                        (self.ui)(if std::mem::take(&mut disconnected) {
-                            UiEvent::message(Level::Error, "Keyboard shortcuts disconnected. Recording stopped.")
-                        } else { done });
-                    } else {
-                        missed |= matches!(done, UiEvent::Message { level: Level::Warning | Level::Error, .. });
                     }
+                    missed |= !queue.jobs.is_empty() && done.needs_attention();
+                    (self.ui)(if queue.jobs.is_empty() { done } else { done.secondary("Spelling") });
                     continue;
                 }
                 event = rx.recv() => match event { Some(event) => event, None => return },
                 _ = check_keys.tick(), if startup == Startup::Normal => {
-                    disconnected |= self.check_listener(&mut ports, mode, control.as_ref());
+                    disconnected |= self.check_listener(&mut ports, mode, queue.control.as_ref());
                     continue;
                 }
                 () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed && mode == Mode::Idle => {
@@ -981,17 +1041,21 @@ impl State {
                     continue;
                 }
                 () = tokio::time::sleep_until(deadline.unwrap_or(quiet_since).into()), if deadline.is_some() => {
-                    if let Some((_,tx)) = control.as_ref() {
-                        let stop = matches!(*tx.borrow(), Recording::HandsFree).then_some(Instant::now());
-                        tx.send_replace(Recording::Stopped(stop));
-                    }
+                    queue.expire();
                     continue;
                 }
             };
-            if self.control_recording(control.as_ref(), &event) {
+            if queue.cancel_check(&event) {
+                self.log
+                    .event("shortcut_pressed", json!({"action":Action::Cancel}));
                 continue;
             }
-            if current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_)))
+            if self.control_recording(queue.control.as_ref(), &event) {
+                continue;
+            }
+            // A spell check may start while the microphone is live. Nothing else may.
+            let spelling = matches!(event, Event::Press(Action::SpellCheck, _));
+            if (!spelling && current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_))))
                 || (mode == Mode::Active
                     && matches!(event, Event::Account(..) | Event::ReserveRestart(..)))
             {
@@ -1010,7 +1074,7 @@ impl State {
                 continue;
             }
             if let Event::Account(credentials, reply) = event {
-                previous = None;
+                queue.reset();
                 self.change_account(&ports, &mut rx, credentials, reply)
                     .await;
                 quiet_since = Instant::now();
@@ -1021,20 +1085,147 @@ impl State {
             else {
                 continue;
             };
-            let mut job = Job::new(at, &self, ports.clone());
-            let id = job.id;
-            self.log
-                .event("shortcut_pressed", json!({"action":action, "run_id":id}));
-            if mode == Mode::Idle {
-                self.bind(&ports, Mode::Active);
-            }
-            let (tx, release) = watch::channel(recording);
-            control = Some((at, tx));
-            visible.send_replace(id);
-            job.show_while_latest(visible.subscribe());
-            let (send, receive) = oneshot::channel();
-            let prior = previous.replace(receive);
-            jobs.push_back(Self::process(job, action, release, prior, send));
+            queue.launch(&mut self, &ports, mode, (action, at, recording));
         }
+    }
+}
+
+type Run<T> = futures_util::future::LocalBoxFuture<'static, T>;
+
+/// Work in flight. Dictations and pastes finish in order. Spell checks finish whenever
+/// ready, so one can paste while the microphone is still live.
+struct Queue {
+    jobs: FuturesOrdered<Run<UiEvent>>,
+    check: Option<Run<UiEvent>>,
+    stop_check: watch::Sender<Recording>,
+    /// Shared so Paste Last follows the order results reached the field.
+    last: Arc<tokio::sync::Mutex<job::Last>>,
+    control: Option<(Instant, watch::Sender<Recording>)>,
+    previous: Option<oneshot::Receiver<()>>,
+    /// The run that owns the pill.
+    visible: watch::Sender<uuid::Uuid>,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            jobs: FuturesOrdered::new(),
+            check: None,
+            stop_check: watch::channel(Recording::Stopped(None)).0,
+            last: Arc::default(),
+            control: None,
+            previous: None,
+            visible: watch::channel(uuid::Uuid::nil()).0,
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        if self.control.is_some() || self.check.is_some() {
+            Mode::Active
+        } else {
+            Mode::Idle
+        }
+    }
+
+    /// Another account must not paste or order after this one's results.
+    fn reset(&mut self) {
+        self.previous = None;
+        self.last = Arc::default();
+    }
+
+    // With the microphone live, Escape belongs to dictation. A second Escape
+    // can cancel a remaining spell check once it owns the main pill.
+    fn cancel_check(&self, event: &Event) -> bool {
+        if !matches!(event, Event::Press(Action::Cancel, _))
+            || self.control.is_some()
+            || self.check.is_none()
+        {
+            return false;
+        }
+        self.stop_check.send_replace(Recording::Stopped(None));
+        true
+    }
+
+    fn show_result(&self, ui: &UiSink, result: UiEvent) {
+        if self.check.is_some() {
+            ui(UiEvent::CHECKING);
+            let name = if matches!(result, UiEvent::Done { run_id: None, .. }) {
+                "Text"
+            } else {
+                "Dictation"
+            };
+            ui(result.secondary(name));
+        } else {
+            ui(result);
+        }
+    }
+
+    /// A hands-free limit finishes the run. A missed second tap cancels it.
+    fn expire(&self) {
+        if let Some((_, tx)) = &self.control {
+            let stop = matches!(*tx.borrow(), Recording::HandsFree).then_some(Instant::now());
+            tx.send_replace(Recording::Stopped(stop));
+        }
+    }
+
+    fn launch(
+        &mut self,
+        state: &mut State,
+        ports: &impl Ports,
+        mode: Mode,
+        (action, at, recording): (Action, Instant, Recording),
+    ) {
+        // Repeating the same shortcut before the check finishes risks two paid
+        // calls and a second paste at the now-collapsed selection.
+        if action == Action::SpellCheck && self.check.is_some() {
+            state.log.event("spell_check_busy", json!({}));
+            (state.ui)(UiEvent::Secondary {
+                working: true,
+                label: "Spell check already running".into(),
+                level: Level::Info,
+            });
+            return;
+        }
+        let mut job = Job::new(at, state, ports.clone());
+        let id = job.id;
+        state
+            .log
+            .event("shortcut_pressed", json!({"action":action, "run_id":id}));
+        if mode == Mode::Idle {
+            state.bind(ports, Mode::Active);
+        }
+        let (tx, release) = watch::channel(recording);
+        let last = Arc::clone(&self.last);
+        if action == Action::SpellCheck {
+            if state.session.account().signed_in {
+                (state.ui)(if self.jobs.is_empty() {
+                    UiEvent::CHECKING
+                } else {
+                    UiEvent::CHECKING.secondary("Spelling")
+                });
+            }
+            self.stop_check = tx;
+            // No previous/next link: spell check can deliver before Fn is released.
+            self.check = Some(Box::pin(State::process(
+                job, action, release, last, None, None,
+            )));
+            return;
+        }
+        if self.check.is_some() {
+            (state.ui)(UiEvent::CHECKING.secondary("Spelling"));
+        }
+        self.control = Some((at, tx));
+        self.visible.send_replace(id);
+        job.show_while_latest(self.visible.subscribe());
+        let (send, receive) = oneshot::channel();
+        let prior = self.previous.replace(receive);
+        self.jobs.push_back(Box::pin(State::process(
+            job,
+            action,
+            release,
+            last,
+            prior,
+            Some(send),
+        )));
     }
 }

@@ -173,11 +173,55 @@ pub struct HistoryItem {
 fn timings(row: &Value) -> Vec<(&'static str, u64)> {
     let t = &row["timings"];
     let elapsed = |start: &str, end: &str| t[end].as_u64()?.checked_sub(t[start].as_u64()?);
+    let server = &row["evidence"]["server_timings"];
+    let paste = &row["run"]["outcome"]["delivery"];
+    let http = elapsed("http_started", "polish_done");
+    let outside = http.and_then(|ms| ms.checked_sub(server["total_ms"].as_u64()?));
     [
+        ("Release → observed", t["release_to_observed_ms"].as_u64()),
+        ("Release → paste sent", t["release_to_paste_ms"].as_u64()),
+        ("Press → observed", t["press_to_observed_ms"].as_u64()),
+        ("Press → paste sent", t["press_to_paste_ms"].as_u64()),
+        ("Dispatch", t["job_started"].as_u64()),
+        ("Source field", elapsed("focus_started", "focus_ready")),
+        ("Selection", elapsed("focus_ready", "selection_ready")),
         ("Mic startup", t["mic_started"].as_u64()),
-        ("After release", t["release_to_paste_ms"].as_u64()),
-        ("AI edit", elapsed("polish_sent", "polish_done")),
-        ("Paste", elapsed("paste_started", "paste_finished")),
+        ("Mic stop", elapsed("mic_stopping", "mic_stopped")),
+        (
+            "Save audio",
+            elapsed("audio_save_started", "audio_save_done"),
+        ),
+        ("Speech token", elapsed("live_started", "socket_started")),
+        ("After mic stop", elapsed("mic_stopped", "transcript_done")),
+        (
+            "AI edit",
+            elapsed("polish_sent", "polish_done")
+                .or_else(|| elapsed("polish_sent", "polish_timeout")),
+        ),
+        ("Access token", elapsed("access_started", "http_started")),
+        ("HTTP round trip", http),
+        ("Outside handler", outside),
+        ("Server auth", server["auth_ms"].as_u64()),
+        ("Parse and prompt", server["parse_ms"].as_u64()),
+        ("Save request", server["initial_db_ms"].as_u64()),
+        ("OpenAI", server["provider_ms"].as_u64()),
+        ("Save response", server["final_db_ms"].as_u64()),
+        ("Delivery queue", elapsed("prepared", "delivery_started")),
+        (
+            "Destination field",
+            elapsed("delivery_started", "target_ready"),
+        ),
+        ("Clipboard wait", paste["clipboard_wait_ms"].as_u64()),
+        ("Modifiers", paste["modifier_wait_ms"].as_u64()),
+        ("Clipboard backup", paste["backup_ms"].as_u64()),
+        ("Clipboard write", paste["clipboard_write_ms"].as_u64()),
+        ("Clipboard settle", paste["settle_ms"].as_u64()),
+        ("Send shortcut", paste["send_shortcut_ms"].as_u64()),
+        ("Clipboard restore", paste["restore_ms"].as_u64()),
+        (
+            "Paste incl. restore",
+            elapsed("paste_started", "paste_finished"),
+        ),
         ("Total", row["total_ms"].as_u64()),
     ]
     .into_iter()
@@ -347,6 +391,21 @@ mod tests {
             "polish_sent": 10, "polish_done": 600, "paste_started": 900, "paste_finished": 899
         }});
         assert_eq!(timings(&row), [("AI edit", 590), ("Total", 950)]);
+    }
+
+    #[test]
+    fn timings_keep_unconfirmed_pastes_and_server_overhead_distinct() {
+        let row = json!({"timings":{"http_started": 7, "polish_done": 100, "press_to_paste_ms": 141},
+            "evidence":{"server_timings":{"total_ms": 80, "provider_ms": 62}}});
+        assert_eq!(
+            timings(&row),
+            [
+                ("Press → paste sent", 141),
+                ("HTTP round trip", 93),
+                ("Outside handler", 13),
+                ("OpenAI", 62),
+            ]
+        );
     }
 
     fn run(id: Uuid, text: &str) -> Value {

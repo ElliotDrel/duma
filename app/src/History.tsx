@@ -239,7 +239,8 @@ export function History({ shortcut, warning, openSettings }: {
     window.addEventListener("focus", load);
     const close = listen("duma://close", stop);
     const events = onUiEvent(event => {
-      if ((event.type === "done" || event.type === "message") && document.hasFocus()) void load();
+      if (document.hasFocus() && (event.type === "done" || event.type === "message" ||
+          (event.type === "secondary" && !event.working))) void load();
       if (event.type === "listening" || event.type === "hands_free") stop();
     });
     return () => {

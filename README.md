@@ -33,7 +33,11 @@ Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma 
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 
-Start another dictation as soon as you release. Results paste in order at the cursor or selection active when each is ready, even if you switch apps. Leave the original selection highlighted to replace it during spell check. Both paste shortcuts leave the text on your clipboard. Normal dictation and spell check restore your previous clipboard.
+Start another dictation as soon as you release. Dictations paste in order. You can also press **⌘⌥U** while holding **Fn** or speaking hands-free. Spell check can paste before you stop speaking. Each result goes to the current cursor or selection, even if you switch apps. Keep the selection highlighted to replace it. Both paste shortcuts leave the text on your clipboard. Normal dictation and spell check restore your previous clipboard.
+
+The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
+
+The clock in History shows when Duma sent Paste and, where the app exposes the exact change, when Duma first observed it. For dictation, use **Release → observed** to exclude speaking time. For spell check, use **Press → observed**.
 
 During dictation, Duma follows Mac output changes and mutes supported devices. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
 

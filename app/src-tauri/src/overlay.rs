@@ -215,6 +215,11 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
+    // Secondary status fits inside the existing click-through recording window.
+    // It must never resize, hide or take focus from the primary action.
+    if matches!(event, UiEvent::Secondary { .. }) {
+        return;
+    }
     BUSY.store(
         matches!(
             event,
@@ -227,7 +232,7 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         return;
     }
     match event {
-        UiEvent::ShowSettings | UiEvent::Level { .. } => (),
+        UiEvent::ShowSettings | UiEvent::Level { .. } | UiEvent::Secondary { .. } => (),
         UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app, None),
         UiEvent::Done { run_id, .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.

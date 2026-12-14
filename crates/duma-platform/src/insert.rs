@@ -59,8 +59,20 @@ pub struct InsertReport {
     /// Whether the field's text was observed to change.
     pub paste_outcome: PasteOutcome,
     pub observation: &'static str,
+    /// Time spent waiting for another Duma clipboard operation to finish.
+    pub clipboard_wait_ms: u64,
     /// Time spent waiting for modifier keys to be released.
     pub modifier_wait_ms: u64,
+    /// Time spent saving the previous clipboard contents.
+    pub backup_ms: u64,
+    /// Time spent writing the text to the clipboard.
+    pub clipboard_write_ms: u64,
+    /// Time spent waiting for the clipboard write to be published.
+    pub settle_ms: u64,
+    /// Time spent checking the clipboard sequence and sending the paste shortcut.
+    pub send_shortcut_ms: u64,
+    /// Time spent on the clipboard restoration attempt; zero if the text was kept.
+    pub restore_ms: u64,
     /// Number of clipboard formats saved before the paste.
     pub clipboard_formats_backed_up: usize,
     /// Legacy field. A failed backup now returns an error from the insertion.
@@ -71,9 +83,9 @@ pub struct InsertReport {
     pub restore_error: Option<String>,
     /// Something else wrote the clipboard during the paste window, so the backup was not restored.
     pub clipboard_changed_by_other: bool,
-    /// Time from the start until the shortcut was sent.
+    /// Time from the start, before the clipboard lock, until the shortcut was sent.
     pub paste_sent_ms: u64,
-    /// When the field was first seen containing the change, if it could be read.
+    /// Time from the start until the exact replacement was seen; unknown if unconfirmed.
     pub paste_observed_ms: Option<u64>,
     /// Time from the start through the clipboard restoration attempt.
     pub total_ms: u64,
@@ -214,22 +226,30 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
 
 /// Send once and only confirm an exact replacement of the last observed selection.
 pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<InsertReport> {
+    let started = Instant::now();
     let _guard = CLIPBOARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let started = Instant::now();
+    let clipboard_wait_ms = crate::duration_ms(started.elapsed());
     let mut report = InsertReport {
         method: "clipboard_paste",
+        clipboard_wait_ms,
         modifier_wait_ms: wait_modifiers()?,
         ..Default::default()
     };
 
     let field = target.field.as_ref();
+    let step = Instant::now();
     let backup = save_clipboard()?;
+    report.backup_ms = crate::duration_ms(step.elapsed());
     report.clipboard_formats_backed_up = backup.format_count();
 
+    let step = Instant::now();
     let ours = native::set_clipboard_text(text, &backup)?;
+    report.clipboard_write_ms = crate::duration_ms(step.elapsed());
+    let step = Instant::now();
     sleep(PUBLISH_SETTLE);
+    report.settle_ms = crate::duration_ms(step.elapsed());
     let send = || {
         ensure!(
             clipboard_sequence() == ours,
@@ -238,6 +258,7 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
         native::send_shortcut(Shortcut::Paste)?;
         Ok(())
     };
+    let step = Instant::now();
     send().map_err(|error: anyhow::Error| {
         restore_clipboard(&backup, ours, &mut report);
         let message = if report.restore_error.is_some() {
@@ -247,6 +268,7 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
             report.restored_clipboard, report.clipboard_changed_by_other, report.restore_error)
             .context(message)
     })?;
+    report.send_shortcut_ms = crate::duration_ms(step.elapsed());
     report.paste_sent_ms = crate::duration_ms(started.elapsed());
 
     let before = &target.state;
@@ -263,7 +285,9 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
     }
 
     if after == ClipboardAfter::Restore {
+        let step = Instant::now();
         restore_clipboard(&backup, ours, &mut report);
+        report.restore_ms = crate::duration_ms(step.elapsed());
     }
     report.total_ms = crate::duration_ms(started.elapsed());
     Ok(report)

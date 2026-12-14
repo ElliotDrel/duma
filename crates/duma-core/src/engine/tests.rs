@@ -42,6 +42,8 @@ struct World {
     before: String,
     selection: String,
     copied: Option<String>,
+    /// Holds Copy on its own thread until the test releases it.
+    held_copy: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     app: String,
     secure: bool,
     switch_to: Option<String>,
@@ -150,7 +152,12 @@ impl Backend for Fake {
                 if let Some(error) = w.model_error {
                     return Err(error);
                 }
-                Ok(json!({"text":w.answer, "model":"server-model"}))
+                let mut response = json!({"text":w.answer, "model":"server-model"});
+                // Exercise new and old server responses.
+                if w.requests.last().unwrap()["mode"] == "spellcheck" {
+                    response["server_timings"] = json!({"provider_ms": 17});
+                }
+                Ok(response)
             }
             "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1" =>
             {
@@ -271,6 +278,11 @@ impl Ports for Fake {
     )]
     fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
         assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
+        let held = self.world().held_copy.take();
+        if let Some((entered, resume)) = held {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
         Ok(w.copied.take())
@@ -313,6 +325,8 @@ impl Ports for Fake {
             } else {
                 PasteOutcome::Confirmed
             },
+            paste_sent_ms: 12,
+            paste_observed_ms: (!w.unverified).then_some(35),
             restored_clipboard: after == duma_platform::ClipboardAfter::Restore,
             ..Default::default()
         })
@@ -596,6 +610,15 @@ fn spell_check_replaces_selection() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "  helo world\r\n");
+    let run = &rig.runs()[0];
+    assert_eq!(run["evidence"]["server_timings"]["provider_ms"], 17);
+    let t = &run["timings"];
+    assert_eq!(
+        t["press_to_observed_ms"],
+        t["paste_started"].as_u64().unwrap() + 35
+    );
+    assert!(t.get("release_to_observed_ms").is_none());
+    assert!(t["selection_ready"].is_number());
     let w = rig.fake.world();
     assert_eq!(w.before, "Hello, world!");
     assert_eq!(w.selection.len(), 0);
@@ -1373,19 +1396,80 @@ fn g18_wrapper_never_reaches_selection_or_paste_last() {
     assert_eq!(rig.fake.world().before, "Hello.Hello.");
 }
 
+fn secondary(event: &UiEvent) -> Option<&str> {
+    match event {
+        UiEvent::Secondary { label, .. } => Some(label),
+        _ => None,
+    }
+}
+
+fn secondary_result(event: &UiEvent) -> bool {
+    matches!(event, UiEvent::Secondary { working: false, .. })
+}
+
+impl Rig {
+    /// Collects every event up to and including the first one that matches.
+    fn until(&self, done: impl Fn(&UiEvent) -> bool) -> Vec<UiEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let event = self.next();
+            let stop = done(&event);
+            seen.push(event);
+            if stop {
+                return seen;
+            }
+        }
+    }
+    fn assert_idle(&self) {
+        assert!(!self.engine.status().unwrap().busy);
+        assert!(
+            !self
+                .fake
+                .world()
+                .bindings
+                .iter()
+                .any(|(n, _)| n == "cancel")
+        );
+        assert!(self.ui.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+    /// A spell check held at the model, with a sender that fails it.
+    fn held_spell_check(&self) -> oneshot::Sender<Error> {
+        let (entered, started) = mpsc::channel();
+        let (fail, failure) = oneshot::channel();
+        self.fake.world().selection = "helo".into();
+        self.fake.world().held_polish = Some((entered, failure));
+        self.press(Action::SpellCheck);
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        fail
+    }
+}
+
 #[test]
-fn an_overlapped_failure_is_reported_after_the_later_result() {
+fn spell_check_starts_and_pastes_while_fn_is_held() {
     let rig = Rig::new();
-    let (entered, started) = mpsc::channel();
-    let (fail, failure) = oneshot::channel();
-    rig.fake.world().selection = "helo".into();
-    rig.fake.world().held_polish = Some((entered, failure));
-    rig.press(Action::SpellCheck);
-    started.recv_timeout(Duration::from_secs(3)).unwrap();
     rig.press(Action::Dictate);
-    assert!(matches!(rig.finish(), UiEvent::Listening));
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.fake.world().selection = "helo".into();
+    rig.press(Action::SpellCheck);
+    let seen = rig.until(secondary_result);
+    assert!(
+        matches!(&seen[0], UiEvent::Secondary { working: true, label, .. } if label == "Spell check")
+    );
+    assert_eq!(secondary(seen.last().unwrap()), Some("Spelling pasted"));
+    assert!(seen.iter().all(|e| secondary(e).is_some()), "{seen:?}");
+    {
+        let w = rig.fake.world();
+        assert_eq!(w.pastes, [("Editor".into(), "Hello, world!".into())]);
+        assert_eq!(w.requests[0]["mode"], "spellcheck");
+    }
+    // The microphone is still live and the dictation still pastes after the check.
+    assert!(rig.engine.status().unwrap().busy);
+    {
+        let mut w = rig.fake.world();
+        w.live.text = "Dictated.".into();
+        w.answer = "Dictated.".into();
+    }
     rig.release();
-    fail.send(Error::Offline).unwrap();
     assert!(matches!(
         rig.finish(),
         UiEvent::Done {
@@ -1393,10 +1477,160 @@ fn an_overlapped_failure_is_reported_after_the_later_result() {
             ..
         }
     ));
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    assert!(rig.fake.world().pastes[1].1.ends_with("Dictated."));
+    assert_eq!(rig.fake.world().recordings, 1);
+    rig.assert_idle();
+    // Paste Last follows the order results reached the field.
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert!(rig.fake.world().pastes[2].1.ends_with("Dictated."));
+}
+
+#[test]
+fn dictation_starts_and_finishes_while_a_spell_check_runs() {
+    let rig = Rig::new();
+    let fail = rig.held_spell_check();
+    rig.press(Action::Dictate);
+    let seen = rig.until(|e| matches!(e, UiEvent::Listening));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, UiEvent::Secondary { working: true, .. }))
+    );
+    rig.release();
+    let seen = rig.until(secondary_result);
     assert!(matches!(
-        rig.ui.recv_timeout(Duration::from_secs(8)).unwrap(),
-        UiEvent::Message { level: Level::Warning, text } if text.contains("Check History")
+        &seen[seen.len() - 2],
+        UiEvent::Working {
+            label: "Spell check"
+        }
     ));
+    assert_eq!(secondary(seen.last().unwrap()), Some("Dictation pasted"));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    // The check still runs, so the engine is busy and Escape stays bound.
+    assert!(rig.engine.status().unwrap().busy);
+    fail.send(Error::Offline).unwrap();
+    let event = rig.next();
+    assert!(
+        matches!(
+            &event,
+            UiEvent::Message {
+                level: Level::Error,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    rig.assert_idle();
+}
+
+#[test]
+fn an_overlapped_failure_is_reported_after_the_later_result() {
+    let rig = Rig::new();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.press(Action::SpellCheck); // No selection
+    let seen = rig.until(secondary_result);
+    assert!(matches!(
+        seen.last(),
+        Some(UiEvent::Secondary {
+            level: Level::Error,
+            ..
+        })
+    ));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert!(matches!(rig.ui.recv_timeout(Duration::from_secs(6)),
+        Ok(UiEvent::Message { level: Level::Warning, text }) if text.contains("History")));
+}
+
+#[test]
+fn escape_targets_the_primary_action_and_repeated_spell_check_does_not_double_paste() {
+    let rig = Rig::new();
+    let _fail = rig.held_spell_check();
+    rig.press(Action::Dictate);
+    rig.until(|e| matches!(e, UiEvent::Listening));
+    rig.press(Action::SpellCheck);
+    assert_eq!(secondary(&rig.next()), Some("Spell check already running"));
+    rig.press(Action::Cancel);
+    let seen = rig.until(secondary_result);
+    assert_eq!(secondary(seen.last().unwrap()), Some("Dictation cancelled"));
+    assert!(rig.engine.status().unwrap().busy);
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    let runs = rig.runs();
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter()
+            .all(|r| r["run"]["outcome"]["status"] == "cancelled")
+    );
+    rig.assert_idle();
+}
+
+#[test]
+fn escape_cancels_a_standalone_spell_check_in_the_pill() {
+    let rig = Rig::new();
+    let _fail = rig.held_spell_check();
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.assert_idle();
+}
+
+#[test]
+fn hands_free_stops_on_fn_after_an_unverified_spell_check_pastes() {
+    let rig = Rig::new();
+    let start = Instant::now();
+    rig.engine
+        .events
+        .send(Event::Press(Action::Dictate, start))
+        .unwrap();
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.engine.events.send(Event::Latch).unwrap();
+    assert!(matches!(rig.next(), UiEvent::HandsFree));
+    {
+        let mut w = rig.fake.world();
+        w.selection = "helo".into();
+        w.unverified = true;
+    }
+    rig.press(Action::SpellCheck);
+    let seen = rig.until(secondary_result);
+    // An unverified paste never reads as a confirmation.
+    assert_eq!(secondary(seen.last().unwrap()), Some("Spelling sent"));
+    rig.engine
+        .events
+        .send(Event::Press(Action::Dictate, start + TAP_WINDOW))
+        .unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    rig.assert_idle();
+}
+
+#[test]
+fn a_stalled_copy_never_blocks_the_microphone_shortcut() {
+    let rig = Rig::new();
+    let (entered, copying) = mpsc::channel();
+    let (resume, held) = mpsc::channel();
+    {
+        let mut w = rig.fake.world();
+        // Accessibility reports a space, so the check falls back to Copy.
+        w.selection = " ".into();
+        w.copied = Some("helo".into());
+        w.held_copy = Some((entered, held));
+    }
+    rig.press(Action::SpellCheck);
+    copying.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::Dictate);
+    rig.until(|e| matches!(e, UiEvent::Listening));
+    resume.send(()).unwrap();
+    let seen = rig.until(secondary_result);
+    assert_eq!(secondary(seen.last().unwrap()), Some("Spelling pasted"));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    rig.assert_idle();
 }
 
 #[test]
@@ -1732,6 +1966,28 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         let ui = json!(rig.dictate());
         let report = &rig.runs()[0]["run"]["outcome"]["delivery"];
         assert_eq!(report["paste_outcome"], expected);
+        let run = &rig.runs()[0];
+        let times = &run["timings"];
+        let started = times["paste_started"].as_u64().unwrap();
+        let released = times["key_released"].as_u64().unwrap();
+        assert_eq!(times["press_to_paste_ms"], started + 12);
+        assert_eq!(times["release_to_paste_ms"], started + 12 - released);
+        if expected == "Confirmed" {
+            assert_eq!(times["press_to_observed_ms"], started + 35);
+            assert_eq!(times["release_to_observed_ms"], started + 35 - released);
+        } else {
+            assert!(times.get("press_to_observed_ms").is_none());
+            assert!(times.get("release_to_observed_ms").is_none());
+        }
+        for key in [
+            "job_started",
+            "socket_started",
+            "prepared",
+            "delivery_started",
+            "http_started",
+        ] {
+            assert!(times[key].is_number(), "{key}");
+        }
         assert_eq!(report["restored_clipboard"], true);
         assert_eq!(
             ui,

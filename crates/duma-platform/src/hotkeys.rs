@@ -21,6 +21,10 @@ pub struct HotkeyEvent {
     pub at: Instant,
 }
 
+/// Names the blocking-only copy of the spell check shortcut that includes Fn.
+#[cfg(target_os = "macos")]
+const SPELL_CHECK_OVER_FN: &str = "spell_check_over_fn";
+
 #[derive(Debug)]
 struct State {
     names: HashMap<Hotkey, String>,
@@ -61,6 +65,57 @@ fn add_hands_free(wanted: &mut HashMap<String, Hotkey>) {
     if !wanted.values().any(|k| *k == latch) {
         wanted.insert("latch".into(), latch);
     }
+    add_spell_check_over_fn(wanted);
+}
+
+/// Blocks the spell check shortcut while Fn is held too. An explicit Fn binding wins.
+#[cfg(target_os = "macos")]
+fn add_spell_check_over_fn(wanted: &mut HashMap<String, Hotkey>) {
+    use handy_keys::Modifiers;
+    let Some(&spell) = wanted.get("spell_check") else {
+        return;
+    };
+    if spell.modifiers.contains(Modifiers::FN) {
+        return;
+    }
+    let with_fn = Hotkey {
+        modifiers: spell.modifiers | Modifiers::FN,
+        key: spell.key,
+    };
+    // Sides do not separate two shortcuts: both sides of a modifier can be held.
+    let groups = |m: Modifiers| {
+        [
+            Modifiers::CMD,
+            Modifiers::SHIFT,
+            Modifiers::CTRL,
+            Modifiers::OPT,
+        ]
+        .map(|group| m.intersects(group))
+    };
+    if !wanted.values().any(|k| {
+        k.key == with_fn.key
+            && k.modifiers.contains(Modifiers::FN)
+            && groups(k.modifiers) == groups(with_fn.modifiers)
+    }) {
+        wanted.insert(SPELL_CHECK_OVER_FN.into(), with_fn);
+    }
+}
+
+/// Whether `event` still holds what a held Fn shortcut needs. Extra modifiers, such as
+/// a chord typed during dictation, do not end it.
+#[cfg(target_os = "macos")]
+fn still_holds_fn_shortcut(shortcut: handy_keys::Modifiers, event: handy_keys::Modifiers) -> bool {
+    use handy_keys::Modifiers;
+    let used = [
+        Modifiers::CMD,
+        Modifiers::SHIFT,
+        Modifiers::CTRL,
+        Modifiers::OPT,
+    ]
+    .into_iter()
+    .filter(|&group| shortcut.intersects(group))
+    .fold(Modifiers::FN, |used, group| used | group);
+    shortcut.matches(event & used)
 }
 
 impl State {
@@ -76,15 +131,42 @@ impl State {
         };
         #[cfg(not(target_os = "macos"))]
         let pressed = raw.is_key_down;
+        #[cfg(target_os = "macos")]
+        let spell_check_ignores_fn = self.names.values().any(|n| n == SPELL_CHECK_OVER_FN);
         for (&hotkey, name) in &self.names {
-            let modifiers_match = hotkey.modifiers.matches(raw.modifiers);
+            #[cfg(target_os = "macos")]
+            let modifiers = {
+                // The spell check shortcut itself matches with or without Fn, so that
+                // letting go of Fn mid-chord neither releases nor presses it again.
+                if name == SPELL_CHECK_OVER_FN {
+                    continue;
+                }
+                if name == "spell_check" && spell_check_ignores_fn {
+                    raw.modifiers & !handy_keys::Modifiers::FN
+                } else {
+                    raw.modifiers
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let modifiers = raw.modifiers;
+            let modifiers_match = hotkey.modifiers.matches(modifiers);
             let changed = if pressed {
                 modifiers_match && hotkey.key == raw.key && self.held.insert(hotkey)
             } else {
                 let released = if raw.key.is_some() {
                     hotkey.key == raw.key
                 } else {
-                    !modifiers_match
+                    #[cfg(target_os = "macos")]
+                    let still_held = if hotkey.key.is_none()
+                        && hotkey.modifiers.contains(handy_keys::Modifiers::FN)
+                    {
+                        still_holds_fn_shortcut(hotkey.modifiers, modifiers)
+                    } else {
+                        modifiers_match
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let still_held = modifiers_match;
+                    !still_held
                 };
                 released && self.held.remove(&hotkey)
             };
@@ -337,6 +419,157 @@ mod tests {
                 [(name.to_owned(), true), (name.to_owned(), false)]
             );
         }
+    }
+
+    /// Feeds listener events through the bindings Mac registers. Returns what was
+    /// forwarded and which key presses the listener would hide from the focused app.
+    #[cfg(target_os = "macos")]
+    fn run_chord(
+        bindings: &[(&str, &str)],
+        events: &[(Option<handy_keys::Key>, bool, handy_keys::Modifiers)],
+    ) -> (Vec<(String, bool)>, Vec<bool>) {
+        use handy_keys::{KeyEvent, Modifiers};
+        let mut wanted = bindings
+            .iter()
+            .map(|(name, key)| ((*name).to_owned(), key.parse().unwrap()))
+            .collect();
+        super::add_hands_free(&mut wanted);
+        let (sender, rx) = std::sync::mpsc::channel();
+        let mut state = super::State {
+            names: wanted.into_iter().map(|(name, key)| (key, name)).collect(),
+            held: std::collections::HashSet::new(),
+            events: sender,
+            option_key: None,
+        };
+        let mut before = Modifiers::empty();
+        let mut blocked = Vec::new();
+        for &(key, is_key_down, modifiers) in events {
+            if key.is_some() && is_key_down {
+                blocked.push(
+                    state
+                        .names
+                        .keys()
+                        .any(|h| h.modifiers.matches(modifiers) && h.key == key),
+                );
+            }
+            state
+                .forward(&KeyEvent {
+                    modifiers,
+                    key,
+                    is_key_down,
+                    changed_modifier: key.is_none().then(|| before ^ modifiers),
+                })
+                .unwrap();
+            before = modifiers;
+        }
+        let sent = rx.try_iter().map(|e| (e.name, e.pressed)).collect();
+        (sent, blocked)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn named(events: &[(&str, bool)]) -> Vec<(String, bool)> {
+        events
+            .iter()
+            .map(|(name, pressed)| ((*name).to_owned(), *pressed))
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spell_check_chord_during_fn_dictation_keeps_fn_held() {
+        use handy_keys::{Key, Modifiers};
+        let fun = Modifiers::FN;
+        let cmd = fun | Modifiers::CMD_LEFT;
+        let both = cmd | Modifiers::OPT_LEFT;
+        for (binding, key) in [("Cmd+Alt+U", Key::U), ("Cmd+Alt+J", Key::J)] {
+            // Release Cmd first, then Option first.
+            for remaining in [fun | Modifiers::OPT_LEFT, cmd] {
+                let (sent, blocked) = run_chord(
+                    &[("dictate", "Fn"), ("spell_check", binding)],
+                    &[
+                        (None, true, fun),
+                        (None, true, cmd),
+                        (None, true, both),
+                        (Some(key), true, both),
+                        (Some(key), true, both), // autorepeat
+                        (Some(key), false, both),
+                        (None, false, remaining),
+                        (None, false, fun),
+                        (None, false, Modifiers::empty()),
+                    ],
+                );
+                assert_eq!(
+                    sent,
+                    named(&[
+                        ("dictate", true),
+                        ("spell_check", true),
+                        ("spell_check", false),
+                        ("dictate", false),
+                    ])
+                );
+                assert_eq!(blocked, [true, true]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn letting_go_of_fn_mid_chord_does_not_repeat_spell_check() {
+        use handy_keys::{Key, Modifiers};
+        let chord = Modifiers::CMD_RIGHT | Modifiers::OPT_RIGHT;
+        let both = chord | Modifiers::FN;
+        let (sent, blocked) = run_chord(
+            &[("dictate", "Fn"), ("spell_check", "Cmd+Alt+U")],
+            &[
+                (None, true, Modifiers::FN),
+                (None, true, both),
+                (Some(Key::U), true, both),
+                (None, false, chord),
+                (Some(Key::U), true, chord), // autorepeat
+                (Some(Key::U), false, chord),
+            ],
+        );
+        assert_eq!(
+            sent,
+            named(&[
+                ("dictate", true),
+                ("spell_check", true),
+                ("dictate", false),
+                ("spell_check", false),
+            ])
+        );
+        assert_eq!(blocked, [true, true]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_fn_shortcut_wins_over_spell_check_during_dictation() {
+        use handy_keys::{Key, Modifiers};
+        let both = Modifiers::FN | Modifiers::CMD_LEFT | Modifiers::OPT_LEFT;
+        let (sent, _) = run_chord(
+            &[
+                ("dictate", "Fn"),
+                ("spell_check", "Cmd+Alt+U"),
+                ("paste_last", "Fn+CmdLeft+Alt+U"),
+            ],
+            &[(Some(Key::U), true, both), (Some(Key::U), false, both)],
+        );
+        assert_eq!(sent, named(&[("paste_last", true), ("paste_last", false)]));
+
+        // Fn+Space stays hands free when spell check is bare Space.
+        let (sent, _) = run_chord(
+            &[("dictate", "Fn"), ("spell_check", "Space")],
+            &[(Some(Key::Space), true, Modifiers::FN)],
+        );
+        assert_eq!(sent, named(&[("latch", true)]));
+
+        // Without Fn dictation, Fn+chord is left to the focused app.
+        let (sent, blocked) = run_chord(
+            &[("dictate", "Ctrl+Alt+Space"), ("spell_check", "Cmd+Alt+U")],
+            &[(Some(Key::U), true, both)],
+        );
+        assert_eq!(sent, []);
+        assert_eq!(blocked, [false]);
     }
 
     #[test]

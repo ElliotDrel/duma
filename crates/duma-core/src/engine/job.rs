@@ -68,6 +68,43 @@ fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
     focus
 }
 
+/// Accessibility reads and Copy can stall for seconds, so they run off the engine.
+fn read_selection(
+    desktop: &impl Ports,
+    settings: &Settings,
+) -> (Focus, Instant, Option<&'static str>, Result<String>) {
+    let focus = capture(desktop, settings);
+    let focused = Instant::now();
+    let private = settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
+    let (source, text) = if private {
+        (
+            None,
+            Err(anyhow!("Spell check is unavailable in excluded apps.")),
+        )
+    } else if focus.info.is_secure {
+        (None, Err(anyhow!("Cannot check a password field.")))
+    } else if let Some(text) = focus
+        .state
+        .selected_text
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        (Some("accessibility"), Ok(text.clone()))
+    // Some editors expose a selected space through Accessibility for a real selection.
+    // Avoid Copy at a known empty caret: editors can copy the entire line.
+    } else if focus.state.selection.is_some_and(|(_, len)| len > 0)
+        && !text::is_terminal(&focus.app)
+    {
+        let copied = desktop
+            .copy_selection(&focus)
+            .and_then(|text| text.ok_or_else(|| anyhow!("Select some text first.")));
+        (Some("clipboard"), copied)
+    } else {
+        (None, Err(anyhow!("Select some text first.")))
+    };
+    (focus, focused, source, text)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Audio {
@@ -76,6 +113,8 @@ enum Audio {
     Reused(Uuid),
     Failed(String),
 }
+
+type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
 pub(super) enum Ready {
     Paste(String),
@@ -110,14 +149,14 @@ impl<P: Ports> Job<P> {
             id: Uuid::now_v7(),
             at,
             started_at: now_rfc3339(),
-            timings: BTreeMap::new(),
+            timings: BTreeMap::from([("job_started", at.elapsed().as_millis())]),
             stage: Stage::SignIn,
             audio: Audio::Skipped,
             evidence: serde_json::Map::new(),
         }
     }
 
-    fn mark(&mut self, name: &'static str) {
+    pub(super) fn mark(&mut self, name: &'static str) {
         self.timings.insert(name, self.at.elapsed().as_millis());
     }
     pub(super) fn show_while_latest(&mut self, current: watch::Receiver<Uuid>) {
@@ -141,9 +180,11 @@ impl<P: Ports> Job<P> {
         result: Option<Result<Ready>>,
         last: &mut Last,
     ) -> UiEvent {
+        self.mark("delivery_started");
         let result = match result {
             Some(Ok(Ready::Paste(mut text))) => {
                 let target = capture(&self.ports, &self.snapshot.settings);
+                self.mark("target_ready");
                 if action == Action::Dictate {
                     let before = target
                         .state
@@ -237,7 +278,11 @@ impl<P: Ports> Job<P> {
         self.snapshot.log.event("run_completed", data);
     }
 
-    async fn previous(&mut self, last: &mut Last, latest: Latest) -> Result<String> {
+    async fn previous(
+        &mut self,
+        shared: &tokio::sync::Mutex<Last>,
+        latest: Latest,
+    ) -> Result<String> {
         let raw = latest == Latest::Dictation;
         let empty = if raw {
             "No dictation to paste yet."
@@ -245,11 +290,13 @@ impl<P: Ports> Job<P> {
             "Nothing to paste yet."
         };
         // A failed paste offers explicit recovery. Don't wait for or substitute a remote run.
+        let last = shared.lock().await;
         let local = if raw {
             last.dictation.is_some()
         } else {
             last.pending
         };
+        drop(last);
         let newest = if local {
             Ok(None)
         } else {
@@ -258,6 +305,7 @@ impl<P: Ports> Job<P> {
                 .newest(self.ports.backend(), latest)
                 .await
         };
+        let mut last = shared.lock().await;
         match newest {
             Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
                 let mut text = run.text;
@@ -302,15 +350,23 @@ impl<P: Ports> Job<P> {
         Ok(text.clone())
     }
 
+    fn require_sign_in(&self) -> Result<()> {
+        if !self.snapshot.session.account().signed_in {
+            (self.snapshot.ui)(UiEvent::ShowSettings);
+            bail!(backend::SIGN_IN);
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare(
         &mut self,
         action: Action,
         release: watch::Receiver<Recording>,
-        last: &mut Last,
+        last: &tokio::sync::Mutex<Last>,
     ) -> Result<Ready> {
-        if !self.snapshot.session.account().signed_in {
-            (self.snapshot.ui)(UiEvent::ShowSettings);
-            bail!(backend::SIGN_IN);
+        self.require_sign_in()?;
+        if action == Action::SpellCheck {
+            return self.spell().await;
         }
         if matches!(action, Action::PasteLast | Action::PasteRaw) {
             self.stage = Stage::LastResult;
@@ -326,26 +382,30 @@ impl<P: Ports> Job<P> {
                 .await?;
             return Ok(Ready::Paste(text));
         }
-        if action == Action::Dictate {
-            return self.dictate(release).await;
-        }
+        self.dictate(release).await
+    }
+
+    async fn spell(&mut self) -> Result<Ready> {
         self.stage = Stage::Selection;
-        let focus = capture(&self.ports, &self.snapshot.settings);
+        let desktop = self.ports.clone();
+        let settings = self.snapshot.settings.clone();
+        self.mark("focus_started");
+        let (focus, focused, from, source) =
+            tokio::task::spawn_blocking(move || read_selection(&desktop, &settings)).await?;
+        self.timings
+            .insert("focus_ready", focused.duration_since(self.at).as_millis());
+        self.mark("selection_ready");
         self.note_focus(&focus);
-        let private = self
-            .snapshot
-            .settings
-            .is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
-        ensure!(!private, "Spell check is unavailable in excluded apps.");
-        ensure!(!focus.info.is_secure, "Cannot check a password field.");
-        let source = self.selection(&focus)?;
+        if let Some(from) = from {
+            self.evidence.insert("selection_source".into(), json!(from));
+        }
+        let source = source?;
         ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
             source.chars().count() <= 20_000,
             "That selection is too long to spell check."
         );
         self.stage = Stage::SpellCheck;
-        self.working("Spell check");
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
         let result = self.polish("spellcheck", &source, &focus, None).await;
@@ -381,8 +441,11 @@ impl<P: Ports> Job<P> {
         // Capture polish context at key-down, even if macOS stalls opening the mic.
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
-        let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
+        self.mark("focus_started");
+        let focus =
+            tokio::task::spawn_blocking(move || (capture(&desktop, &settings), Instant::now()));
         let (tx, rx) = mpsc::unbounded_channel();
+        self.mark("mic_opening");
         let stop = self
             .ports
             .record(self.snapshot.settings.microphone.take(), tx)
@@ -391,19 +454,24 @@ impl<P: Ports> Job<P> {
         let ready = Instant::now();
         let mut live = self.start_live(rx);
         let released = self.wait_for_stop(release).await?;
+        if let Some(at) = released {
+            self.timings
+                .insert("key_released", at.duration_since(self.at).as_millis());
+        }
+        self.mark("mic_stopping");
         let (samples, stats) = stop()?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
         if self.snapshot.settings.capture.save_audio && !samples.is_empty() {
+            self.mark("audio_save_started");
             let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
             self.audio = match wav_bytes(&samples).and_then(|wav| Ok(std::fs::write(&path, wav)?)) {
                 Ok(()) => Audio::Saved(path),
                 Err(error) => Audio::Failed(error.to_string()),
             };
+            self.mark("audio_save_done");
         }
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
-        self.timings
-            .insert("key_released", at.duration_since(self.at).as_millis());
         ensure!(at >= ready, "shortcut released before microphone ready");
         ensure!(!samples.is_empty(), "no input received");
         ensure!(
@@ -414,7 +482,9 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Transcription;
         self.working("Transcribing");
         let spoken = self.transcript(&mut live).await?;
-        let focus = focus.await?;
+        let (focus, focused) = focus.await?;
+        self.timings
+            .insert("focus_ready", focused.duration_since(self.at).as_millis());
         self.note_focus(&focus);
         let before_cursor =
             focus.state.text.as_deref().map(|t| {
@@ -426,20 +496,20 @@ impl<P: Ports> Job<P> {
         Ok(Ready::Paste(output))
     }
 
-    fn start_live(
-        &self,
-        rx: mpsc::UnboundedReceiver<Vec<i16>>,
-    ) -> JoinSet<Result<transcribe::Transcript, backend::Error>> {
+    fn start_live(&mut self, rx: mpsc::UnboundedReceiver<Vec<i16>>) -> Live {
         let source = if matches!(self.audio, Audio::Reused(_)) {
             transcribe::AudioSource::Recording
         } else {
             transcribe::AudioSource::Microphone
         };
+        self.mark("live_started");
+        let at = self.at;
         let speech = self.ports.clone();
         let session = std::sync::Arc::clone(&self.snapshot.session);
         let mut live = JoinSet::new();
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
+            let socket_started = at.elapsed().as_millis();
             let mut record = speech.live(&secret, rx, source).await;
             if let Some(error) = &mut record.error {
                 // A server message or socket close reason can echo the bearer credential.
@@ -451,22 +521,20 @@ impl<P: Ports> Job<P> {
                     session.forget_secret().await;
                 }
             }
-            Ok::<_, backend::Error>(record)
+            Ok::<_, backend::Error>((socket_started, record))
         });
         live
     }
 
-    async fn transcript(
-        &mut self,
-        live: &mut JoinSet<Result<transcribe::Transcript, backend::Error>>,
-    ) -> Result<String> {
+    async fn transcript(&mut self, live: &mut Live) -> Result<String> {
         let failure = "Transcription failed, so try again.";
-        let record = live
+        let (socket_started, record) = live
             .join_next()
             .await
             .expect("one live transcription was started")
             .map_err(|_| anyhow!(failure))?
             .map_err(|error| anyhow!(error.message(failure)))?;
+        self.timings.insert("socket_started", socket_started);
         self.mark("transcript_done");
         self.evidence.insert("transcript".into(), json!(record));
         ensure!(record.error.is_none(), failure);
@@ -596,7 +664,6 @@ impl<P: Ports> Job<P> {
     }
 
     fn note_target(&mut self, focus: &Focus) {
-        self.mark("focus_ready");
         self.evidence.insert(
             "target".into(),
             json!({
@@ -627,29 +694,6 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn selection(&mut self, focus: &Focus) -> Result<String> {
-        if let Some(text) = focus
-            .state
-            .selected_text
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            self.evidence
-                .insert("selection_source".into(), json!("accessibility"));
-            return Ok(text.clone());
-        }
-        // Some editors expose a selected space through Accessibility for a real selection.
-        // Avoid Copy at a known empty caret: editors can copy the entire line.
-        if focus.state.selection.is_some_and(|(_, len)| len > 0) && !text::is_terminal(&focus.app) {
-            self.evidence
-                .insert("selection_source".into(), json!("clipboard"));
-            if let Some(text) = self.ports.copy_selection(focus)? {
-                return Ok(text);
-            }
-        }
-        bail!("Select some text first.")
-    }
-
     async fn polish(
         &mut self,
         mode: &str,
@@ -657,6 +701,7 @@ impl<P: Ports> Job<P> {
         focus: &Focus,
         before: Option<&str>,
     ) -> Result<String> {
+        self.mark("context_started");
         // The polish function rejects longer values, and a long tab title is common.
         let clip = |value: &Option<String>, max| {
             value
@@ -677,10 +722,14 @@ impl<P: Ports> Job<P> {
         }
         self.mark("polish_sent");
         let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        self.mark("access_started");
         let result = self
             .snapshot
             .session
-            .polish(self.ports.backend(), body)
+            .polish(self.ports.backend(), body, || {
+                self.timings
+                    .insert("http_started", self.at.elapsed().as_millis());
+            })
             .await;
         self.mark("polish_done");
         let failure = "Spell check failed, so try again.";
@@ -689,6 +738,9 @@ impl<P: Ports> Job<P> {
                 .insert("polish_error".into(), json!(format!("{error:?}")));
             anyhow!(error.message(failure))
         })?;
+        if let Some(timings) = polished.server_timings {
+            self.evidence.insert("server_timings".into(), timings);
+        }
         self.evidence.insert("model".into(), json!(polished.model));
         let output = text::strip_wrapping(&polished.text);
         ensure!(!output.trim().is_empty(), failure);
@@ -722,13 +774,26 @@ impl<P: Ports> Job<P> {
             duma_platform::ClipboardAfter::Restore
         };
         self.mark("paste_started");
-        let report = self.ports.paste(text, target, after)?;
-        if let Some(released) = self.timings.get("key_released") {
-            let sent = self.timings["paste_started"] + u128::from(report.paste_sent_ms);
-            self.timings
-                .insert("release_to_paste_ms", sent.saturating_sub(*released));
-        }
+        let report = self.ports.paste(text, target, after);
         self.mark("paste_finished");
+        let report = report?;
+        let start = self.timings["paste_started"];
+        let released = self.timings.get("key_released").copied();
+        let sent = start + u128::from(report.paste_sent_ms);
+        self.timings.insert("press_to_paste_ms", sent);
+        if let Some(released) = released {
+            self.timings
+                .insert("release_to_paste_ms", sent.saturating_sub(released));
+        }
+        // An unreadable or reformatted field has no observed insertion timestamp.
+        if let Some(ms) = report.paste_observed_ms {
+            let observed = start + u128::from(ms);
+            self.timings.insert("press_to_observed_ms", observed);
+            if let Some(released) = released {
+                self.timings
+                    .insert("release_to_observed_ms", observed.saturating_sub(released));
+            }
+        }
         Ok(report)
     }
 }

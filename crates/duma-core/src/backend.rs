@@ -297,6 +297,9 @@ struct Token {
 pub(crate) struct Polished {
     pub text: String,
     pub model: String,
+    // Older functions return only text and model.
+    #[serde(default)]
+    pub server_timings: Option<Value>,
 }
 
 fn now() -> i64 {
@@ -467,8 +470,10 @@ impl Session {
         backend: &impl Backend,
         path: &str,
         body: Option<Value>,
+        on_access: impl FnOnce(),
     ) -> Result<Value, Error> {
         let access = self.credential(backend, Credential::Access).await?;
+        on_access();
         let result = backend.send(path, Some(&access), body).await;
         if matches!(result, Err(Error::Unauthorized)) {
             self.cache.lock().await.access = None;
@@ -480,8 +485,9 @@ impl Session {
         self: &Arc<Self>,
         backend: &impl Backend,
         body: Value,
+        on_access: impl FnOnce(),
     ) -> Result<Polished, Error> {
-        let response = self.request(backend, POLISH, Some(body)).await?;
+        let response = self.request(backend, POLISH, Some(body), on_access).await?;
         serde_json::from_value(response).map_err(|_| Error::Other)
     }
 
@@ -496,7 +502,7 @@ impl Session {
             .collect::<Vec<_>>()
             .join(",");
         let path = format!("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.({list})");
-        let rows = self.request(backend, &path, None).await?;
+        let rows = self.request(backend, &path, None, || {}).await?;
         let mut inputs = std::collections::HashMap::new();
         for row in rows.as_array().ok_or(Error::Other)? {
             let id = row["id"].as_str().ok_or(Error::Other)?;
@@ -516,7 +522,7 @@ impl Session {
         } else {
             NEWEST
         };
-        let rows = self.request(backend, path, None).await?;
+        let rows = self.request(backend, path, None, || {}).await?;
         let Some(output) = rows[0]["output"].as_str() else {
             return Ok(None);
         };
