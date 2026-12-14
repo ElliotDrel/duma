@@ -15,6 +15,7 @@ pub struct Hotkeys {
     pub dictate: String,
     /// Replace the selected text with a spelling- and grammar-corrected version.
     pub spell_check: String,
+    pub solve_math: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
     pub paste_last: String,
     /// Paste the last dictation as transcribed, before cleanup.
@@ -62,6 +63,10 @@ impl Default for Capture {
 pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_menu_bar_icon: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub math_dictation: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub math_spell_check: bool,
     pub hotkeys: Hotkeys,
     /// Input device ID; `None` uses the system default.
     pub microphone: Option<String>,

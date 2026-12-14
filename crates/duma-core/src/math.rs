@@ -1,0 +1,348 @@
+//! Solve only complete, bounded math spans. Prose and invalid equations pass through verbatim.
+use num_rational::BigRational as Number;
+use num_traits::{One, Signed, Zero};
+use regex::Regex;
+use std::sync::LazyLock;
+
+// Don't restart inside an unsupported expression or a word. Keep newlines as boundaries.
+static SPAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:[0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?|\.[0-9]+|\b(?:[A-Z]{1,8}|[a-z])\b|[()+*/%=^-]|[ \t])+",
+    )
+    .expect("math span")
+});
+
+/// Count each spoken number once for the cleanup length check, leaving prose intact.
+pub(crate) fn compact_numbers(text: &str) -> std::borrow::Cow<'_, str> {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|",
+            r"twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
+            r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|",
+            r"million|billion|trillion)\b[ -]*)+"
+        ))
+        .expect("spoken numbers")
+    });
+    NUMBER.replace_all(text, "0 ")
+}
+
+pub(crate) fn solve(text: &str) -> String {
+    if !text.contains('=') {
+        return text.to_owned();
+    }
+    SPAN.replace_all(text, |caps: &regex::Captures<'_>| {
+        let m = caps.get(0).expect("full match");
+        let span = m.as_str();
+        let mut expr = span.trim();
+        // List markers and isolated prose words are outside the equation.
+        if let Some((prefix, rest)) = expr.split_once(char::is_whitespace)
+            && (matches!(prefix, "-" | "*")
+                || (prefix.chars().all(char::is_alphabetic)
+                    && rest
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_digit() || c == '(')))
+        {
+            expr = rest.trim_start();
+        }
+        let mut trailing = 0;
+        if let Some((head, tail)) = expr.rsplit_once(char::is_whitespace)
+            && head.trim_end().ends_with('=')
+            && matches!(tail, "a" | "I" | "A")
+            && text[m.end()..].starts_with(char::is_alphabetic)
+        {
+            trailing = expr.len() - head.trim_end().len();
+            expr = head.trim_end();
+        }
+        if !expr.contains('=') || expr.len() > 256 {
+            return span.to_owned();
+        }
+        let end = m.start() + span.trim_end().len() - trailing;
+        let start = end - expr.len();
+        let before = &text[..start];
+        let after = &text[end..];
+        if before.ends_with(|c: char| c.is_alphanumeric() || "_.$^×÷".contains(c))
+            || after.starts_with(|c: char| c.is_alphanumeric() || "_>×÷".contains(c))
+            || after.trim_start().starts_with("->")
+        {
+            return span.to_owned();
+        }
+        let Some(answer) = equation(expr) else {
+            return span.to_owned();
+        };
+        let spaced = expr
+            .split('*')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" * ");
+        format!(
+            "{}{spaced}{answer}{}",
+            &text[m.start()..start],
+            &text[end..m.end()]
+        )
+    })
+    .into_owned()
+}
+
+// A linear expression is a*x + b. Reject nonlinear operations at the point of use.
+#[derive(Default)]
+struct Linear {
+    a: Number,
+    b: Number,
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    variable: Option<&'a str>,
+}
+
+impl<'a> Parser<'a> {
+    fn eat(&mut self, ch: char) -> bool {
+        self.rest = self.rest.trim_start();
+        if let Some(rest) = self.rest.strip_prefix(ch) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sum(&mut self) -> Option<Linear> {
+        let mut x = self.product()?;
+        while self.eat('+') || self.rest.starts_with('-') {
+            let y = self.product()?;
+            x.a += y.a;
+            x.b += y.b;
+        }
+        Some(x)
+    }
+
+    fn product(&mut self) -> Option<Linear> {
+        let mut x = self.atom()?;
+        loop {
+            if self.eat('*') {
+                let y = self.atom()?;
+                if !x.a.is_zero() && !y.a.is_zero() {
+                    return None;
+                }
+                x.a = x.a * &y.b + y.a * &x.b;
+                x.b *= y.b;
+            } else if self.eat('/') {
+                let y = self.atom()?;
+                if !y.a.is_zero() || y.b.is_zero() {
+                    return None;
+                }
+                x.a /= &y.b;
+                x.b /= y.b;
+            } else {
+                return Some(x);
+            }
+        }
+    }
+
+    fn atom(&mut self) -> Option<Linear> {
+        let negative = self.eat('-');
+        let mut x = if self.eat('(') {
+            let x = self.sum()?;
+            if !self.eat(')') {
+                return None;
+            }
+            x
+        } else if self.rest.starts_with(char::is_alphabetic) {
+            let name = self.take_while(char::is_alphabetic);
+            if self.variable.replace(name).is_some_and(|v| v != name) {
+                return None;
+            }
+            Linear {
+                a: Number::one(),
+                ..Linear::default()
+            }
+        } else {
+            let raw = self.take_while(|c| c.is_ascii_digit() || c == ',');
+            let mut groups = raw.split(',');
+            let first = groups.next()?;
+            if raw.contains(',') && (first.len() > 3 || groups.any(|g| g.len() != 3)) {
+                return None;
+            }
+            let mut digits = raw.replace(',', "");
+            let fraction = if let Some(tail) = self.rest.strip_prefix('.') {
+                self.rest = tail;
+                self.take_while(|c| c.is_ascii_digit())
+            } else {
+                ""
+            };
+            digits.push_str(fraction);
+            let b = Number::new(
+                digits.parse().ok()?,
+                format!("1{}", "0".repeat(fraction.len())).parse().ok()?,
+            );
+            Linear {
+                b,
+                ..Linear::default()
+            }
+        };
+        if negative {
+            x.a = -x.a;
+            x.b = -x.b;
+        }
+        if self.eat('%') {
+            x.a /= Number::from_integer(100.into());
+            x.b /= Number::from_integer(100.into());
+        }
+        Some(x)
+    }
+
+    fn take_while(&mut self, f: impl Fn(char) -> bool) -> &'a str {
+        let (token, rest) = self
+            .rest
+            .split_at(self.rest.find(|c| !f(c)).unwrap_or(self.rest.len()));
+        self.rest = rest;
+        token
+    }
+}
+
+fn equation(expr: &str) -> Option<String> {
+    let mut parser = Parser {
+        rest: expr,
+        variable: None,
+    };
+    let left = parser.sum()?;
+    if !parser.eat('=') {
+        return None;
+    }
+
+    if parser.rest.is_empty()
+        && parser.variable.is_none()
+        && expr.contains(['+', '-', '*', '/', '%'])
+    {
+        return Some(render(&left.b, expr));
+    }
+    let right = parser.sum()?;
+    let name = parser.variable?;
+    let (lhs, rhs) = expr.split_once('=')?;
+    if lhs.trim() == name || rhs.trim() == name {
+        return None;
+    }
+    let coefficient = left.a - right.a;
+    if !expr.contains(['+', '-', '*', '/']) || !parser.rest.is_empty() || coefficient.is_zero() {
+        return None;
+    }
+    let result = (right.b - left.b) / coefficient;
+    Some(format!(" -> {name}={}", render(&result, expr)))
+}
+
+fn integer(s: &str, expr: &str) -> String {
+    if !expr.contains(',') {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    for (i, c) in s.char_indices() {
+        if i > 0 && !s[..i].ends_with('-') && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn render(n: &Number, expr: &str) -> String {
+    let whole = |v: &str| integer(v, expr);
+    if n.is_integer() {
+        return whole(&n.to_integer().to_string());
+    }
+    let mut out = if expr.contains('/') || expr.contains(char::is_alphabetic) {
+        format!(
+            "{}/{}=",
+            whole(&n.numer().to_string()),
+            whole(&n.denom().to_string())
+        )
+    } else {
+        String::new()
+    };
+    let scale = Number::from_integer(100_000.into());
+    let rounded = (n * scale).round().to_integer();
+    if rounded.is_negative() {
+        out.push('-');
+    }
+    let digits = format!("{:06}", rounded.abs());
+    let (units, decimal) = digits.split_at(digits.len() - 5);
+    out.push_str(&whole(units));
+    // A reduced denominator with any other prime factor repeats in base ten.
+    let mut d = n.denom().clone();
+    for factor in [2_u8, 5] {
+        while (&d % factor).is_zero() {
+            d /= factor;
+        }
+    }
+    let places = if d.is_one() {
+        decimal.trim_end_matches('0')
+    } else {
+        decimal
+    };
+    if !places.is_empty() {
+        out.push('.');
+        out.push_str(places);
+    }
+    if !d.is_one() {
+        out.push_str("...");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solve;
+    #[test]
+    fn examples() {
+        for (source, expected) in [
+            (
+                "the answer is 1440000/120000= and that means...",
+                "the answer is 1440000/120000=12 and that means...",
+            ),
+            ("900,000+180,000=", "900,000+180,000=1,080,000"),
+            ("900000+180000=", "900000+180000=1080000"),
+            ("3250=1400+(CS+1140)", "3250=1400+(CS+1140) -> CS=710"),
+            ("(108-92)/(6*3)=", "(108-92)/(6 * 3)=8/9=0.88889..."),
+            (
+                "((200 * 8)+(600 * 12))/(600+500)=",
+                "((200 * 8)+(600 * 12))/(600+500)=8",
+            ),
+            (
+                "  1/2=, 1/6=\r\n-2 * 3=  ",
+                "  1/2=1/2=0.5, 1/6=1/6=0.16667...\r\n-2 * 3=-6  ",
+            ),
+            ("0.1+0.2= and 20%*50=", "0.1+0.2=0.3 and 20% * 50=10"),
+            ("x*3-1=2+x", "x * 3-1=2+x -> x=3/2=1.5"),
+            ("a 2+2= and 3+4= I think", "a 2+2=4 and 3+4=7 I think"),
+            ("- 2+2=\nHomework - 12/4=", "- 2+2=4\nHomework - 12/4=3"),
+            ("x+5=2", "x+5=2 -> x=-3"),
+            ("1/128=", "1/128=1/128=0.00781"),
+        ] {
+            assert_eq!(solve(source), expected, "{source}");
+            assert_eq!(solve(expected), expected, "second pass over {expected}");
+        }
+    }
+    #[test]
+    fn ambiguous_or_unsupported() {
+        for s in [
+            "x=2",
+            "x=-3",
+            "let x = 1/2",
+            "1=1",
+            "2=",
+            "2+2=5",
+            "4/0=",
+            "x*x=4",
+            "1+2==",
+            "(3+2=",
+            "1,00+2=",
+            "x+y=5",
+            "2^3+1=",
+            "version2+2=",
+            "2+2=foo",
+            "no * change",
+            "3+2= 5",
+        ] {
+            assert_eq!(solve(s), s, "{s}");
+        }
+    }
+}

@@ -2097,6 +2097,7 @@ fn registered_shortcuts_round_trip_at_the_boundary() {
     let expected = [
         Action::Dictate,
         Action::SpellCheck,
+        Action::SolveMath,
         Action::PasteLast,
         Action::PasteRaw,
         Action::Cancel,
@@ -2358,4 +2359,86 @@ async fn retry_polish_reports_failure_and_keeps_the_source_recording() {
     assert_eq!(item.recording_id, id);
     assert!(item.has_audio);
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn solve_selection_is_local_and_keeps_misspellings() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| w.keychain = None);
+    rig.fake.world().selection = "  teh answr is 3*4= today.\r\n".into();
+    rig.pulse(SOLVE_MATH, Instant::now());
+    rig.assert_pasted(&rig.finish(), "  teh answr is 3 * 4=12 today.\r\n");
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    let history = history_of(&rig);
+    assert_eq!(
+        history[0].original.as_deref(),
+        Some("  teh answr is 3*4= today.\r\n")
+    );
+    assert_eq!(history[0].action, "solve_math");
+    rig.fake.world().selection = "teh 3*4=12".into();
+    rig.press(Action::SolveMath);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn math_runs_only_on_the_enabled_final_output() {
+    for dictate in [true, false] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = dictate;
+        settings.math_spell_check = !dictate;
+        rig.engine.set_settings(settings).unwrap();
+        {
+            let mut w = rig.fake.world();
+            w.selection = "teh result is 3+4=".into();
+            w.live.text = "the result is three plus four equals".into();
+            w.answer = "The result is 3+4=.".into();
+        }
+        let expected = |on| {
+            if on {
+                "The result is 3+4=7."
+            } else {
+                "The result is 3+4=."
+            }
+        };
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), expected(!dictate));
+        rig.assert_pasted(&rig.dictate(), &format!(" {}", expected(dictate)));
+        let w = rig.fake.world();
+        assert_eq!(
+            w.requests[0]["context"]["math_mode"]
+                .as_bool()
+                .unwrap_or(false),
+            !dictate
+        );
+        assert_eq!(
+            w.requests[1]["context"]["math_mode"]
+                .as_bool()
+                .unwrap_or(false),
+            dictate
+        );
+    }
+}
+
+#[test]
+fn spoken_numbers_can_contract_without_dropping_prose() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    {
+        let mut w = rig.fake.world();
+        w.live.text =
+            "one million four hundred forty thousand divided by one hundred twenty thousand equals"
+                .into();
+        w.answer = "1440000/120000=".into();
+    }
+    rig.assert_pasted(&rig.dictate(), "1440000/120000=12");
+    let prose = "please keep the rest of the words in this message about three plus four equals";
+    rig.fake.world().live.text = prose.into();
+    rig.fake.world().answer = "3+4=".into();
+    rig.assert_pasted(
+        &rig.dictate(),
+        " Please keep the rest of the words in this message about three plus four equals",
+    );
 }

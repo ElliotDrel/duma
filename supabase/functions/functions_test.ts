@@ -530,3 +530,16 @@ Deno.test("successful polish reports numeric server timings without extra reques
   assert.equal(saved.attempts[1].elapsed_ms, timings.provider_attempt_2_ms);
   assert.equal(saved.attempts[1].response_id, "resp_id");
 });
+
+Deno.test("math instructions leave the calculation to the desktop", () => {
+  for (const mode of ["dictate", "spellcheck"] as const) {
+    const plain = prompt(mode, "2+2=", {});
+    assert.deepEqual(prompt(mode, "2+2=", { math_mode: false }), plain);
+    const math = prompt(mode, "2+2=", { math_mode: true });
+    assert.equal(math.input, plain.input);
+    assert.match(
+      math.instructions,
+      mode === "dictate" ? /2\*3=/ : /Never solve/,
+    );
+  }
+});

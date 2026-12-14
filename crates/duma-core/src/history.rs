@@ -241,11 +241,12 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     // Field context can include unrelated text and is not the selected input.
     let original = match action {
         "dictate" => evidence["transcript"]["text"].as_str(),
+        "solve_math" => evidence["selection"].as_str(),
         "spell_check" => evidence["spell_input"].as_str(),
         _ => return None,
     };
     let result = &run["outcome"];
-    let (outcome, text) = if action == "spell_check" && result == "unchanged" {
+    let (outcome, text) = if action != "dictate" && result == "unchanged" {
         ("unchanged", original.unwrap_or_default())
     } else if result["status"] == "failed"
         && result["stage"] == "delivery"
