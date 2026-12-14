@@ -266,11 +266,7 @@ impl<P: Ports> Job<P> {
             }
             (Outcome::Cancelled | Outcome::Retried { .. }, _) => UiEvent::Idle,
             (Outcome::Completed { delivery, .. }, _) => UiEvent::Done {
-                run_id: matches!(
-                    action,
-                    Action::Dictate | Action::SpellCheck | Action::SolveMath
-                )
-                .then_some(self.id),
+                run_id: matches!(action, Action::Dictate | Action::SpellCheck).then_some(self.id),
                 paste_outcome: delivery.paste_outcome,
             },
         }

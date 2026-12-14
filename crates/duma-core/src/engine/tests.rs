@@ -2389,11 +2389,11 @@ fn solve_selection_is_local_and_keeps_misspellings() {
 
 #[test]
 fn math_runs_only_on_the_enabled_final_output() {
-    for dictate in [true, false] {
+    for (dictate, spell) in [(false, false), (true, false), (false, true), (true, true)] {
         let rig = Rig::new();
         let mut settings = rig.engine.settings().unwrap();
         settings.math_dictation = dictate;
-        settings.math_spell_check = !dictate;
+        settings.math_spell_check = spell;
         rig.engine.set_settings(settings).unwrap();
         {
             let mut w = rig.fake.world();
@@ -2409,14 +2409,14 @@ fn math_runs_only_on_the_enabled_final_output() {
             }
         };
         rig.press(Action::SpellCheck);
-        rig.assert_pasted(&rig.finish(), expected(!dictate));
+        rig.assert_pasted(&rig.finish(), expected(spell));
         rig.assert_pasted(&rig.dictate(), &format!(" {}", expected(dictate)));
         let w = rig.fake.world();
         assert_eq!(
             w.requests[0]["context"]["math_mode"]
                 .as_bool()
                 .unwrap_or(false),
-            !dictate
+            spell
         );
         assert_eq!(
             w.requests[1]["context"]["math_mode"]
@@ -2500,4 +2500,15 @@ async fn math_on_retry_preserves_raw_speech_and_never_pastes() {
         assert_eq!(items[0].text, "2 * 3=6");
     }
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn local_math_outranks_an_older_cloud_result() {
+    let rig = Rig::new();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "old result".into())));
+    rig.fake.world().selection = "3+4=".into();
+    rig.press(Action::SolveMath);
+    assert!(matches!(rig.finish(), UiEvent::Done { run_id: None, .. }));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "3+4=7");
 }
