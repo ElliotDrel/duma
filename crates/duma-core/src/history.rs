@@ -212,6 +212,7 @@ fn timings(row: &Value) -> Vec<(&'static str, u64)> {
             elapsed("delivery_started", "target_ready"),
         ),
         ("Clipboard wait", paste["clipboard_wait_ms"].as_u64()),
+        ("Accessibility insert", paste["accessibility_ms"].as_u64()),
         ("Modifiers", paste["modifier_wait_ms"].as_u64()),
         ("Clipboard backup", paste["backup_ms"].as_u64()),
         ("Clipboard write", paste["clipboard_write_ms"].as_u64()),

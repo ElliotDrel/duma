@@ -20,7 +20,7 @@ On a changed dictation, **Remove AI Polish** switches to the raw transcript. **A
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 
-History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
+History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the text but couldn’t verify it. Check the field before trying again.
 
 If Duma blocks a paste, the prepared result stays in History as **Not pasted**. Click the text to copy it, or focus the right field and press **⌃⌘V** to retry the latest result. Duma never retries a paste on its own.
 
@@ -37,7 +37,7 @@ Start another dictation as soon as you release. Dictations paste in order. You c
 
 The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
 
-The clock in History shows when Duma sent Paste and, where the app exposes the exact change, when Duma first observed it. For dictation, use **Release → observed** to exclude speaking time. For spell check, use **Press → observed**.
+The clock in History shows when Duma sent Paste or set the text directly and, where the app exposes the exact change, when Duma first observed it. For dictation, use **Release → observed** to exclude speaking time. For spell check, use **Press → observed**.
 
 During dictation, Duma follows Mac output changes and mutes supported devices. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
 
