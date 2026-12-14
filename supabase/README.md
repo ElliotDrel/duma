@@ -2,7 +2,15 @@
 
 Google sign-in is configured for PKCE with `http://127.0.0.1:53682/callback`.
 A signed-in user can read their own `runs`, which is what paste last needs.
-`polish` saves the input and exact Responses request before calling OpenAI
+
+## Text storage
+
+The hosted version 2 functions use `store: false` and save run summaries in
+`runs`. Pushing desktop changes to `main` does not deploy these functions.
+The following behavior requires the `openai_calls` migration and redeploying
+both functions.
+
+In this checkout, `polish` saves the input and exact Responses request before calling OpenAI
 with `store: true`. The final write records the run summary and every attempt
 in `openai_calls`, including timing, status, request ID and the complete successful
 response with usage. Errors keep structured codes instead of messages that can
