@@ -166,7 +166,10 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     };
     input?.addEventListener("cancel", cancelled);
     const timer = window.setInterval(backup, 15_000);
-    const closing = listen("duma://finish-feedback", leave);
+    const closing = listen("duma://finish-feedback", () => {
+      if (pending.has(id)) textarea.current?.scrollIntoView({ block: "center" });
+      leave();
+    });
     const outside = (event: MouseEvent) => {
       if (root.current?.contains(event.target as Node)) return;
       if (pending.has(id)) {

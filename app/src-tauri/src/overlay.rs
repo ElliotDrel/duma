@@ -14,6 +14,8 @@ const HEIGHT: f64 = 120.0;
 const RESULT: (f64, f64) = (144.0, 26.0);
 const EDITOR: (f64, f64) = (340.0, 212.0);
 static EDITING: AtomicBool = AtomicBool::new(false);
+// Closing a note during a recording must restore the live, click-through pill.
+static BUSY: AtomicBool = AtomicBool::new(false);
 const BOTTOM_MARGIN: f64 = 72.0;
 
 /// Bumped on every show; a delayed hide only runs if nothing was shown since.
@@ -105,16 +107,24 @@ pub(super) fn feedback_editor(window: tauri::WebviewWindow, editing: bool) {
         return;
     }
     if editing {
-        EDITING.store(true, Ordering::SeqCst);
-        show(window.app_handle(), Some(EDITOR));
+        show_editor(window.app_handle());
     } else {
         close(window.app_handle());
     }
 }
 
+pub(super) fn show_editor(app: &AppHandle) {
+    EDITING.store(true, Ordering::SeqCst);
+    show(app, Some(EDITOR));
+}
+
 pub(super) fn close(app: &AppHandle) {
     EDITING.store(false, Ordering::SeqCst);
-    hide_after(app, Duration::ZERO);
+    if BUSY.load(Ordering::SeqCst) {
+        show(app, None);
+    } else {
+        hide_after(app, Duration::ZERO);
+    }
 }
 
 fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
@@ -161,6 +171,9 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
                 if interactive == Some(EDITOR) {
                     panel.make_key_and_order_front();
                 } else {
+                    if window.is_focused().unwrap_or(false) {
+                        panel.resign_key_window();
+                    }
                     panel.show();
                 }
                 return;
@@ -202,6 +215,14 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
+    BUSY.store(
+        matches!(
+            event,
+            UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. }
+        ),
+        Ordering::SeqCst,
+    );
+    // React still receives the event and shows it inside the open editor.
     if EDITING.load(Ordering::SeqCst) {
         return;
     }

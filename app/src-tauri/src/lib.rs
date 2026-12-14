@@ -167,9 +167,19 @@ fn pending_feedback() -> Option<&'static str> {
         .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
 }
 
+fn prompt_feedback(app: &AppHandle, label: &str) {
+    // A hidden or minimized editor must not make Quit look unresponsive.
+    if label == "main" {
+        show_main(app);
+    } else {
+        overlay::show_editor(app);
+    }
+    let _ = app.emit_to(label, "duma://finish-feedback", ());
+}
+
 fn finish_feedback(app: &AppHandle) -> bool {
     if let Some(label) = pending_feedback() {
-        let _ = app.emit_to(label, "duma://finish-feedback", ());
+        prompt_feedback(app, label);
         return true;
     }
     false
@@ -435,7 +445,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
         if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = window.emit_to(window.label(), "duma://finish-feedback", ());
+            prompt_feedback(window.app_handle(), window.label());
             return;
         }
         if window.label() == "overlay" {

@@ -102,3 +102,31 @@
 @media (prefers-color-scheme: dark) {
   .feedback-note .feedback-error { color: #ff9685; }
 }
+
+/* Live engine status while a note is open: pinned beside the rating buttons so it
+   never covers or reflows the note, and never takes focus. */
+.pill:has(.feedback-note) { position: relative; }
+.pill .live {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 120px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: #303035;
+  font: 600 11px/14px system-ui, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+}
+.pill .live .message { overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
+.pill:has(.feedback-note) .live :is(.dot, .result) { display: inline; }
+.pill:has(.feedback-note) .live .dot { display: block; }
+.pill .live .dot { background: currentColor; }
+.pill .live.done .dot { background: #7cc49a; }
+.pill .live.warning .dot { background: #f4bd69; }
+.pill .live.error .dot { background: #f07a6a; }

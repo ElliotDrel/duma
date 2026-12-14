@@ -40,7 +40,7 @@
 .error .dot { background: #f07a6a; }
 
 /* Leave room for actionable messages without stretching the recording pill. */
-.pill:has(.message) {
+.pill:has(> .message) {
   width: fit-content;
   max-width: 440px;
   height: auto;
