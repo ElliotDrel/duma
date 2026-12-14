@@ -24,8 +24,13 @@ use serde::Serialize;
 use crate::native::{self, clipboard_sequence, clipboard_text};
 use crate::{ClipboardSnapshot, FieldState, Focus, save_clipboard};
 
-/// Time for the clipboard write to become visible to other processes.
-const PUBLISH_SETTLE: Duration = Duration::from_millis(30);
+/// Time for the clipboard write to become visible to other processes. On a Mac another
+/// process can read the new contents as soon as `writeObjects` returns.
+const PUBLISH_SETTLE: Duration =
+    Duration::from_millis(if cfg!(target_os = "macos") { 0 } else { 30 });
+/// Interval between field reads while waiting for a paste. A Mac AX read of a short field
+/// takes about 0.05 ms.
+const PASTE_POLL: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 5 } else { 15 });
 /// Longest wait for the paste to appear in a readable field before restoring anyway.
 const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Grace period when the field cannot be read, or reads as something other than the expected replacement.
@@ -133,7 +138,7 @@ fn watch_paste(
     let deadline = sent + confirm_window(before.unwrap_or_default());
     let mut observation = "timeout";
     while Instant::now() < deadline {
-        sleep(Duration::from_millis(15));
+        sleep(PASTE_POLL);
         match read() {
             Ok(after)
                 if after
