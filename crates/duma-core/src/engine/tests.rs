@@ -43,6 +43,7 @@ struct World {
     selection: String,
     copied: Option<String>,
     app: String,
+    secure: bool,
     switch_to: Option<String>,
     reselect: Option<String>,
     requests: Vec<Value>,
@@ -249,6 +250,7 @@ impl Ports for Fake {
         let mut focus = Focus::default();
         focus.app.app_name = Some(w.app.clone());
         focus.app.window_title = Some("sensitive-title".into());
+        focus.info.is_secure = w.secure;
         focus
     }
     fn read(&self, focus: &mut Focus) {
@@ -659,6 +661,7 @@ fn spell_check_stops_blank_selections_before_polish() {
     assert_eq!(w.pastes.len(), 0);
     assert_eq!(w.selection, blank);
     assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "selection");
+    assert_unlisted(&rig);
 }
 
 #[test]
@@ -670,6 +673,7 @@ fn spell_check_counts_characters_at_the_selection_limit() {
         matches!(rig.finish(), UiEvent::Message { text, .. } if text == "That selection is too long to spell check.")
     );
     assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_unlisted(&rig);
     rig.fake.world().selection.pop();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
@@ -910,6 +914,65 @@ fn failed_spell_check_never_touches_selection() {
     assert_eq!(rig.runs()[0]["evidence"]["polish_error"], "Rejected(403)");
     assert_eq!(rig.runs()[0]["run"]["outcome"]["stage"], "spell_check");
     assert_eq!(w.pastes.len(), 0);
+}
+
+fn history_of(rig: &Rig) -> Vec<history::HistoryItem> {
+    rig.runs();
+    history::recent(&Paths {
+        root: rig.dir.path().into(),
+    })
+    .unwrap()
+}
+
+/// Nothing to show in History, and no selection kept in the log.
+fn assert_unlisted(rig: &Rig) {
+    assert!(history_of(rig).is_empty());
+    assert!(rig.runs()[0]["evidence"]["spell_input"].is_null());
+}
+
+#[test]
+fn failed_spell_checks_join_history_beside_earlier_results() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "helo".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    for (selection, error, answer) in [
+        (" teh\r\n", Some(Error::Timeout), "unused"),
+        ("adn", None, " "),
+    ] {
+        {
+            let mut w = rig.fake.world();
+            w.selection = selection.into();
+            w.model_error = error;
+            w.answer = answer.into();
+        }
+        rig.press(Action::SpellCheck);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        let items = history_of(&rig);
+        assert_eq!(items[0].outcome, "failed");
+        assert_eq!(items[0].original.as_deref(), Some(selection));
+        assert_eq!(items[0].text, "");
+        assert!(items[0].failure.is_some());
+    }
+    let items = history_of(&rig);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].outcome, "confirmed");
+    assert_eq!(items[2].original.as_deref(), Some("helo"));
+    assert_eq!(items[2].text, "Hello, world!");
+}
+
+#[test]
+fn spell_check_in_a_password_field_is_never_kept() {
+    let rig = Rig::new();
+    rig.fake.world().secure = true;
+    rig.fake.world().selection = "private-selection".into();
+    rig.press(Action::SpellCheck);
+    assert!(
+        matches!(rig.finish(), UiEvent::Message { text, .. } if text == "Cannot check a password field.")
+    );
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_unlisted(&rig);
+    assert!(!json!(rig.runs()).to_string().contains("private-selection"));
 }
 
 #[test]
@@ -1533,6 +1596,7 @@ fn a7_excluded_spell_check_refuses_before_selection_or_model() {
     assert_eq!(w.reads, 0);
     assert!(w.pastes.is_empty() && w.requests.is_empty());
     assert!(!json!(rig.runs()).to_string().contains("private-selection"));
+    assert_unlisted(&rig);
 }
 
 #[test]
@@ -1634,6 +1698,7 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
             .contains(&("cancel".into(), "Ctrl+K".into()))
     );
     cancel(&rig);
+    assert_unlisted(&rig);
 }
 
 #[test]

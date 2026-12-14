@@ -210,7 +210,10 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
             .is_some_and(|s| !s.is_empty())
     {
         ("not_pasted", evidence["prepared_text"].as_str()?)
-    } else if action == "dictate" && result["status"] == "failed" {
+    } else if result["status"] == "failed"
+        && (action == "dictate" || original.is_some_and(|s| !s.trim().is_empty()))
+    {
+        // A spell check is only listed once it has a selection worth showing.
         ("failed", "")
     } else if action == "dictate" && result["status"] == "retried" {
         ("retried", result["output_text"].as_str()?.trim())
@@ -233,6 +236,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         match result["stage"].as_str() {
             Some("microphone") => crate::engine::microphone_message(error).to_owned(),
             Some("delivery") => "Duma couldn’t insert the text.".into(),
+            _ if error.is_empty() && action == "spell_check" => "Spell check failed.".into(),
             _ if error.is_empty() => "Transcription failed.".into(),
             _ => error.to_owned(),
         }
@@ -509,6 +513,28 @@ mod tests {
         let missing = parse(&spell);
         assert_eq!(missing.original, None);
         assert_eq!(missing.text, "");
+    }
+
+    #[test]
+    fn failed_spell_checks_need_a_captured_selection() {
+        let paths = Paths {
+            root: std::path::PathBuf::new(),
+        };
+        let mut row = run(Uuid::now_v7(), "unused");
+        row["run"] = json!({"action": "spell_check", "outcome":
+            {"status": "failed", "stage": "spell_check", "error": "Spell check timed out."}});
+        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes());
+        for input in [Value::Null, json!(""), json!(" \n")] {
+            row["evidence"] = json!({"spell_input": input});
+            assert!(parse(&row).is_none());
+        }
+        row["evidence"] = json!({"spell_input": " Teh.\n"});
+        let item = parse(&row).unwrap();
+        assert_eq!(item.outcome, "failed");
+        assert_eq!(item.original.as_deref(), Some(" Teh.\n"));
+        assert_eq!(item.text, "");
+        assert_eq!(item.failure.as_deref(), Some("Spell check timed out."));
+        assert!(!item.has_audio);
     }
 
     #[test]

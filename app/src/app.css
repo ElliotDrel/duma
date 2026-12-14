@@ -120,7 +120,7 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .meta { color: var(--muted); gap: 10px; font-size: 12px; margin-bottom: 6px; }
 .meta time, .play { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .meta strong { color: var(--ink); white-space: nowrap; font-weight: 600; }
-.comparison p { cursor: copy; }
+.comparison p[title] { cursor: copy; }
 .comparison.clipped { max-height: 139.5px; overflow: hidden; }
 .comparison:has(.split).clipped { max-height: 161px; }
 .comparison del + ins { margin-left: .2em; }

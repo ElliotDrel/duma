@@ -140,10 +140,11 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         <Icon name={copied ? "check" : "copy"} />
       </button>}
     </div>
-    {item.failure ? <div className="failed-run">
-      <strong>Dictation failed</strong> {item.failure}
-    </div> : <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
-      {changed && !raw && view === "split" ? <div className="split">
+    {item.failure && <div className="failed-run">
+      <strong>{spell ? "Not checked" : "Dictation failed"}</strong> {item.failure}
+    </div>}
+    {(!item.failure || (spell && original != null)) && <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
+      {item.failure ? <p>{original}</p> : changed && !raw && view === "split" ? <div className="split">
         <div><small>{spell ? "Selection" : "Transcript"}</small>
           <p title="Copy original text" onClick={() => copyClick(true)}>{highlight("before")}</p></div>
         <div><small>{spell ? "Corrected" : "Final"}</small>
@@ -166,7 +167,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
-        {item.failure ? (!item.has_audio && "No recording available") :
+        {item.failure ? (!spell && !item.has_audio && "No recording available") :
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === final ? "No changes" : null}
