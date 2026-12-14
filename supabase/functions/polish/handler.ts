@@ -57,7 +57,10 @@ function outputText(result: unknown) {
   return text;
 }
 
+const since = (started: number) => Math.round(performance.now() - started);
+
 export async function polish(request: Request, ctx: Context) {
+  const parseStarted = performance.now();
   const { run_id, mode, text, context, timings } = await parse(request);
   const run = {
     run_id,
@@ -72,7 +75,10 @@ export async function polish(request: Request, ctx: Context) {
     reasoning: { effort: "none" },
     store: true,
   });
+  const parseMs = since(parseStarted);
+  const saveStarted = performance.now();
   await save(ctx, call, run);
+  const initialDbMs = since(saveStarted);
 
   const started = performance.now();
   let output = null;
@@ -87,6 +93,18 @@ export async function polish(request: Request, ctx: Context) {
   } catch (cause) {
     error = failure(cause);
   }
+  const providerMs = since(started);
+  const server_timings: Record<string, number> = {
+    auth_ms: ctx.authMs,
+    parse_ms: parseMs,
+    initial_db_ms: initialDbMs,
+    provider_ms: providerMs,
+  };
+  call.attempts.forEach((attempt, index) => {
+    server_timings[`provider_attempt_${index + 1}_ms`] = attempt
+      .elapsed_ms as number;
+  });
+  const finishStarted = performance.now();
   // Write a consistent input/result pair even if two attempts finish out of order.
   // The user already spoke, so a failed record must not cost them the text or
   // hide the real error.
@@ -95,8 +113,11 @@ export async function polish(request: Request, ctx: Context) {
     result: output,
     model_name: model,
     error_code: error?.code ?? null,
-    stages: { ...timings, polish_ms: Math.round(performance.now() - started) },
+    stages: { ...timings, polish_ms: providerMs, server_timings },
   });
+  const finalDbMs = since(finishStarted);
   if (error) throw error;
-  return { text: output, model };
+  server_timings.final_db_ms = finalDbMs;
+  server_timings.total_ms = since(ctx.started);
+  return { text: output, model, server_timings };
 }

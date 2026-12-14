@@ -24,6 +24,9 @@ export type Context = {
   supabase: string;
   serviceKey: string;
   openaiKey: string;
+  // performance.now() when the request reached the handler.
+  started: number;
+  authMs: number;
 };
 
 type Action = (request: Request, context: Context) => Promise<object>;
@@ -33,6 +36,7 @@ export function endpoint(
   env = (name: string) => Deno.env.get(name),
 ) {
   return async (request: Request) => {
+    const started = performance.now();
     try {
       const authorization = request.headers.get("authorization");
       if (!authorization || !/^Bearer \S+$/i.test(authorization)) {
@@ -44,6 +48,7 @@ export function endpoint(
       if (!supabase || !publishableKey) throw new Failure("internal");
 
       // Auth verifies the JWT and resolves the user. Never trust a caller-supplied id.
+      const authStarted = performance.now();
       const auth = await fetch(`${supabase}/auth/v1/user`, {
         headers: { apikey: publishableKey, authorization },
       });
@@ -54,6 +59,7 @@ export function endpoint(
         );
       }
       const user = await auth.json();
+      const authMs = Math.round(performance.now() - authStarted);
       if (!user?.id || user.role !== "authenticated" || user.is_anonymous) {
         throw new Failure("unauthorized");
       }
@@ -67,6 +73,8 @@ export function endpoint(
         supabase,
         serviceKey,
         openaiKey,
+        started,
+        authMs,
       });
       return Response.json(result, {
         headers: { "Cache-Control": "no-store" },
@@ -132,6 +140,7 @@ export async function openai(
         throw new Failure(status === 429 ? "rate_limited" : "upstream");
       }
       const result = await response.json();
+      if (typeof result?.id === "string") entry.response_id = result.id;
       // Client secret responses contain a live bearer credential.
       entry.response = path === "responses" ? result : {
         expires_at: result?.expires_at,

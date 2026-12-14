@@ -21,7 +21,11 @@ a result. The desktop still gets its text.
 `token` records the transcription configuration, timings and safe session fields
 after requesting a short-lived secret. It never stores the secret, authorization
 headers or audio. Prefetched sessions can span runs. Deploy migrations before
-updating either function. Existing clients keep using the same response shapes.
+updating either function. Existing clients can ignore the optional `server_timings`
+field in successful `polish` responses. The final run write includes auth, parsing,
+initial database and provider timings in `runs.timings.server_timings`. The
+duration of that write and the total handler time return to the desktop in the
+same response. There is no additional analytics request.
 
 Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
 using the default publishable key. This happens in the handler so a failed

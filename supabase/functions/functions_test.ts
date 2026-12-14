@@ -100,6 +100,12 @@ async function invoke(action: typeof token | typeof polish, options: {
   }
 }
 
+// The fields the signed client already reads.
+function oldFields(data: Record<string, unknown>) {
+  const { server_timings: _, ...rest } = data;
+  return rest;
+}
+
 function expectError(
   result: Awaited<ReturnType<typeof invoke>>,
   status: number,
@@ -164,7 +170,7 @@ Deno.test("token requests two hours of transcription with manual commits", async
 Deno.test("polish persists input first, uses the Rust settings and merges timings", async () => {
   const { status, data, calls } = await invoke(polish);
   assert.equal(status, 200);
-  assert.deepEqual(data, { text: "Clean.", model });
+  assert.deepEqual(oldFields(data), { text: "Clean.", model });
   assert.equal(calls.length, 4);
   const [, start, ai, finish] = calls;
   assert.equal(
@@ -210,7 +216,11 @@ Deno.test("polish persists input first, uses the Rust settings and merges timing
     result: "Clean.",
     model_name: model,
     error_code: null,
-    stages: { ...run.timings, polish_ms },
+    stages: {
+      ...run.timings,
+      polish_ms,
+      server_timings: finish.body.run.stages.server_timings,
+    },
   });
 });
 
@@ -258,6 +268,7 @@ Deno.test("desktop spell check accepts app-only context and rejects blank select
   assert.deepEqual(result.calls[3].body.run.stages, {
     ...body.timings,
     polish_ms,
+    server_timings: result.calls[3].body.run.stages.server_timings,
   });
   assert.equal(result.calls[2].body.input, "<text>\n  helo world\r\n\n</text>");
 
@@ -326,7 +337,7 @@ Deno.test("database failures stop processing without exposing details", async ()
   assert.equal(kept.status, 200);
   assert.equal(kept.calls.length, 5);
   assert.deepEqual(kept.calls[3], kept.calls[4]);
-  assert.deepEqual(kept.data, { text: "Clean.", model });
+  assert.deepEqual(oldFields(kept.data), { text: "Clean.", model });
   // And a failed final record never replaces the real error.
   const both = await invoke(polish, {
     finish: fail,
@@ -458,7 +469,7 @@ Deno.test("trace preserves provider IDs and usage but never sends them to the de
   assert.equal(attempt.request_id, "req_id");
   assert.equal(attempt.processing_ms, "40");
   assert.deepEqual(attempt.response, body);
-  assert.deepEqual(result.data, { text: "Clean.", model });
+  assert.deepEqual(oldFields(result.data), { text: "Clean.", model });
 });
 
 Deno.test("auth errors can echo API keys, never store them", async () => {
@@ -477,4 +488,45 @@ Deno.test("auth errors can echo API keys, never store them", async () => {
     assert.equal(saved.attempts[0].error.code, "invalid_api_key");
     assert.doesNotMatch(JSON.stringify(saved), /fake-/);
   }
+});
+
+Deno.test("successful polish reports numeric server timings without extra requests", async () => {
+  let attempts = 0;
+  const result = await invoke(polish, {
+    ai: () =>
+      ++attempts === 1
+        ? new Response(null, { status: 503 })
+        : Response.json({ ...success, id: "resp_id" }),
+  });
+  assert.deepEqual(
+    result.calls.map((call) => new URL(call.url).pathname),
+    [
+      "/auth/v1/user",
+      "/rest/v1/rpc/save_openai_call",
+      "/v1/responses",
+      "/v1/responses",
+      "/rest/v1/rpc/save_openai_call",
+    ],
+  );
+  const timings = result.data.server_timings;
+  assert.deepEqual(Object.keys(timings).sort(), [
+    "auth_ms",
+    "final_db_ms",
+    "initial_db_ms",
+    "parse_ms",
+    "provider_attempt_1_ms",
+    "provider_attempt_2_ms",
+    "provider_ms",
+    "total_ms",
+  ]);
+  for (const value of Object.values(timings)) {
+    assert.ok(Number.isInteger(value) && (value as number) >= 0);
+  }
+  const saved = result.calls.at(-1)!.body;
+  const { final_db_ms: _db, total_ms: _total, ...beforeWrite } = timings;
+  assert.deepEqual(saved.run.stages.server_timings, beforeWrite);
+  assert.equal(saved.run.stages.polish_ms, timings.provider_ms);
+  assert.equal(saved.attempts[0].elapsed_ms, timings.provider_attempt_1_ms);
+  assert.equal(saved.attempts[1].elapsed_ms, timings.provider_attempt_2_ms);
+  assert.equal(saved.attempts[1].response_id, "resp_id");
 });
