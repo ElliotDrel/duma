@@ -539,7 +539,9 @@ Deno.test("math instructions leave the calculation to the desktop", () => {
     assert.equal(math.input, plain.input);
     assert.match(
       math.instructions,
-      mode === "dictate" ? /2\*3=/ : /Never solve/,
+      mode === "dictate"
+        ? /Never calculate or supply an answer/
+        : /Never solve/,
     );
   }
 });

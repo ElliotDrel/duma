@@ -581,7 +581,19 @@ impl<P: Ports> Job<P> {
             // A spoken operator or parenthesis becomes punctuation, which the guard
             // would otherwise count as dropped speech. Only adjust the guard's copy.
             let symbols = output.replace(['+', '-', '*', '/', '%', '=', '(', ')'], " 0 ");
-            return text::dictation_guard(&crate::math::compact_numbers(spoken), &symbols);
+            // Magnitude words fold into digits. Keep each independent number in
+            // a list so a missing sequence still counts as dropped content.
+            let source = spoken
+                .split_whitespace()
+                .filter(|word| {
+                    !matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "hundred" | "thousand" | "million" | "billion" | "trillion"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            return text::dictation_guard(&source, &symbols);
         }
         text::dictation_guard(spoken, output)
     }

@@ -12,20 +12,6 @@ static SPAN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("math span")
 });
 
-/// Count each spoken number once for the cleanup length check, leaving prose intact.
-pub(crate) fn compact_numbers(text: &str) -> std::borrow::Cow<'_, str> {
-    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|",
-            r"twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|",
-            r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|",
-            r"million|billion|trillion)\b[ -]*)+"
-        ))
-        .expect("spoken numbers")
-    });
-    NUMBER.replace_all(text, "0 ")
-}
-
 pub(crate) fn solve(text: &str) -> String {
     if !text.contains('=') {
         return text.to_owned();

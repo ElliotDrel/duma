@@ -2446,6 +2446,13 @@ fn spoken_numbers_can_contract_without_dropping_prose() {
             .into();
     rig.fake.world().answer = "(108-92)/(6*3)=".into();
     rig.assert_pasted(&rig.dictate(), " (108-92)/(6 * 3)=8/9=0.88889...");
+    let numbers = "one two three four five six seven eight nine ten three plus four equals";
+    rig.fake.world().live.text = numbers.into();
+    rig.fake.world().answer = "3+4=".into();
+    rig.assert_pasted(
+        &rig.dictate(),
+        " One two three four five six seven eight nine ten three plus four equals",
+    );
     let prose = "please keep the rest of the words in this message about three plus four equals";
     rig.fake.world().live.text = prose.into();
     rig.fake.world().answer = "3+4=".into();
