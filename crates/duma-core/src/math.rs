@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 // Don't restart inside an unsupported expression or a word. Keep newlines as boundaries.
 static SPAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:[0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?|\.[0-9]+|\b(?:[A-Z]{1,8}|[a-z])\b|[()+*/%=^-]|[ \t])+",
+        r"(?:[0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?|\.[0-9]+|\b(?:[A-Z]{1,8}|[a-z])\b|[()+*/%=^×÷−·±√<>≤≥≠-]|[ \t])+",
     )
     .expect("math span")
 });
@@ -60,8 +60,8 @@ pub(crate) fn solve(text: &str) -> String {
         let start = end - expr.len();
         let before = &text[..start];
         let after = &text[end..];
-        if before.ends_with(|c: char| c.is_alphanumeric() || "_.$^×÷".contains(c))
-            || after.starts_with(|c: char| c.is_alphanumeric() || "_>×÷".contains(c))
+        if before.ends_with(|c: char| c.is_alphanumeric() || "_.$".contains(c))
+            || after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             || after.trim_start().starts_with("->")
         {
             return span.to_owned();
@@ -337,6 +337,11 @@ mod tests {
             "1,00+2=",
             "x+y=5",
             "2^3+1=",
+            "2 × 3+1=",
+            "2 ÷ 3+1=",
+            "2 − 3+1=",
+            "3+1=  × 2",
+            "2 + 2 = 4 -> 2+2=4",
             "version2+2=",
             "2+2=foo",
             "no * change",
