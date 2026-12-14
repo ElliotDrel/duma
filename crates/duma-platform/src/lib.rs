@@ -26,7 +26,9 @@ mod native;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-pub use insert::{InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text};
+pub use insert::{
+    ClipboardAfter, InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text,
+};
 use native::ClipboardSnapshot;
 pub use native::{
     FieldHandle, accessibility_trusted, focus as focus_without_text, request_accessibility,

@@ -1,79 +1,247 @@
-import { useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { api, type Rating } from "./api";
 import { keyboard } from "./keyboard";
+import "./feedback.css";
 
-export function Feedback({ id, initial }: { id: string; initial: Rating | null }) {
+// Each webview has one native close guard, even if several History rows are open.
+const pending = new Set<string>();
+function guard(id: string, dirty: boolean) {
+  const wasDirty = pending.size > 0;
+  if (dirty) pending.add(id);
+  else pending.delete(id);
+  const isDirty = pending.size > 0;
+  if (wasDirty !== isDirty) void invoke("feedback_pending", { pending: isDirty });
+}
+
+// One listener for the whole History list. A save in the other window can
+// update a displayed rating, but must never replace a note being written.
+const receive = new Map<string, (feedback: Rating) => void>();
+void listen<{ id: string; feedback: Rating }>("duma://feedback-saved", ({ payload }) => {
+  receive.get(payload.id)?.(payload.feedback);
+});
+
+type Props = {
+  id: string;
+  initial: Rating | null;
+  compact?: boolean;
+  onEditing?: (editing: boolean) => void;
+};
+
+export function Feedback({ id, initial, compact = false, onEditing }: Props) {
   const [rating, setRating] = useState(initial);
   const [editing, setEditing] = useState(false);
-  const [status, setStatus] = useState("");
+  const [prompt, setPrompt] = useState(false);
+  const [status, setStatus] = useState("Saved");
+  const [fileError, setFileError] = useState("");
+  const [attaching, setAttaching] = useState(false);
+  const draft = useRef(initial);
+  const saved = useRef(initial);
+  const queued = useRef<Rating | null>(null);
   const writes = useRef<Promise<void> | null>(null);
-  const timer = useRef<number>(undefined);
+  const chooser = useRef<HTMLInputElement>(null);
+  const choosing = useRef(false);
+  const uploading = useRef(false);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const root = useRef<HTMLDivElement>(null);
 
-  // Keep quick edits in order, including a note followed by a changed rating.
-  function save(next: Rating) {
-    clearTimeout(timer.current);
-    timer.current = undefined;
+  function change(next: Rating) {
+    draft.current = next;
     setRating(next);
+    setStatus("Unsaved");
+    guard(id, true);
+  }
+
+  function save() {
+    const next = draft.current;
+    if (!next || next === saved.current || next === queued.current) return writes.current;
+    queued.current = next;
     setStatus("Saving…");
-    // Send the click immediately. Only queue behind an actual in-flight write.
+    // Invoke immediately on a thumb click. Serialize only overlapping writes.
     const write = () => api.feedback(id, next);
-    const pending = writes.current ? writes.current.then(write, write) : write();
-    writes.current = pending;
-    function finish(result: string) {
-      if (writes.current !== pending) return;
+    const request = writes.current ? writes.current.then(write) : write();
+    const finish = (ok: boolean) => {
+      if (ok) saved.current = next;
+      if (queued.current !== next) return;
+      queued.current = null;
       writes.current = null;
-      if (timer.current == null) setStatus(result);
+      if (draft.current !== next) return;
+      if (ok && !uploading.current) guard(id, false);
+      setStatus(ok ? "Saved" : "Save failed");
+    };
+    writes.current = request.then(() => finish(true), () => finish(false));
+    return writes.current;
+  }
+
+  function edit(helpful: boolean) {
+    if (draft.current?.helpful !== helpful) {
+      change({ note: "", ...draft.current, helpful });
+      void save();
     }
-    void pending.then(() => finish("Saved"), () => finish("Failed"));
+    setEditing(true);
+    onEditing?.(true);
+    setPrompt(false);
+    textarea.current?.focus();
   }
 
-  function rate(helpful: boolean) {
-    if (rating?.helpful !== helpful) save({ helpful, note: rating?.note ?? "" });
-    setEditing(!helpful || rating?.helpful === helpful);
+  async function done() {
+    if (uploading.current) return;
+    await save();
+    if (saved.current !== draft.current) return;
+    close();
   }
 
-  function changeNote(note: string) {
-    if (!rating) return;
-    clearTimeout(timer.current);
-    const next = { ...rating, note };
-    setRating(next);
-    setStatus("Saving…");
-    timer.current = window.setTimeout(() => save(next), 400);
+  function close() {
+    draft.current = saved.current;
+    setRating(saved.current);
+    setStatus("Saved");
+    setFileError("");
+    guard(id, false);
+    setPrompt(false);
+    setEditing(false);
+    onEditing?.(false);
   }
 
-  return <>
-    <div className="feedback">
-      {rating && status === "Failed" && <button className="error" role="alert"
-        onClick={() => save(rating)}>Couldn’t save · Retry</button>}
-      {rating && !editing && <button onClick={() => setEditing(true)}>
-        {rating.note ? "Edit note" : "Add note"}
+  const leave = useEffectEvent(() => {
+    if (choosing.current) return;
+    if (pending.has(id)) {
+      setPrompt(true);
+      void save();
+    } else if (compact) void done();
+  });
+  const backup = useEffectEvent(() => { void save(); });
+
+  useEffect(() => {
+    receive.set(id, next => {
+      if (pending.has(id)) return;
+      draft.current = saved.current = next;
+      setRating(next);
+    });
+    return () => { receive.delete(id); };
+  }, [id]);
+
+  useEffect(() => {
+    if (!editing) return;
+    const input = chooser.current;
+    const cancelled = () => {
+      choosing.current = false;
+      textarea.current?.focus();
+    };
+    input?.addEventListener("cancel", cancelled);
+    const timer = window.setInterval(backup, 15_000);
+    const closing = listen("duma://finish-feedback", leave);
+    const outside = (event: MouseEvent) => {
+      if (root.current?.contains(event.target as Node)) return;
+      if (pending.has(id)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      leave();
+    };
+    window.addEventListener("blur", leave);
+    document.addEventListener("click", outside, true);
+    return () => {
+      clearInterval(timer);
+      input?.removeEventListener("cancel", cancelled);
+      void closing.then(off => off());
+      window.removeEventListener("blur", leave);
+      document.removeEventListener("click", outside, true);
+      backup();
+    };
+  }, [editing, id]);
+
+  async function attach(files: File[]) {
+    if (!files.length || uploading.current) return;
+    uploading.current = true;
+    setAttaching(true);
+    guard(id, true);
+    setFileError("");
+    for (const file of files) {
+      try {
+        const attachment = await api.attach(id, file);
+        const current = draft.current!;
+        change({ ...current, attachments: [...current.attachments ?? [], attachment] });
+        await save();
+      } catch {
+        setFileError("Couldn’t attach " + file.name);
+      }
+    }
+    uploading.current = false;
+    setAttaching(false);
+    guard(id, draft.current !== saved.current);
+    textarea.current?.focus();
+  }
+
+  return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
+    <div className="feedback" role="group" aria-label="Rate this result">
+      {rating && !editing && !compact && <button onClick={() => edit(rating.helpful)}>
+        {rating.note || rating.attachments?.length ? "Edit note" : "Add note"}
       </button>}
-      {[true, false].map(helpful => <button key={String(helpful)}
-        aria-pressed={rating?.helpful === helpful} onClick={() => rate(helpful)}>
-        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
-          stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"
-          transform={helpful ? undefined : "rotate(180)"}>
-          <path d="M3 10h4v11H3z M7 11l5-6V2c3 0 4 2 3 7h5a2 2 0 0 1 2 2l-2 8a2 2 0 0 1-2 2H9l-2-1z" />
-        </svg>
-        {helpful ? "Helpful" : "Needs work"}
-      </button>)}
+      {[true, false].map(helpful => {
+        const label = helpful ? "Helpful" : "Needs work";
+        return <button key={String(helpful)} title={label} aria-label={label}
+          aria-pressed={rating?.helpful === helpful} onClick={() => edit(helpful)}>
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"
+            transform={helpful ? undefined : "rotate(180)"}>
+            <path d="M3 10h4v11H3z M7 11l5-6V2c3 0 4 2 3 7h5a2 2 0 0 1 2 2l-2 8a2 2 0 0 1-2 2H9l-2-1z" />
+          </svg>
+          {(!compact || editing) && label}
+        </button>;
+      })}
     </div>
     {editing && rating && <div className="feedback-note">
-      <textarea autoFocus rows={2} aria-label="Feedback note" value={rating.note}
-        placeholder={rating.helpful ? "What did Duma get right?" : "What was wrong, and what should Duma have written?"}
-        onChange={event => changeNote(event.target.value)}
-        onBlur={() => { if (timer.current != null) save(rating); }}
+      <textarea autoFocus ref={textarea} rows={3} aria-label="Feedback note" value={rating.note}
+        placeholder={rating.helpful ? "What did Duma get right?" : "What should Duma have written?"}
+        onChange={event => change({ ...rating, note: event.target.value })}
+        onPaste={event => {
+          const images = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));
+          if (images.length) {
+            event.preventDefault();
+            void attach(images);
+          }
+        }}
         onKeyDown={event => {
           if (event.key === "Escape" || (event.key === "Enter" && (keyboard.mac ? event.metaKey : event.ctrlKey))) {
             event.preventDefault();
-            event.currentTarget.blur();
-            setEditing(false);
+            void done();
           }
         }} />
-      <div className="row">
-        <small role="status">{status === "Saving…" ? status : status === "Failed" ? "Not saved" : "Saved on this device"}</small>
-        <button onClick={() => setEditing(false)}>Done</button>
+      {!!rating.attachments?.length && <div className="feedback-files">
+        {rating.attachments.map(file => <button key={file.id} title={file.name}
+          onClick={() => void api.openAttachment(id, file.id).catch(() => setFileError("Couldn’t open " + file.name))}>
+          {file.name}
+        </button>)}
+      </div>}
+      {fileError && <small role="alert" className="feedback-error">{fileError}</small>}
+      <input type="file" multiple hidden ref={chooser}
+        onChange={event => {
+          choosing.current = false;
+          void attach([...event.currentTarget.files ?? []]);
+          event.currentTarget.value = "";
+        }} />
+      <div className="feedback-actions">
+        <button title="Attach files" aria-label="Attach files" disabled={attaching}
+          onClick={() => { choosing.current = true; chooser.current?.click(); }}>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+            <path d="M21 11 12 20a6 6 0 0 1-8.5-8.5l10-10a4 4 0 0 1 5.7 5.7l-10 10a2 2 0 1 1-2.8-2.8L16 5"/>
+          </svg>
+        </button>
+        <small role="status" className={status === "Save failed" ? "feedback-error" : ""}>
+          {attaching ? "Attaching…" : status}
+        </small>
+        <button disabled={attaching} onClick={done}>{status === "Save failed" ? "Retry" : "Done"}</button>
       </div>
+      {prompt && <div className="feedback-prompt" role="alertdialog" aria-label="Finish feedback?">
+        <strong>{status === "Save failed" ? "Couldn’t save feedback" : "Finish feedback?"}</strong>
+        <div className="feedback-actions">
+          {status === "Save failed" && <button onClick={close}>Discard</button>}
+          <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
+          <button onClick={done} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
+        </div>
+      </div>}
     </div>}
-  </>;
+  </div>;
 }

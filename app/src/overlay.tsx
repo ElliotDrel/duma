@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { onUiEvent, type UiEvent } from "./api";
+import { invoke } from "@tauri-apps/api/core";
+import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import "./overlay.css";
 
@@ -10,8 +12,17 @@ const quiet = Array<number>(7).fill(0);
 function Overlay() {
   const [levels, setLevels] = useState(quiet);
   const [event, setEvent] = useState<UiEvent>({ type: "idle" });
+  const editing = useRef(false);
+  function edit(open: boolean) {
+    editing.current = open;
+    void invoke("feedback_editor", { editing: open }).then(() => {
+      if (open && editing.current) document.querySelector("textarea")?.focus();
+    });
+    if (!open) setEvent({ type: "idle" });
+  }
   useEffect(() => {
     const unlisten = onUiEvent((next) => {
+      if (editing.current) return;
       if (next.type === "listening" || next.type === "hands_free") setLevels(quiet);
       setEvent(next);
     });
@@ -31,8 +42,10 @@ function Overlay() {
         {event.type === "listening" && "Listening"}
         {event.type === "hands_free" && "Hands-free"}
         {event.type === "working" && event.label}
-        {event.type === "done" && (event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent")}
+        {event.type === "done" && <span className="result">{event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent"}</span>}
         {event.type === "message" && <span className="message">{keyboard.message(event.text)}</span>}
+        {event.type === "done" && event.run_id &&
+          <Feedback key={event.run_id} id={event.run_id} initial={null} compact onEditing={edit} />}
       </div>
     </div>
   );

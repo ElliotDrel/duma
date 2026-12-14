@@ -77,6 +77,48 @@ pub fn set_version(paths: &Paths, id: Uuid, version: Version) -> io::Result<()> 
 pub struct Feedback {
     pub helpful: bool,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// Isolate files by run and attachment. The original name is never a path.
+pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<Uuid> {
+    if std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        != Some(name)
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(io::Error::other("Invalid attachment name"));
+    }
+    let id = Uuid::now_v7();
+    let dir = attachment_dir(paths, run, id);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let result = (|| {
+        let mut file = fs::File::create_new(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
+    }
+    result.map(|()| id)
+}
+
+pub fn attachment_dir(paths: &Paths, run: Uuid, id: Uuid) -> PathBuf {
+    paths
+        .root
+        .join("feedback")
+        .join(run.to_string())
+        .join(id.to_string())
 }
 
 fn feedback_path(paths: &Paths, id: Uuid) -> PathBuf {
@@ -235,7 +277,7 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
     list(paths, LIMIT)
 }
 
-fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
+pub(crate) fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
     Ok(read(paths, 1, Some(id))?.pop())
 }
 
@@ -317,6 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn feedback_files_are_isolated_and_old_ratings_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        let run = Uuid::now_v7();
+        let rating: Feedback = serde_json::from_str(r#"{"helpful":false,"note":"typo"}"#).unwrap();
+        assert_eq!(rating.attachments, Vec::new());
+        for name in ["../bad", "/", "a/b", ".", "..", ""] {
+            assert!(attach(&paths, run, name, b"").is_err());
+        }
+        for bytes in [b"first", b"other"] {
+            let id = attach(&paths, run, "é.png", bytes).unwrap();
+            assert_eq!(
+                fs::read(attachment_dir(&paths, run, id).join("é.png")).unwrap(),
+                bytes
+            );
+            assert!(!attachment_dir(&paths, Uuid::now_v7(), id).exists());
+        }
+    }
+
+    #[test]
     fn feedback_replaces_only_the_rating_and_bad_data_does_not_hide_history() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -330,6 +394,7 @@ mod tests {
         let mut feedback = Feedback {
             helpful: true,
             note: String::new(),
+            attachments: vec![],
         };
         save_feedback(&paths, id, &feedback).unwrap();
         assert_eq!(

@@ -14,11 +14,11 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 On Mac, open Duma from Spotlight, the Dock or Applications. **History** opens with 100 recent dictations and spell checks on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. Click text to copy it, use **Show more** for long entries or open the clock for timing details. The copy button copies the full final result unless you’re viewing the original. Saved dictations also have a play button.
 
-**Dictation failed** keeps unsuccessful attempts visible. **Retry** sends the saved recording through transcription and polish again, which uses the usual paid AI services. Each attempt gets a separate History entry and shares the original audio. Copy the new result when ready. Duma never pastes a retry into the current window.
+**Dictation failed** keeps unsuccessful attempts visible. **Retry from audio** runs transcription and cleanup again. **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry and shares the original audio. Copy the new result when ready. Duma never pastes a retry into the current window.
 
 On a changed dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
 
-Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Choose **Helpful** or **Needs work** to rate a result. Each click saves the rating immediately, even if you leave the optional **Needs work** note blank. Notes autosave on this device and can be edited later.
+Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. You can edit feedback in History. Duma does not track what you type after it pastes.
 
 History stays on the computer when you sign out. For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
 
@@ -27,13 +27,15 @@ If Duma blocks a paste, the prepared result stays in History as **Not pasted**. 
 Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.
 
 1. Choose **Sign in with Google**. Finish in your browser. Duma returns to the foreground and shows your account or an error. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
-2. Select an input or keep **System default**, then choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.
+2. On Mac, keep **Automatic (built-in first)** or choose a preferred microphone. If it disconnects, Duma tries the built-in mic and other available inputs on your next recording. Choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.
 3. On macOS, grant Accessibility access. Duma reconnects shortcuts automatically. Wait for **Ready to dictate** and check the shortcut shown there.
 4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 
-During dictation, Duma mutes the Mac’s current output if the device supports mute. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
+Start another dictation as soon as you release. Results paste in order at the cursor or selection active when each is ready, even if you switch apps. Leave the original selection highlighted to replace it during spell check. Both paste shortcuts leave the text on your clipboard. Normal dictation and spell check restore your previous clipboard.
+
+During dictation, Duma follows Mac output changes and mutes supported devices. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 

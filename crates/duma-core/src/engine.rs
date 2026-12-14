@@ -4,6 +4,7 @@ mod ports;
 #[cfg(test)]
 mod tests;
 
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -59,6 +60,14 @@ enum Recording {
 }
 
 impl Recording {
+    fn deadline(self, at: Instant) -> Option<Instant> {
+        match self {
+            Self::AwaitingSecondTap => Some(at + TAP_WINDOW),
+            Self::HandsFree => Some(at + HANDS_FREE_LIMIT),
+            _ => None,
+        }
+    }
+
     fn transition(self, event: &Event, start: Instant, binding: &str) -> Option<Self> {
         let tap_end = start + TAP_WINDOW;
         match (self, event) {
@@ -162,6 +171,13 @@ pub enum ShortcutMode {
     Record,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryMode {
+    Full,
+    Polish,
+}
+
 enum Event {
     Press(Action, Instant),
     Release(Action, Instant),
@@ -169,7 +185,7 @@ enum Event {
     Latch,
     RecordShortcut(ShortcutMode, mpsc::Sender<Result<()>>),
     Settings(mpsc::Sender<Settings>),
-    Retry(uuid::Uuid, oneshot::Sender<Result<uuid::Uuid>>),
+    Retry(uuid::Uuid, RetryMode, oneshot::Sender<Result<uuid::Uuid>>),
     SpellInputs(
         Vec<uuid::Uuid>,
         oneshot::Sender<Result<HashMap<String, String>>>,
@@ -215,6 +231,7 @@ pub enum UiEvent {
         label: &'static str,
     },
     Done {
+        run_id: Option<uuid::Uuid>,
         paste_outcome: duma_platform::PasteOutcome,
     },
     Message {
@@ -461,11 +478,11 @@ impl Engine {
         self.request(Event::Settings)
     }
 
-    pub async fn retry_recording(&self, id: uuid::Uuid) -> Result<uuid::Uuid> {
+    pub async fn retry_recording(&self, id: uuid::Uuid, mode: RetryMode) -> Result<uuid::Uuid> {
         let _activity = self.settings_activity()?;
         let (tx, rx) = oneshot::channel();
         self.events
-            .send(Event::Retry(id, tx))
+            .send(Event::Retry(id, mode, tx))
             .context("Duma engine is unavailable")?;
         let retried = rx.await.context("Duma engine stopped before replying")??;
         self.flush_log();
@@ -603,10 +620,10 @@ impl State {
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
             }
-            Event::Retry(id, reply) => {
+            Event::Retry(id, retry_mode, reply) => {
                 let job = Job::new(Instant::now(), self, ports.clone());
                 tokio::spawn(async move {
-                    let _ = reply.send(job.retry(id).await);
+                    let _ = reply.send(job.retry(id, retry_mode).await);
                 });
             }
             Event::SpellInputs(ids, reply) => {
@@ -765,95 +782,138 @@ impl State {
         }
     }
 
-    async fn next_event(
+    fn check_listener(
         &mut self,
-        rx: &mut UnboundedReceiver<Event>,
         ports: &mut impl Ports,
-        startup: Startup,
-        check_keys: &mut tokio::time::Interval,
-    ) -> Option<Event> {
-        loop {
-            tokio::select! {
-                event = rx.recv() => return event,
-                _ = check_keys.tick(), if startup == Startup::Normal => {
-                    let trusted = ports.trusted();
-                    #[cfg(target_os = "macos")]
-                    if trusted && self.shortcut_mode == ShortcutMode::Global {
-                        self.check_wispr();
-                    }
-                    if trusted && !ports.running() {
-                        ports.connect_keys();
-                        if ports.running() {
-                            self.bind(ports, Mode::Idle);
-                            self.log.event("shortcuts_connected", json!({}));
-                        }
-                    } else if !trusted && ports.running() {
-                        ports.disconnect_keys();
-                        (self.ui)(UiEvent::message(Level::Error, "Accessibility is off. Allow Duma in System Settings to use shortcuts."));
-                    }
-                }
-            }
+        mode: Mode,
+        current: Option<&(Instant, watch::Sender<Recording>)>,
+    ) -> bool {
+        let trusted = ports.trusted();
+        if let Some((_, tx)) = current
+            && !matches!(*tx.borrow(), Recording::Stopped(_))
+            && (!trusted || !ports.running())
+        {
+            tx.send_replace(Recording::Stopped(None));
+            return true;
         }
+        #[cfg(target_os = "macos")]
+        if trusted && mode == Mode::Idle && self.shortcut_mode == ShortcutMode::Global {
+            self.check_wispr();
+        }
+        if trusted && !ports.running() {
+            ports.connect_keys();
+            if ports.running() {
+                self.bind(ports, mode);
+                self.log.event("shortcuts_connected", json!({}));
+            }
+        } else if !trusted && ports.running() {
+            ports.disconnect_keys();
+            (self.ui)(UiEvent::message(
+                Level::Error,
+                "Accessibility is off. Allow Duma in System Settings to use shortcuts.",
+            ));
+        }
+        false
     }
 
-    /// Keep a single recording alive across a hold, a double tap or a hands-free chord.
-    async fn drive(
+    fn control_recording(
+        &self,
+        current: Option<&(Instant, watch::Sender<Recording>)>,
+        event: &Event,
+    ) -> bool {
+        if let Some((start, tx)) = current {
+            let recording = *tx.borrow();
+            if matches!(event, Event::Press(Action::Cancel, _)) {
+                self.log
+                    .event("shortcut_pressed", json!({"action":Action::Cancel}));
+                tx.send_replace(Recording::Stopped(None));
+                return true;
+            }
+            if let Some(next) = recording.transition(event, *start, &self.settings.hotkeys.dictate)
+            {
+                tx.send_replace(next);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn shortcut(
         &mut self,
-        work: impl Future<Output = Result<job::Ready>>,
-        rx: &mut UnboundedReceiver<Event>,
+        event: Event,
         ports: &impl Ports,
-        control: watch::Sender<Recording>,
-        start: Instant,
-        check_keys: &mut tokio::time::Interval,
-    ) -> Option<Result<job::Ready>> {
-        tokio::pin!(work);
-        loop {
-            let mode = *control.borrow();
-            let recording = !matches!(mode, Recording::Stopped(_));
-            let deadline = start
-                + if mode == Recording::AwaitingSecondTap {
-                    TAP_WINDOW
-                } else {
-                    HANDS_FREE_LIMIT
-                };
-            let next = tokio::select! {
-                biased;
-                event = rx.recv() => match event {
-                    Some(Event::Press(Action::Cancel, _)) => {
-                        self.log.event("shortcut_pressed", json!({"action":Action::Cancel}));
-                        Recording::Stopped(None)
-                    }
-                    Some(event) => {
-                        let Some(next) = mode.transition(&event, start, &self.settings.hotkeys.dictate) else {
-                            self.command(event, ports, Mode::Active);
-                            continue;
-                        };
-                        next
-                    },
-                    None => Recording::Stopped(None),
-                },
-                _ = check_keys.tick(), if recording => {
-                    if ports.running() && ports.trusted() {
-                        continue;
-                    }
-                    let _ = control.send(Recording::Stopped(None));
-                    let _ = work.await;
-                    return Some(Err(anyhow::anyhow!("Keyboard shortcuts disconnected. Recording stopped.")));
-                }
-                () = tokio::time::sleep_until(deadline.into()), if recording && mode != Recording::Held => {
-                    Recording::Stopped((mode == Recording::HandsFree).then_some(deadline))
-                }
-                result = &mut work => return Some(result),
-            };
-            let _ = control.send(next);
-            if next == Recording::Stopped(None) {
-                if recording {
-                    // Recording cancellation still stops the device and keeps the WAV.
-                    let _ = work.await;
+        mode: Mode,
+        quiet_since: &mut Instant,
+        idle_since: Option<Instant>,
+    ) -> Option<(Action, Instant, Recording)> {
+        let new_hold = matches!(event, Event::Press(Action::Dictate, _));
+        let (action, at, recording) = match event {
+            Event::HandsFree(at) => (Action::Dictate, at, Recording::HandsFree),
+            Event::Press(Action::Dictate, at) => (Action::Dictate, at, Recording::Held),
+            Event::Press(action, at) => (action, at, Recording::Stopped(Some(at))),
+            event => {
+                let editing = matches!(
+                    event,
+                    Event::Configure(..) | Event::RecordShortcut(..) | Event::SettingsBlurred
+                );
+                self.command(event, ports, mode);
+                if editing {
+                    *quiet_since = Instant::now();
                 }
                 return None;
             }
+        };
+        if self.shortcut_mode == ShortcutMode::Record
+            || action == Action::Cancel
+            || (!new_hold && idle_since.is_some_and(|idle| at < idle))
+        {
+            return None;
         }
+        Some((action, at, recording))
+    }
+
+    async fn process(
+        mut job: Job<impl Ports>,
+        action: Action,
+        release: watch::Receiver<Recording>,
+        mut prior: Option<oneshot::Receiver<job::Last>>,
+        send: oneshot::Sender<job::Last>,
+    ) -> UiEvent {
+        // Only the paste and its clipboard restore are serialized. Speech and
+        // polish for later jobs proceed while an earlier job is still working.
+        let id = job.id;
+        let mut last = job::Last::default();
+        let repeat = matches!(action, Action::PasteLast | Action::PasteRaw);
+        if repeat && let Some(wait) = prior.take() {
+            last = wait.await.unwrap_or_default();
+        }
+        let mut cancel = release.clone();
+        let result = tokio::select! {
+            biased;
+            outcome = job.prepare(action, release, &mut last) => Some(outcome),
+            // A newer job drops the previous sender. Only an explicit stop cancels.
+            Ok(_) = cancel.wait_for(|r| *r == Recording::Stopped(None)) => None,
+        };
+        if let Some(wait) = prior {
+            last = wait.await.unwrap_or_default();
+        }
+        if !repeat {
+            last.started = Some(id);
+        }
+        let result = if *cancel.borrow() == Recording::Stopped(None) {
+            None
+        } else {
+            result
+        };
+        tokio::task::spawn_blocking(move || {
+            let shown = job.finish(action, result, &mut last);
+            let _ = send.send(last);
+            shown
+        })
+        .await
+        .unwrap_or_else(|_| {
+            UiEvent::message(Level::Error, "Couldn’t finish this result. Check History.")
+        })
     }
 
     async fn run(
@@ -866,15 +926,60 @@ impl State {
         self.initialize(&mut ports, startup);
         let mut quiet_since = Instant::now();
         let mut idle_since = None;
-        let mut last = job::Last::default();
-        // Let the overlay subscribe before the first shortcut warning.
+        let mut jobs = FuturesOrdered::new();
+        let mut control: Option<(Instant, watch::Sender<Recording>)> = None;
+        let mut previous = None;
+        let mut disconnected = false;
+        let (visible, _) = watch::channel(uuid::Uuid::nil());
         let period = Duration::from_secs(1);
         let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while let Some(event) = self
-            .next_event(&mut rx, &mut ports, startup, &mut check_keys)
-            .await
-        {
+        loop {
+            let mode = if jobs.is_empty() {
+                Mode::Idle
+            } else {
+                Mode::Active
+            };
+            let current = control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
+            let deadline = current.and_then(|(at, state)| state.deadline(at));
+            let event = tokio::select! {
+                biased;
+                // Poll releases before the next press so only one capture owns the mic.
+                Some(done) = jobs.next(), if mode == Mode::Active => {
+                    if jobs.is_empty() {
+                        control = None;
+                        self.bind(&ports, Mode::Idle);
+                        quiet_since = Instant::now();
+                        idle_since = Some(quiet_since);
+                        (self.ui)(if std::mem::take(&mut disconnected) {
+                            UiEvent::message(Level::Error, "Keyboard shortcuts disconnected. Recording stopped.")
+                        } else { done });
+                    }
+                    continue;
+                }
+                event = rx.recv() => match event { Some(event) => event, None => return },
+                _ = check_keys.tick(), if startup == Startup::Normal => {
+                    disconnected |= self.check_listener(&mut ports, mode, control.as_ref());
+                    continue;
+                }
+                () = tokio::time::sleep_until(deadline.unwrap_or(quiet_since).into()), if deadline.is_some() => {
+                    if let Some((_,tx)) = control.as_ref() {
+                        let stop = matches!(*tx.borrow(), Recording::HandsFree).then_some(Instant::now());
+                        tx.send_replace(Recording::Stopped(stop));
+                    }
+                    continue;
+                }
+            };
+            if self.control_recording(control.as_ref(), &event) {
+                continue;
+            }
+            if current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_)))
+                || (mode == Mode::Active
+                    && matches!(event, Event::Account(..) | Event::ReserveRestart(..)))
+            {
+                self.command(event, &ports, mode);
+                continue;
+            }
             // Only this loop can reserve a restart, so the check covers the entire job.
             // Settings writes already hold a read guard from before they were queued.
             if startup == Startup::Smoke || activity.try_read().is_err() {
@@ -893,61 +998,31 @@ impl State {
                 continue;
             }
             if let Event::Account(credentials, reply) = event {
-                last = job::Last::default();
+                previous = None;
                 self.change_account(&ports, &mut rx, credentials, reply)
                     .await;
                 quiet_since = Instant::now();
                 continue;
             }
-            let (action, at, recording) = match event {
-                Event::HandsFree(at) => (Action::Dictate, at, Recording::HandsFree),
-                Event::Press(Action::Dictate, at) => (Action::Dictate, at, Recording::Held),
-                Event::Press(action, at) => (action, at, Recording::Stopped(None)),
-                event => {
-                    let editing = matches!(
-                        event,
-                        Event::Configure(..) | Event::RecordShortcut(..) | Event::SettingsBlurred
-                    );
-                    self.command(event, &ports, Mode::Idle);
-                    if editing {
-                        quiet_since = Instant::now();
-                    }
-                    continue;
-                }
-            };
-            // Delivery blocks this loop for up to a few seconds. A press made during it queued
-            // up behind the run and must not start a second one afterwards.
-            if self.shortcut_mode == ShortcutMode::Record
-                || action == Action::Cancel
-                || idle_since.is_some_and(|idle| at < idle)
-            {
+            let Some((action, at, recording)) =
+                self.shortcut(event, &ports, mode, &mut quiet_since, idle_since)
+            else {
                 continue;
-            }
+            };
             let mut job = Job::new(at, &self, ports.clone());
-            self.log.event(
-                "shortcut_pressed",
-                json!({"action":action, "run_id":job.id}),
-            );
-            self.bind(&ports, Mode::Active);
-            if matches!(action, Action::Dictate | Action::SpellCheck) {
-                last.started = Some(job.id);
+            let id = job.id;
+            self.log
+                .event("shortcut_pressed", json!({"action":action, "run_id":id}));
+            if mode == Mode::Idle {
+                self.bind(&ports, Mode::Active);
             }
-            let (control, release) = watch::channel(recording);
-            let result = self
-                .drive(
-                    job.prepare(action, release, &mut last),
-                    &mut rx,
-                    &ports,
-                    control,
-                    at,
-                    &mut check_keys,
-                )
-                .await;
-            self.bind(&ports, Mode::Idle);
-            let shown = job.finish(action, result, &self.settings, &mut last);
-            quiet_since = Instant::now();
-            idle_since = Some(quiet_since);
-            (self.ui)(shown);
+            let (tx, release) = watch::channel(recording);
+            control = Some((at, tx));
+            visible.send_replace(id);
+            job.show_while_latest(visible.subscribe());
+            let (send, receive) = oneshot::channel();
+            let prior = previous.replace(receive);
+            jobs.push_back(Self::process(job, action, release, prior, send));
         }
     }
 }

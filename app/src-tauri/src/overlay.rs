@@ -1,7 +1,7 @@
-//! The floating status pill. It must never take focus from the app the user is typing in:
+//! Only an explicit feedback click should give the floating status pill focus.
 //! a non-activating `NSPanel` on macOS, a `WS_EX_NOACTIVATE` window shown with `SW_SHOWNOACTIVATE` on Windows.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use duma_core::engine::UiEvent;
@@ -11,6 +11,9 @@ use tauri::{AppHandle, Manager, WebviewUrl};
 const LABEL: &str = "overlay";
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
+const RESULT: (f64, f64) = (144.0, 26.0);
+const EDITOR: (f64, f64) = (340.0, 212.0);
+static EDITING: AtomicBool = AtomicBool::new(false);
 const BOTTOM_MARGIN: f64 = 72.0;
 
 /// Bumped on every show; a delayed hide only runs if nothing was shown since.
@@ -20,26 +23,26 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 tauri_nspanel::tauri_panel! {
     panel!(DumaOverlayPanel {
         config: {
-            can_become_key_window: false,
+            can_become_key_window: true,
             is_floating_panel: true
         }
     })
 }
 
-fn position(app: &AppHandle) -> Option<(f64, f64)> {
+fn position(app: &AppHandle, (width, height): (f64, f64)) -> Option<(f64, f64)> {
     let monitor = app.primary_monitor().ok().flatten()?;
     let scale = monitor.scale_factor();
     let size = monitor.work_area().size.to_logical::<f64>(scale);
     let origin = monitor.work_area().position.to_logical::<f64>(scale);
     Some((
-        origin.x + (size.width - WIDTH) / 2.0,
-        origin.y + size.height - HEIGHT - BOTTOM_MARGIN,
+        origin.x + (size.width - width) / 2.0,
+        origin.y + size.height - height - BOTTOM_MARGIN,
     ))
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
-    let (x, y) = position(app).unwrap_or((200.0, 200.0));
+    let (x, y) = position(app, (WIDTH, HEIGHT)).unwrap_or((200.0, 200.0));
     tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
         .title(Channel::current().display_name())
         .inner_size(WIDTH, HEIGHT)
@@ -60,7 +63,7 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(target_os = "macos")]
 pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     use tauri_nspanel::{CollectionBehavior, PanelBuilder, PanelLevel, StyleMask};
-    let (x, y) = position(app).unwrap_or((200.0, 200.0));
+    let (x, y) = position(app, (WIDTH, HEIGHT)).unwrap_or((200.0, 200.0));
     let panel = PanelBuilder::<_, DumaOverlayPanel>::new(app, LABEL)
         .url(WebviewUrl::App("overlay.html".into()))
         .title(Channel::current().display_name())
@@ -79,7 +82,7 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
             w.visible(false)
                 .decorations(false)
                 .transparent(true)
-                .focusable(false)
+                .focused(false)
         })
         .collection_behavior(
             CollectionBehavior::new()
@@ -91,13 +94,42 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn show(app: &AppHandle) {
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::fn_params_excessive_bools,
+    reason = "Tauri injects the calling window"
+)]
+pub(super) fn feedback_editor(window: tauri::WebviewWindow, editing: bool) {
+    if window.label() != LABEL {
+        return;
+    }
+    if editing {
+        EDITING.store(true, Ordering::SeqCst);
+        show(window.app_handle(), Some(EDITOR));
+    } else {
+        close(window.app_handle());
+    }
+}
+
+pub(super) fn close(app: &AppHandle) {
+    EDITING.store(false, Ordering::SeqCst);
+    hide_after(app, Duration::ZERO);
+}
+
+fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
     GENERATION.fetch_add(1, Ordering::SeqCst);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(window) = handle.get_webview_window(LABEL) else {
             return;
         };
+        let (width, height) = interactive.unwrap_or((WIDTH, HEIGHT));
+        let _ = window.set_ignore_cursor_events(interactive.is_none());
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+        if let Some((x, y)) = position(&handle, (width, height)) {
+            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+        }
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             use windows::Win32::Foundation::HWND;
@@ -126,7 +158,11 @@ fn show(app: &AppHandle) {
         {
             use tauri_nspanel::ManagerExt;
             if let Ok(panel) = handle.get_webview_panel(LABEL) {
-                panel.show();
+                if interactive == Some(EDITOR) {
+                    panel.make_key_and_order_front();
+                } else {
+                    panel.show();
+                }
                 return;
             }
         }
@@ -166,16 +202,22 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
+    if EDITING.load(Ordering::SeqCst) {
+        return;
+    }
     match event {
         UiEvent::ShowSettings | UiEvent::Level { .. } => (),
-        UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app),
-        UiEvent::Done { .. } => {
+        UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app, None),
+        UiEvent::Done { run_id, .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.
-            show(app);
-            hide_after(app, Duration::from_millis(900));
+            show(app, run_id.map(|_| RESULT));
+            hide_after(
+                app,
+                Duration::from_millis(if run_id.is_some() { 4000 } else { 900 }),
+            );
         }
         UiEvent::Message { .. } => {
-            show(app);
+            show(app, None);
             hide_after(app, Duration::from_millis(4000));
         }
         UiEvent::Idle => hide_after(app, Duration::from_millis(150)),

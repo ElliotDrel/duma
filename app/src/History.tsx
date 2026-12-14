@@ -53,9 +53,13 @@ function duration(ms: number) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
+type RetryMode = Parameters<typeof api.retry>[1];
+type Retrying = { id: string; mode: RetryMode };
+
 function HistoryRow({ item, original, loading, active, copied, play, copy, retry, retrying, retryError }: {
   item: HistoryItem; original?: string; loading: boolean; active: boolean; copied: boolean;
-  play: (id: string) => void; copy: typeof api.copy; retry: (id: string) => void; retrying: string; retryError?: string;
+  play: (id: string) => void; copy: typeof api.copy;
+  retry: (id: string, mode: RetryMode) => void; retrying?: Retrying; retryError?: string;
 }) {
   const [view, setView] = useState("inline");
   const [raw, setRaw] = useState(item.raw);
@@ -112,7 +116,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
     if (text && !window.getSelection()?.toString()) void copy(item.id, fromOriginal ? "original" : "final", text);
   }
 
-  return <article id={item.id} aria-busy={retrying === item.id}>
+  const retryMode = retrying?.id === item.id ? retrying.mode : undefined;
+  return <article id={item.id} aria-busy={!!retryMode}>
     <div className="meta">
       <strong>{spell ? "Spell check" : "Dictation"}</strong>
       <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
@@ -153,7 +158,10 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       <small>
         {item.has_audio && <button className="retry" disabled={!!retrying}
           title="Transcribe and polish this recording again. Saves a new result here without pasting."
-          onClick={() => retry(item.id)}>{retrying === item.id ? "Retrying…" : "Retry"}</button>}
+          onClick={() => retry(item.id, "full")}>{retryMode === "full" ? "Retrying…" : "Retry from audio"}</button>}
+        {!spell && !item.failure && original?.trim() && <button className="retry" disabled={!!retrying}
+          title="Polish the original transcript again without sending audio. Saves a new result here without pasting."
+          onClick={() => retry(item.id, "polish")}>{retryMode === "polish" ? "Polishing…" : "Retry polish"}</button>}
         {!spell && changed && original.trim() && <button className="polish" disabled={saving}
           onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
@@ -183,7 +191,7 @@ export function History({ shortcut, warning, openSettings }: {
   const [earlier, setEarlier] = useState<Record<string, string> | null>(null);
   const [offline, setOffline] = useState(false);
   const [copied, setCopied] = useState("");
-  const [retrying, setRetrying] = useState("");
+  const [retrying, setRetrying] = useState<Retrying>();
   const [retryError, setRetryError] = useState<{ id: string; text: string }>();
   const [playing, setPlaying] = useState("");
   const [error, setError] = useState("");
@@ -242,19 +250,19 @@ export function History({ shortcut, warning, openSettings }: {
     };
   }, [load, stop]);
 
-  async function retry(id: string) {
+  async function retry(id: string, mode: RetryMode) {
     if (retrying) return;
     stop();
     setRetryError(undefined);
-    setRetrying(id);
+    setRetrying({ id, mode });
     try {
-      const result = await api.retry(id);
+      const result = await api.retry(id, mode);
       await load();
       requestAnimationFrame(() => document.getElementById(result)?.scrollIntoView({ block: "center" }));
     } catch (cause) {
-      setRetryError({ id, text: typeof cause === "string" ? cause : "Couldn’t retry this recording." });
+      setRetryError({ id, text: typeof cause === "string" ? cause : "Couldn’t retry this dictation." });
     } finally {
-      setRetrying("");
+      setRetrying(undefined);
     }
   }
 

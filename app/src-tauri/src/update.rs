@@ -56,7 +56,8 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Box<dyn std::error:
             return Ok(());
         }
         // Some edits are only saved on blur. The engine also protects work outside the window.
-        if !main.is_focused()?
+        if super::pending_feedback().is_none()
+            && !main.is_focused()?
             && let Some(reservation) = engine.try_reserve_restart(QUIET_PERIOD)
             && !main.is_focused()?
         {

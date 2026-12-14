@@ -78,6 +78,7 @@ async fn set_version(
 
 #[tauri::command]
 async fn save_feedback(
+    window: tauri::WebviewWindow,
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     feedback: history::Feedback,
@@ -91,7 +92,87 @@ async fn save_feedback(
                 }),
             );
         })
-        .map_err(err)
+        .map_err(err)?;
+    let other = if window.label() == "overlay" {
+        "main"
+    } else {
+        "overlay"
+    };
+    let _ = window.emit_to(
+        other,
+        "duma://feedback-saved",
+        serde_json::json!({ "id":id, "feedback":feedback }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn attach_feedback(request: tauri::ipc::Request<'_>) -> CommandResult<uuid::Uuid> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|h| h.to_str().ok())
+            .ok_or_else(|| format!("Missing {name}"))
+    };
+    let id = uuid::Uuid::parse_str(header("x-run-id")?).map_err(err)?;
+    let name = percent_encoding::percent_decode_str(header("x-file-name")?)
+        .decode_utf8()
+        .map_err(err)?;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected file bytes".into());
+    };
+    history::attach(&Paths::for_channel(Channel::current()), id, &name, bytes).map_err(err)
+}
+
+#[tauri::command]
+async fn open_attachment(
+    app: AppHandle,
+    id: uuid::Uuid,
+    attachment_id: uuid::Uuid,
+) -> CommandResult<()> {
+    let dir = history::attachment_dir(&Paths::for_channel(Channel::current()), id, attachment_id);
+    let file = std::fs::read_dir(dir)
+        .map_err(err)?
+        .next()
+        .ok_or("Missing file")?
+        .map_err(err)?;
+    app.opener().reveal_item_in_dir(file.path()).map_err(err)
+}
+
+static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
+    if label == "overlay" {
+        &OVERLAY_PENDING
+    } else {
+        &MAIN_PENDING
+    }
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::fn_params_excessive_bools,
+    reason = "Tauri injects the calling window"
+)]
+fn feedback_pending(window: tauri::WebviewWindow, pending: bool) {
+    pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn pending_feedback() -> Option<&'static str> {
+    ["overlay", "main"]
+        .into_iter()
+        .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
+}
+
+fn finish_feedback(app: &AppHandle) -> bool {
+    if let Some(label) = pending_feedback() {
+        let _ = app.emit_to(label, "duma://finish-feedback", ());
+        return true;
+    }
+    false
 }
 
 #[tauri::command]
@@ -126,8 +207,12 @@ fn copy_result(
 }
 
 #[tauri::command]
-async fn retry_recording(engine: State<'_, Engine>, id: uuid::Uuid) -> CommandResult<uuid::Uuid> {
-    engine.retry_recording(id).await.map_err(err)
+async fn retry_recording(
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+    mode: duma_core::engine::RetryMode,
+) -> CommandResult<uuid::Uuid> {
+    engine.retry_recording(id, mode).await.map_err(err)
 }
 
 #[tauri::command]
@@ -243,7 +328,7 @@ fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" if !finish_feedback(app) => app.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -342,6 +427,27 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn window_event(window: &tauri::Window, event: &WindowEvent) {
+    if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
+        window.state::<Engine>().settings_blurred();
+    }
+    // Closing the window leaves the shortcuts active.
+    if let WindowEvent::CloseRequested { api, .. } = event {
+        api.prevent_close();
+        if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = window.emit_to(window.label(), "duma://finish-feedback", ());
+            return;
+        }
+        if window.label() == "overlay" {
+            let _ = window.emit_to("overlay", "duma://finish-feedback", ());
+            overlay::close(window.app_handle());
+            return;
+        }
+        let _ = window.emit("duma://close", ());
+        let _ = window.hide();
+    }
+}
+
 /// Starts the desktop app or checks its startup path and exits.
 pub fn run() -> tauri::Result<()> {
     let startup = if std::env::args_os().any(|arg| arg == "--startup-smoke") {
@@ -396,19 +502,7 @@ pub fn run() -> tauri::Result<()> {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
-                window.state::<Engine>().settings_blurred();
-            }
-            // Closing the window leaves the shortcuts active.
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-            {
-                api.prevent_close();
-                let _ = window.emit("duma://close", ());
-                let _ = window.hide();
-            }
-        })
+        .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![
             status,
             get_settings,
@@ -416,6 +510,10 @@ pub fn run() -> tauri::Result<()> {
             recent_history,
             set_version,
             save_feedback,
+            attach_feedback,
+            open_attachment,
+            feedback_pending,
+            overlay::feedback_editor,
             missing_spell_inputs,
             recording_audio,
             retry_recording,
@@ -430,8 +528,11 @@ pub fn run() -> tauri::Result<()> {
         ])
         .build(context)?
         .run(|app, event| {
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
+            if let tauri::RunEvent::ExitRequested { ref api, .. } = event
+                && finish_feedback(app)
+            {
+                api.prevent_exit();
+            }
             #[cfg(target_os = "macos")]
             match event {
                 tauri::RunEvent::Reopen { .. } => show_main(app),

@@ -2,10 +2,20 @@
 //!
 //! Rules carried over from Universal Spell Check and Coda:
 //! - wait for the user's physical modifiers to be released before injecting a shortcut, and refuse if they never are;
-//! - back up every clipboard format first and restore it on every path, but only if nothing newer was copied;
+//! - back up every clipboard format first and restore it after automatic pastes, but only if nothing newer was copied;
 //! - restore only once the paste is seen in the field (or after a grace period when the field is unreadable).
 
+use std::sync::Mutex;
 use std::thread::sleep;
+
+// Don't let a spell-check Copy overlap a previous result's paste/restore cycle.
+static CLIPBOARD: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardAfter {
+    Restore,
+    Keep,
+}
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -136,8 +146,8 @@ fn checked_selection(
 }
 
 impl Focus {
-    /// Recheck the original field and return the freshest safe paste baseline.
-    pub fn check_target(&self) -> Result<Option<FieldState>> {
+    /// Only copy selected text if it still belongs to the captured source.
+    fn check_target(&self) -> Result<Option<FieldState>> {
         let field = self.field.as_ref().context("no_original_field")?;
         if let Some(error) = &self.read_error {
             bail!("initial_read_failed: {error}");
@@ -176,7 +186,10 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
 }
 
 /// Send once and only confirm an exact replacement of the last observed selection.
-pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
+pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<InsertReport> {
+    let _guard = CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let started = Instant::now();
     let mut report = InsertReport {
         method: "clipboard_paste",
@@ -191,17 +204,14 @@ pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
     let ours = native::set_clipboard_text(text, &backup)?;
     sleep(PUBLISH_SETTLE);
     let send = || {
-        let baseline = target
-            .check_target()
-            .context("The field or selection changed. Use Paste last to recover the text.")?;
         ensure!(
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
         );
         native::send_shortcut(Shortcut::Paste)?;
-        Ok(baseline)
+        Ok(())
     };
-    let baseline: Option<FieldState> = send().map_err(|error: anyhow::Error| {
+    send().map_err(|error: anyhow::Error| {
         restore_clipboard(&backup, ours, &mut report);
         let message = if report.restore_error.is_some() {
             "The paste failed and the clipboard could not be restored.".to_owned()
@@ -212,7 +222,7 @@ pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
     })?;
     report.paste_sent_ms = crate::duration_ms(started.elapsed());
 
-    let before = baseline.as_ref().unwrap_or(&target.state);
+    let before = &target.state;
     if let (Some(field), Some(expected)) = (field, expected_replacement(before, text)) {
         let deadline = Instant::now() + confirm_window(before.text.as_deref().unwrap_or_default());
         report.observation = "timeout";
@@ -236,7 +246,9 @@ pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
         sleep(PASTE_GRACE);
     }
 
-    restore_clipboard(&backup, ours, &mut report);
+    if after == ClipboardAfter::Restore {
+        restore_clipboard(&backup, ours, &mut report);
+    }
     report.total_ms = crate::duration_ms(started.elapsed());
     Ok(report)
 }
@@ -245,6 +257,9 @@ pub fn insert_text(text: &str, target: &Focus) -> Result<InsertReport> {
 /// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
 pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>> {
+    let _guard = CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     wait_modifiers()?;
     let backup = save_clipboard()?;
     let before = clipboard_sequence();

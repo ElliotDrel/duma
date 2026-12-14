@@ -141,17 +141,8 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .retry { font-size: 12px; padding: 4px 9px; margin-right: 10px; }
 .polish { border: 0; padding: 6px 0; color: var(--accent); font-size: 12px; }
 .polish:hover { text-decoration: underline; }
-.feedback { display: flex; flex-wrap: wrap; justify-content: end; gap: 3px; }
-.feedback button { display: flex; align-items: center; gap: 5px; font-size: 12px; border: 0; padding: 6px 8px; }
-.feedback button:not(.error) { color: var(--muted); }
-.feedback button:hover { background: var(--panel); }
-.feedback button[aria-pressed=true] { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--bg)); }
-.feedback-note { grid-column: 1 / -1; }
-.feedback-note textarea { margin: 0 0 8px; padding: 9px 11px; }
-.feedback-note button { font-size: 13px; }
 @media (max-width: 620px) {
   .result-footer { grid-template-columns: 1fr; gap: 2px; }
-  .feedback { justify-content: start; }
 }
 .comparison del, .comparison ins { border-radius: 3px; box-decoration-break: clone; }
 .comparison del { background: #ffeded; color: #99322e; }

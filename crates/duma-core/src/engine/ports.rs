@@ -24,10 +24,14 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
     fn read(&self, focus: &mut Focus);
-    fn check_target(&self, original: &Focus) -> Result<()>;
     fn copy_selection(&self, target: &Focus) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
-    fn paste(&self, text: &str, target: &Focus) -> Result<InsertReport>;
+    fn paste(
+        &self,
+        text: &str,
+        target: &Focus,
+        after: duma_platform::ClipboardAfter,
+    ) -> Result<InsertReport>;
 }
 
 #[derive(Clone)]
@@ -151,17 +155,19 @@ impl Ports for Native {
             }
         }
     }
-    fn check_target(&self, original: &Focus) -> Result<()> {
-        original.check_target().map(drop)
-    }
     fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
         duma_platform::capture_selection_via_clipboard(target)
     }
     fn clipboard(&self, text: &str) -> Result<()> {
         duma_platform::set_clipboard_text(text)
     }
-    fn paste(&self, text: &str, target: &Focus) -> Result<InsertReport> {
-        duma_platform::insert_text(text, target)
+    fn paste(
+        &self,
+        text: &str,
+        target: &Focus,
+        after: duma_platform::ClipboardAfter,
+    ) -> Result<InsertReport> {
+        duma_platform::insert_text(text, target, after)
     }
 }
 

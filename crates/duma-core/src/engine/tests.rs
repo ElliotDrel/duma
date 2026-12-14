@@ -37,6 +37,7 @@ struct World {
     newest_dictation: Option<Uuid>,
     reads: usize,
     observed: usize,
+    clipboard: String,
     unverified: bool,
     before: String,
     selection: String,
@@ -260,28 +261,12 @@ impl Ports for Fake {
             selected_text: Some(w.selection.clone()),
         };
     }
-    fn check_target(&self, original: &Focus) -> Result<()> {
-        let w = self.world();
-        anyhow::ensure!(
-            original.app.app_name.as_ref() == Some(&w.app),
-            "focused_element_changed"
-        );
-        anyhow::ensure!(
-            original
-                .state
-                .selected_text
-                .as_ref()
-                .is_none_or(|s| s == &w.selection),
-            "selection_changed"
-        );
-        Ok(())
-    }
     #[expect(
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
     fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
-        self.check_target(target)?;
+        assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
         Ok(w.copied.take())
@@ -297,7 +282,12 @@ impl Ports for Fake {
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
-    fn paste(&self, text: &str, target: &Focus) -> Result<InsertReport> {
+    fn paste(
+        &self,
+        text: &str,
+        target: &Focus,
+        after: duma_platform::ClipboardAfter,
+    ) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
@@ -306,6 +296,9 @@ impl Ports for Fake {
         if target.state.text.is_some() {
             w.observed += 1;
             assert_eq!(target.app.app_name.as_ref(), Some(&app));
+        }
+        if after == duma_platform::ClipboardAfter::Keep {
+            w.clipboard = text.into();
         }
         w.pastes.push((app, text.into()));
         w.before.push_str(text);
@@ -316,7 +309,7 @@ impl Ports for Fake {
             } else {
                 PasteOutcome::Confirmed
             },
-            restored_clipboard: true,
+            restored_clipboard: after == duma_platform::ClipboardAfter::Restore,
             ..Default::default()
         })
     }
@@ -744,15 +737,15 @@ fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
 }
 
 #[test]
-fn paste_raw_after_restart_keeps_the_original_target() {
+fn paste_raw_keeps_text_on_clipboard_in_the_current_app() {
     let rig = Rig::new();
     rig.fake.world().newest_dictation = Some(Uuid::now_v7());
     rig.fake.world().switch_to = Some("Mail".into());
     rig.press(Action::PasteRaw);
-    assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("field changed")));
-    assert_eq!(rig.fake.world().pastes.len(), 0);
-    rig.press(Action::PasteRaw);
     rig.assert_pasted(&rig.finish(), "hello world");
+    let w = rig.fake.world();
+    assert_eq!(w.pastes[0].0, "Mail");
+    assert_eq!(w.clipboard, "hello world");
 }
 
 #[test]
@@ -772,68 +765,51 @@ fn paste_last_uses_most_recent_result() {
 }
 
 #[test]
-fn dictation_never_follows_an_app_switch_and_keeps_the_result() {
+fn dictation_and_spell_check_follow_the_cursor_to_another_app() {
     let rig = Rig::new();
     rig.fake.world().switch_to = Some("Mail".into());
-    assert!(matches!(rig.dictate(), UiEvent::Message {text,..} if text.contains("field changed")));
-    assert_eq!(rig.fake.world().pastes.len(), 0);
-    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "different".into())));
-    rig.press(Action::PasteLast);
-    rig.finish();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.fake.world().selection = "typo".into();
+    rig.fake.world().answer = "fixed".into();
+    rig.fake.world().switch_to = Some("Editor".into());
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "fixed");
     assert_eq!(
         rig.fake.world().pastes,
-        [("Mail".into(), "Hello, world!".into())]
+        [
+            ("Mail".into(), "Hello, world!".into()),
+            ("Editor".into(), "fixed".into())
+        ]
     );
+    assert_eq!(rig.fake.world().clipboard, "");
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "fixed");
+    assert_eq!(rig.fake.world().clipboard, "fixed");
 }
 
 #[test]
-fn blocked_results_survive_later_failures_and_restart() {
+fn blocked_results_survive_real_clipboard_failures() {
     let rig = Rig::new();
-    rig.fake.world().switch_to = Some("Mail".into());
+    rig.fake.world().backup_failure = true;
     assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
-    rig.fake.world().selection = "typo".into();
-    rig.fake.world().answer = "fixed".into();
-    rig.fake.world().reselect = Some("other".into());
-    rig.press(Action::SpellCheck);
-    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
-    let failures = rig.runs();
-    assert!(
-        failures[0]["evidence"]["cause"]
-            .as_str()
-            .unwrap()
-            .contains("focused_element_changed")
-    );
-    assert!(
-        failures[1]["evidence"]["cause"]
-            .as_str()
-            .unwrap()
-            .contains("selection_changed")
-    );
-    assert_eq!(failures[1]["evidence"]["accessibility_trusted"], true);
-    assert_eq!(failures[1]["evidence"]["selection_source"], "accessibility");
     rig.engine.flush_log();
-    drop(rig.engine);
     let paths = Paths {
         root: rig.dir.path().into(),
     };
     let rows = history::recent(&paths).unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|item| item.outcome == "not_pasted"));
-    assert_eq!(rows[0].text, "fixed");
-    assert_eq!(rows[1].text, "Hello, world!");
+    assert_eq!(rows[0].outcome, "not_pasted");
+    assert_eq!(rows[0].text, "Hello, world!");
 }
 
 #[test]
-fn spell_check_stops_if_the_selection_changes_in_the_same_field() {
+fn spell_check_uses_original_input_and_new_selection_or_caret() {
     for replacement in ["", "new!"] {
         let rig = Rig::new();
         rig.fake.world().selection = "helo".into();
         rig.fake.world().reselect = Some(replacement.into());
         rig.press(Action::SpellCheck);
-        assert!(
-            matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("field changed"))
-        );
-        assert_eq!(rig.fake.world().pastes.len(), 0);
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        assert_eq!(rig.fake.world().requests[0]["text"], "helo");
     }
 }
 
@@ -866,31 +842,31 @@ fn early_release_explains_how_to_retry_without_polishing() {
 }
 
 #[test]
-fn k6_spell_check_requires_original_field_and_keeps_result_for_paste_last() {
+fn second_dictation_starts_while_first_is_polishing_and_pastes_in_order() {
     let rig = Rig::new();
-    rig.fake.world().selection = "helo".into();
-    rig.fake.world().switch_to = Some("Mail".into());
-    rig.press(Action::SpellCheck);
-    assert!(matches!(rig.finish(),UiEvent::Message{text,..} if text.contains("field changed")));
-    assert_eq!(rig.fake.world().pastes.len(), 0);
-    rig.press(Action::PasteLast);
-    rig.finish();
+    let (tx, rx) = mpsc::channel();
+    rig.fake.world().live.text = "Hello, world!".into();
+    rig.fake.world().blocked = Some((Block::Model, tx));
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    rig.fake.world().blocked = None;
+    rig.fake.world().live.text = "Another sentence.".into();
+    rig.fake.world().answer = "Another sentence.".into();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.finish(), UiEvent::Listening));
+    rig.release();
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.recordings, 2);
     assert_eq!(
-        rig.fake.world().pastes,
-        [("Mail".into(), "Hello, world!".into())]
+        w.pastes,
+        [
+            ("Editor".into(), "Hello, world!".into()),
+            ("Editor".into(), " Another sentence.".into())
+        ]
     );
-}
-
-#[test]
-fn changed_field_names_the_current_paste_last_shortcut() {
-    let rig = Rig::new();
-    let mut settings = rig.engine.settings().unwrap();
-    settings.hotkeys.paste_last = "Ctrl+K".into();
-    rig.engine.set_settings(settings).unwrap();
-    rig.fake.world().selection = "helo".into();
-    rig.fake.world().switch_to = Some("Mail".into());
-    rig.press(Action::SpellCheck);
-    assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Ctrl+K")));
 }
 
 #[test]
@@ -1537,7 +1513,7 @@ fn a7_recheck_exclusions_when_focus_changes_before_paste() {
     rig.fake.world().switch_to = Some("KeePass".into());
     rig.dictate();
     let w = rig.fake.world();
-    assert_eq!(w.pastes.len(), 0);
+    assert_eq!(w.pastes.len(), 1);
     assert_eq!((w.reads, w.observed), (1, 0));
 }
 
@@ -1654,7 +1630,10 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         let report = &rig.runs()[0]["run"]["outcome"]["delivery"];
         assert_eq!(report["paste_outcome"], expected);
         assert_eq!(report["restored_clipboard"], true);
-        assert_eq!(ui, json!({"type":"done", "paste_outcome":expected}));
+        assert_eq!(
+            ui,
+            json!({"type":"done", "paste_outcome":expected, "run_id":rig.runs()[0]["run_id"]})
+        );
         if expected == "Unverified" {
             rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "different".into())));
             rig.press(Action::PasteLast);
@@ -1883,12 +1862,26 @@ async fn history_retries_an_existing_wav_without_recording_or_pasting() {
     assert!(failed.failure.is_some() && failed.has_audio && failed.text.is_empty());
     let wav = history::audio(&paths, &failed.id.to_string()).unwrap();
     let reads = rig.fake.world().reads;
-    let again = rig.engine.retry_recording(failed.id).await.unwrap();
+    assert!(
+        rig.engine
+            .retry_recording(failed.id, RetryMode::Polish)
+            .await
+            .is_err()
+    );
+    let again = rig
+        .engine
+        .retry_recording(failed.id, RetryMode::Full)
+        .await
+        .unwrap();
     assert_ne!(again, failed.id);
     assert_eq!(history::recent(&paths).unwrap()[0].outcome, "failed");
     rig.fake.world().live.error = None;
     rig.fake.world().before = "unrelated active field".into();
-    let result = rig.engine.retry_recording(again).await.unwrap();
+    let result = rig
+        .engine
+        .retry_recording(again, RetryMode::Full)
+        .await
+        .unwrap();
     let items = history::recent(&paths).unwrap();
     assert_eq!(items.len(), 3);
     assert_eq!(items[0].id, result);
@@ -1897,7 +1890,11 @@ async fn history_retries_an_existing_wav_without_recording_or_pasting() {
     assert_eq!(items[0].original.as_deref(), Some("hello world"));
     assert_eq!(history::audio(&paths, &result.to_string()).unwrap(), wav);
     assert_eq!(rig.runs()[2]["evidence"]["source_run_id"], json!(again));
-    let second = rig.engine.retry_recording(result).await.unwrap();
+    let second = rig
+        .engine
+        .retry_recording(result, RetryMode::Full)
+        .await
+        .unwrap();
     assert_ne!(second, result);
     assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 1);
     let w = rig.fake.world();
@@ -1917,16 +1914,89 @@ async fn retry_refuses_missing_corrupt_or_silent_recordings_before_ai() {
     let path = rig.dir.path().join("audio").join(format!("{id}.wav"));
     assert!(
         rig.engine
-            .retry_recording(id)
+            .retry_recording(id, RetryMode::Full)
             .await
             .unwrap_err()
             .to_string()
             .contains("silence")
     );
     std::fs::write(&path, b"invalid").unwrap();
-    assert!(rig.engine.retry_recording(id).await.is_err());
+    assert!(
+        rig.engine
+            .retry_recording(id, RetryMode::Full)
+            .await
+            .is_err()
+    );
     std::fs::remove_file(path).unwrap();
-    assert!(rig.engine.retry_recording(id).await.is_err());
-    assert!(rig.engine.retry_recording(Uuid::now_v7()).await.is_err());
+    assert!(
+        rig.engine
+            .retry_recording(id, RetryMode::Full)
+            .await
+            .is_err()
+    );
+    assert!(
+        rig.engine
+            .retry_recording(Uuid::now_v7(), RetryMode::Full)
+            .await
+            .is_err()
+    );
     assert_eq!(rig.fake.world().requests.len(), 0);
+}
+
+#[tokio::test]
+async fn retry_polish_uses_saved_raw_text_without_audio_capture_or_paste() {
+    let rig = Rig::new();
+    let paths = Paths {
+        root: rig.dir.path().to_owned(),
+    };
+    let mut settings = rig.engine.settings().unwrap();
+    settings.capture.save_audio = false;
+    rig.engine.set_settings(settings).unwrap();
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    let id = Uuid::parse_str(rig.runs()[0]["run_id"].as_str().unwrap()).unwrap();
+    let reads = rig.fake.world().reads;
+    rig.fake.world().answer = "Hello world.".into();
+    rig.fake.world().live.error = Some("must not retranscribe".into());
+    let retried = rig
+        .engine
+        .retry_recording(id, RetryMode::Polish)
+        .await
+        .unwrap();
+    let items = history::recent(&paths).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].text, "Hello, world!");
+    assert_eq!(items[0].id, retried);
+    assert_eq!(items[0].text, "Hello world.");
+    assert_eq!(items[0].original.as_deref(), Some("hello world"));
+    assert!(!items[0].has_audio);
+    assert_eq!(rig.runs()[1]["evidence"]["retry_mode"], "polish");
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 2);
+    assert_eq!(w.requests[1]["text"], "hello world");
+    assert_eq!(w.requests[1]["context"], json!({"app_name":"Editor"}));
+    assert_eq!(w.reads, reads);
+    assert_eq!(w.recordings, 1);
+    assert_eq!(w.pastes.len(), 1);
+}
+
+#[tokio::test]
+async fn retry_polish_reports_failure_and_keeps_the_source_recording() {
+    let rig = Rig::new();
+    let paths = Paths {
+        root: rig.dir.path().to_owned(),
+    };
+    rig.dictate();
+    let id = Uuid::parse_str(rig.runs()[0]["run_id"].as_str().unwrap()).unwrap();
+    rig.fake.world().model_error = Some(Error::Offline);
+    let retried = rig
+        .engine
+        .retry_recording(id, RetryMode::Polish)
+        .await
+        .unwrap();
+    let item = history::find(&paths, retried).unwrap().unwrap();
+    assert_eq!(item.outcome, "failed");
+    assert!(item.failure.unwrap().contains("AI polish failed"));
+    assert_eq!(item.recording_id, id);
+    assert!(item.has_audio);
+    assert_eq!(rig.fake.world().pastes.len(), 1);
 }

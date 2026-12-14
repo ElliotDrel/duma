@@ -6,7 +6,7 @@ Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the c
 
 ## Core features
 
-1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](../README.md#first-run). Duma records, transcribes, polishes and pastes at the original cursor.
+1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](../README.md#first-run). Duma records, transcribes, polishes and pastes at the current cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
 3. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
 
@@ -28,17 +28,17 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 1. A stored refresh token counts as signed in, even offline. After binding shortcuts at startup, Duma refreshes in the background to learn the email and prefetch a two-hour client secret from `token`. Duma also prefetches after sign-in. It reuses the secret until 60 seconds before expiry or until a connection fails before the session is ready.
 2. Key down starts recording immediately. Audio queues while the app obtains a fresh secret if needed and opens the realtime transcription WebSocket with that secret as its bearer token.
-3. Audio streams to OpenAI while recording. Switching to hands-free keeps the same microphone session and destination. Releasing a normal hold or finishing hands-free commits the audio for transcription. Escape cancels without pasting. If transcription fails, the run ends. There is no file upload.
+3. Audio streams to OpenAI while recording. Switching to hands-free keeps the same microphone session. Releasing a normal hold or finishing hands-free commits the audio for transcription. Escape cancels without pasting. If transcription fails, the run ends. There is no file upload.
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
-5. Duma checks the original field and any visible selection again before pasting. If they changed, the result stays available through **Paste last**. Failed or rejected cleanup falls back to the transcript. For punctuated speech up to 20 words, cleanup has 1.2 seconds before that fallback.
+5. The next recording can start while earlier jobs transcribe or polish. Delivery waits for earlier pastes and clipboard restoration. Duma reads the current destination for spacing and confirmation. Failed or rejected cleanup falls back to the transcript. For punctuated speech up to 20 words, cleanup has 1.2 seconds before that fallback.
 
-**Spell check.** When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. Duma replaces the selection only if the result changed and the original field and visible selection still match. A failed request leaves the field untouched.
+**Spell check.** When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and only the app name for context. Longer selections stay local. If the result changed, Duma pastes at the current selection or cursor, including in a different app. A failed request leaves the field untouched.
 
 **Silent input.** If every sample quantizes to zero, Duma reports a microphone problem. A connection may open, but Duma sends no silent recording for transcription. The local audio preference still applies.
 
 **Paste last.** After a blocked or unverified paste, Duma prioritizes the local result for recovery without waiting for the network. Otherwise Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
-**Paste last raw dictation** uses the last transcript in memory, skipping spell checks. After restart it looks up the latest completed dictation for the signed-in account. A matching local history entry preserves exact whitespace. Changing accounts clears both caches. Both shortcuts recheck the target field before delivery.
+**Paste last raw dictation** uses the last transcript in memory, skipping spell checks. After restart it looks up the latest completed dictation for the signed-in account. A matching local history entry preserves exact whitespace. Changing accounts clears both caches. Both shortcuts leave the pasted text on the clipboard.
 
 **Remove AI Polish** stores only the run ID in the local `history.sqlite3` database. **Add AI Polish** removes that preference. History and Paste last use the saved choice. Neither action edits run logs, syncs preferences or calls the model.
 
@@ -47,15 +47,15 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 - **Run ID.** At key-down Duma creates a UUID v7. It identifies the local run log entry, the optional audio file and the request to `polish`.
 - **Cloud (`runs` table, per run):** run id, user, mode (`dictate` / `spellcheck`), transcript or input text, polished text, app name, model, stage timings, error, created at. Row-level security: users read only their own runs.
 - **Local files.** Settings, optional `audio/{run_id}.wav` files and the JSONL event log live in the app data folder. Logs can contain transcripts, spell-check selections, output and field context. Excluded apps contribute no field text or window title. Audio goes only to OpenAI for live transcription.
-- **History.** Compare the saved transcript or exact spell-check selection with the prepared result. Keep blocked results available for copying and mark the original attempt as **Not pasted**. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste. Failed dictations remain visible. A manual retry stores a new run with the previous run ID in `evidence.source_run_id` and the original WAV ID in `run.audio.reused`. It reads no current field and never inserts text.
-- **Feedback.** Save a rating immediately on click. Sync the temporary file, rename it and sync its directory before reporting success on Mac. Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. Match the ID to the original run for review. Duma does not upload feedback or use it to update the model automatically.
+- **History.** Compare the saved transcript or exact spell-check selection with the prepared result. Keep blocked results available for copying and mark the original attempt as **Not pasted**. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste. Failed dictations remain visible. A retry uses either the original WAV or the raw transcript for polish alone. It stores a new run with the previous run ID in `evidence.source_run_id` and the WAV ID in `run.audio.reused` when available. It reads no current field and never inserts text.
+- **Feedback.** Save a rating immediately on click. Sync the temporary file, rename it and sync its directory before reporting success on Mac. Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. The pill and History share a feedback editor. Save notes on Done, on leaving and every 15 seconds while dirty. Attachments live in `feedback/{run_id}/{attachment_id}/`. Duma does not upload feedback or use it to update the model automatically.
 - **Credentials.** The OpenAI API key stays on the backend. Duma keeps session credentials out of Settings and logs.
 
 ## Diagnosing a recent miss
 
 Start with the local `logs/duma-YYYY-MM-DD.jsonl` file near the reported time. Match `shortcut_pressed` and `run_completed` by `run_id`, and use the process ID to find `engine_started` for the macOS version and signed build revision. A start without completion can indicate an interruption. Check for a nearby `panic` record.
 
-- In schema 4, check the failed stage, error, `evidence.cause`, `target`, `target_at_paste` and `delivery_blocked`. A transient one-unit shift gets one recheck. The original field and selection must match before sending.
+- In schema 4, check the failed stage, error, `evidence.cause`, `target`, `target_at_paste` and `focus_at_paste`. Only the Copy fallback checks the source field and selection.
 - For a sent paste inspect `run.outcome.delivery` for the observation, timings and clipboard restoration. Only an exact replacement of the UTF-16 range counts as confirmed. An unreadable field cannot establish failure or success.
 - `history_copy` and `history_version` record Duma actions by source run ID. Repeat paste runs record the action, source ID, original or final side, and outcome without duplicating the text. These local events do not monitor other apps’ clipboard use, typing or sends.
 
@@ -69,8 +69,8 @@ Recording starts before the socket connects. Prefetching the client secret remov
 
 ## Non-negotiables
 
-- Text lands in the field the user was in, never anywhere else.
-- The user's clipboard is restored after a paste.
+- Paste at the current cursor or selection. Never target a known password field.
+- Restore the clipboard after automatic pastes unless the user has copied something newer.
 - No OpenAI API key on the computer or in the repo. The only credential the app stores is the refresh token in the OS credential store. No secret in any log.
 - Confirm the actual inserted text in the target app. A field change alone cannot prove correct delivery.
 

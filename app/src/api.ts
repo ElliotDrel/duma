@@ -4,7 +4,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
-export type Rating = { helpful: boolean; note: string };
+export type Attachment = { id: string; name: string };
+export type Rating = { helpful: boolean; note: string; attachments?: Attachment[] };
 
 export type HistoryItem = {
   id: string;
@@ -46,16 +47,24 @@ export type Status = {
 export type UiEvent =
   | { type: "listening" | "hands_free" }
   | { type: "working"; label: string }
-  | { type: "done"; paste_outcome: "Confirmed" | "Unverified" }
+  | { type: "done"; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
 export const api = {
   recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
   setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),
+  attach: async (id: string, file: File): Promise<Attachment> => {
+    const name = file.name || "Screenshot.png";
+    const attachment = await invoke<string>("attach_feedback", await file.arrayBuffer(), {
+      headers: { "x-run-id": id, "x-file-name": encodeURIComponent(name) },
+    });
+    return { id: attachment, name };
+  },
+  openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
   feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
-  retry: (id: string) => invoke<string>("retry_recording", { id }),
+  retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
   copy: (id: string, side: "original" | "final", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),

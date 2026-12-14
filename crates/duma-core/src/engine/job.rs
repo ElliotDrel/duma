@@ -78,7 +78,7 @@ enum Audio {
 }
 
 pub(super) enum Ready {
-    Paste(String, Box<Focus>),
+    Paste(String),
     Unchanged,
 }
 
@@ -120,6 +120,16 @@ impl<P: Ports> Job<P> {
     fn mark(&mut self, name: &'static str) {
         self.timings.insert(name, self.at.elapsed().as_millis());
     }
+    pub(super) fn show_while_latest(&mut self, current: watch::Receiver<Uuid>) {
+        let ui = std::sync::Arc::clone(&self.snapshot.ui);
+        let id = self.id;
+        self.snapshot.ui = std::sync::Arc::new(move |event| {
+            if *current.borrow() == id {
+                ui(event);
+            }
+        });
+    }
+
     fn working(&self, label: &'static str) {
         (self.snapshot.ui)(UiEvent::Working { label });
     }
@@ -129,11 +139,19 @@ impl<P: Ports> Job<P> {
         mut self,
         action: Action,
         result: Option<Result<Ready>>,
-        settings: &Settings,
         last: &mut Last,
     ) -> UiEvent {
         let result = match result {
-            Some(Ok(Ready::Paste(text, target))) => {
+            Some(Ok(Ready::Paste(mut text))) => {
+                let target = capture(&self.ports, &self.snapshot.settings);
+                if action == Action::Dictate {
+                    let before = target
+                        .state
+                        .text
+                        .as_deref()
+                        .map(|value| text::context_around(value, target.state.selection, 1).0);
+                    text = text::join_with_before(before.as_deref(), &text);
+                }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
                 let original = matches!(action, Action::Dictate | Action::SpellCheck);
                 if original {
@@ -144,7 +162,7 @@ impl<P: Ports> Job<P> {
                             .map(|raw| (self.id, raw.to_owned()));
                     }
                 }
-                let delivery = self.paste(&text, &target, settings, action);
+                let delivery = self.paste(&text, &target, action);
                 if action != Action::PasteRaw {
                     last.pending = !delivery.as_ref().is_ok_and(|report| {
                         report.paste_outcome == duma_platform::PasteOutcome::Confirmed
@@ -198,6 +216,7 @@ impl<P: Ports> Job<P> {
             }
             (Outcome::Cancelled | Outcome::Retried { .. }, _) => UiEvent::Idle,
             (Outcome::Completed { delivery, .. }, _) => UiEvent::Done {
+                run_id: matches!(action, Action::Dictate | Action::SpellCheck).then_some(self.id),
                 paste_outcome: delivery.paste_outcome,
             },
         }
@@ -295,8 +314,6 @@ impl<P: Ports> Job<P> {
         }
         if matches!(action, Action::PasteLast | Action::PasteRaw) {
             self.stage = Stage::LastResult;
-            let focus = capture(&self.ports, &self.snapshot.settings);
-            self.note_target(&focus);
             let text = self
                 .previous(
                     last,
@@ -307,7 +324,7 @@ impl<P: Ports> Job<P> {
                     },
                 )
                 .await?;
-            return Ok(Ready::Paste(text, Box::new(focus)));
+            return Ok(Ready::Paste(text));
         }
         if action == Action::Dictate {
             return self.dictate(release).await;
@@ -335,7 +352,7 @@ impl<P: Ports> Job<P> {
         if output == source {
             return Ok(Ready::Unchanged);
         }
-        Ok(Ready::Paste(output, Box::new(focus)))
+        Ok(Ready::Paste(output))
     }
 
     async fn wait_for_stop(
@@ -359,7 +376,7 @@ impl<P: Ports> Job<P> {
 
     async fn dictate(&mut self, release: watch::Receiver<Recording>) -> Result<Ready> {
         self.stage = Stage::Microphone;
-        // Capture the destination at key-down, even if macOS stalls opening the mic.
+        // Capture polish context at key-down, even if macOS stalls opening the mic.
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         let focus = tokio::task::spawn_blocking(move || capture(&desktop, &settings));
@@ -404,10 +421,7 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Polish;
         self.working("Cleaning up");
         let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
-        Ok(Ready::Paste(
-            text::join_with_before(before_cursor.as_deref(), &output),
-            Box::new(focus),
-        ))
+        Ok(Ready::Paste(output))
     }
 
     fn start_live(
@@ -487,10 +501,17 @@ impl<P: Ports> Job<P> {
     }
 
     /// A retry has no live destination. Never capture the current field or paste.
-    pub(super) async fn retry(mut self, id: Uuid) -> Result<Uuid> {
+    pub(super) async fn retry(mut self, id: Uuid, mode: super::RetryMode) -> Result<Uuid> {
         ensure!(self.snapshot.session.account().signed_in, backend::SIGN_IN);
         let paths = self.snapshot.paths.clone();
         let (item, samples) = tokio::task::spawn_blocking(move || {
+            if mode == super::RetryMode::Polish {
+                // A failed transcription can carry partial text. Never treat it as final.
+                let item = history::find(&paths, id)?
+                    .filter(|item| item.action == "dictate" && item.failure.is_none())
+                    .context("No completed dictation available.")?;
+                return Ok((item, None));
+            }
             let (item, bytes) = history::recording(&paths, id)?;
             let mut wav =
                 hound::WavReader::new(bytes.as_slice()).context("Couldn’t read this recording.")?;
@@ -506,10 +527,13 @@ impl<P: Ports> Job<P> {
                 samples.iter().any(|&s| s != 0),
                 "Recording contains only silence."
             );
-            Ok::<_, anyhow::Error>((item, samples))
+            Ok::<_, anyhow::Error>((item, Some(samples)))
         })
         .await??;
-        self.audio = Audio::Reused(item.recording_id);
+        if item.has_audio {
+            self.audio = Audio::Reused(item.recording_id);
+        }
+        self.evidence.insert("retry_mode".into(), json!(mode));
         self.evidence.insert("source_run_id".into(), json!(id));
         self.evidence
             .insert("recording".into(), json!({"duration_ms":item.duration_ms}));
@@ -517,6 +541,39 @@ impl<P: Ports> Job<P> {
         let mut focus = Focus::default();
         focus.app.app_name = item.app;
         self.evidence.insert("app".into(), json!(focus.app));
+        let outcome = if let Some(samples) = samples {
+            self.retry_audio(&focus, &samples).await
+        } else {
+            let raw = item
+                .original
+                .filter(|s| !s.trim().is_empty())
+                .context("No original transcript available.")?;
+            self.evidence
+                .insert("transcript".into(), json!({"text": raw}));
+            // A manual retry should report failure rather than silently use local cleanup.
+            let spoken = raw.trim();
+            match self.polish("dictate", spoken, &focus, None).await {
+                Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
+                    Ok(()) => Outcome::Retried { output_text },
+                    Err(reason) => {
+                        self.evidence.insert("guard_rejected".into(), json!(reason));
+                        Outcome::Failed {
+                            stage: Stage::Polish,
+                            error: "AI polish changed too much of the transcript.".into(),
+                        }
+                    }
+                },
+                Err(_) => Outcome::Failed {
+                    stage: Stage::Polish,
+                    error: "AI polish failed. The original transcript is unchanged.".into(),
+                },
+            }
+        };
+        self.log(Action::Dictate, &outcome);
+        Ok(self.id)
+    }
+
+    async fn retry_audio(&mut self, focus: &Focus, samples: &[i16]) -> Outcome {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut live = self.start_live(rx);
         for chunk in samples.chunks(12_000) {
@@ -525,17 +582,15 @@ impl<P: Ports> Job<P> {
             }
         }
         drop(tx);
-        let outcome = match self.transcript(&mut live).await {
+        match self.transcript(&mut live).await {
             Ok(spoken) => Outcome::Retried {
-                output_text: self.clean(&spoken, &focus, None).await,
+                output_text: self.clean(&spoken, focus, None).await,
             },
             Err(error) => Outcome::Failed {
                 stage: Stage::Transcription,
                 error: error.to_string(),
             },
-        };
-        self.log(Action::Dictate, &outcome);
-        Ok(self.id)
+        }
     }
 
     fn note_target(&mut self, focus: &Focus) {
@@ -638,61 +693,34 @@ impl<P: Ports> Job<P> {
         Ok(output)
     }
 
-    fn paste(
-        &mut self,
-        text: &str,
-        field: &Focus,
-        settings: &Settings,
-        action: Action,
-    ) -> Result<InsertReport> {
+    fn paste(&mut self, text: &str, target: &Focus, action: Action) -> Result<InsertReport> {
         self.stage = Stage::Delivery;
-        let mut now = self.ports.focus();
-        let private = redact_if_excluded(&mut now, settings);
         self.evidence.insert(
             "target_at_paste".into(),
             json!({
-                "lookup": now.lookup, "role": now.info.role, "secure": now.info.is_secure,
-                "same_pid": field.app.pid == now.app.pid, "excluded": private,
+                "lookup": target.lookup, "role": target.info.role, "secure": target.info.is_secure,
+                "selection_utf16":target.state.selection, "read_error":target.read_error,
             }),
         );
         self.evidence
-            .insert("focus_at_paste".into(), json!(now.app));
+            .insert("focus_at_paste".into(), json!(target.app));
         ensure!(
-            !field.info.is_secure && !now.info.is_secure,
-            "The focused field is a password field; Duma won't paste there."
+            !target.info.is_secure,
+            "Duma won’t paste into a password field."
         );
-        let target = if field.app.pid != now.app.pid {
-            Err(anyhow!("foreground_app_changed"))
-        } else if private && field.state != duma_platform::FieldState::default() {
-            Err(anyhow!("target_excluded"))
-        } else {
-            self.ports.check_target(field)
-        };
-        target
-            .inspect_err(|error| {
-                self.evidence
-                    .insert("delivery_blocked".into(), json!(error.to_string()));
-            })
-            .with_context(|| {
-                let key = if action == Action::PasteRaw {
-                    &settings.hotkeys.paste_raw
-                } else {
-                    &settings.hotkeys.paste_last
-                };
-                if key.is_empty() {
-                    "The field changed. Copy the result from History.".to_owned()
-                } else {
-                    format!("The field changed. Press {key} to insert the result.")
-                }
-            })?;
-        if now.app.is_elevated {
+        if target.app.is_elevated {
             self.ports.clipboard(text)?;
             bail!(
                 "This app runs as administrator, so Duma can't type into it. The text is on your clipboard."
             );
         }
+        let after = if matches!(action, Action::PasteLast | Action::PasteRaw) {
+            duma_platform::ClipboardAfter::Keep
+        } else {
+            duma_platform::ClipboardAfter::Restore
+        };
         self.mark("paste_started");
-        let report = self.ports.paste(text, field)?;
+        let report = self.ports.paste(text, target, after)?;
         if let Some(released) = self.timings.get("key_released") {
             let sent = self.timings["paste_started"] + u128::from(report.paste_sent_ms);
             self.timings
