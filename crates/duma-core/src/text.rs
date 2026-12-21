@@ -228,3 +228,5 @@ mod tests {
         assert_eq!((before.as_str(), selected.as_str()), ("abc", ""));
     }
 }
+
+pub fn   badly_formatted ( ) {}
