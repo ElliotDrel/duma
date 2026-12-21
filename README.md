@@ -55,10 +55,10 @@ Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End
 
 ## Develop
 
-Requirements: Rust [pinned by the project](rust-toolchain.toml), Node 26, pnpm and, for the backend tests, Deno 2.
+Requirements: Rust [pinned by the project](rust-toolchain.toml), Node 26, pnpm, Deno 2 and, on Windows, Git Bash for `scripts/check`.
 
 ```sh
-scripts/check                          # what CI runs: frontend, Rust and backend checks
+scripts/check                          # CI's checks except the startup smoke test
 cd app && pnpm install && pnpm tauri dev   # run the dev build beside the installed app
 ```
 

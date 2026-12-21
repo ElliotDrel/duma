@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The checks CI runs, runnable locally. CI calls this script, so a local pass means the same steps pass.
+# The checks CI runs, runnable locally. CI calls this script, so a local pass predicts CI.
+# The default skips only smoke, which CI also runs.
 set -euo pipefail
 
 usage() {
@@ -41,15 +42,7 @@ rust() {
 }
 
 functions() {
-  if ! command -v deno >/dev/null; then
-    if [ "${explicit_functions:-}" = 1 ]; then
-      echo "deno is not installed (brew install deno)." >&2
-      exit 1
-    fi
-    printf '\n==> functions: SKIPPED, deno is not installed (brew install deno). CI runs these.\n'
-    skipped=" (skipped functions: no deno)"
-    return
-  fi
+  command -v deno >/dev/null || { echo "functions needs Deno 2: brew install deno" >&2; exit 1; }
   step "functions: fmt, lint, test"
   deno fmt --check supabase/functions
   deno lint supabase/functions
@@ -67,13 +60,10 @@ smoke() {
   return "$status"
 }
 
-# Naming `functions` makes a missing deno an error. The default run skips it with a notice.
-explicit_functions=
 for s in "$@"; do
   case "$s" in
     -h | --help | help) usage; exit 0 ;;
-    app | rust | smoke | all) ;;
-    functions) explicit_functions=1 ;;
+    app | rust | functions | smoke | all) ;;
     *) echo "Unknown step: $s" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -86,4 +76,4 @@ for s in "${steps[@]}"; do
     *) "$s" ;;
   esac
 done
-printf '\n==> passed: %s%s\n' "${steps[*]}" "${skipped:-}"
+printf '\n==> passed: %s\n' "${steps[*]}"

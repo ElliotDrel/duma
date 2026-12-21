@@ -18,7 +18,7 @@ Start from an issue, in your own worktree, on a branch from current `origin/main
 
 **Done means ready to merge:**
 
-- `scripts/check` passes. It runs what CI runs (`scripts/check --help`). When it fails, fix the cause.
+- `scripts/check` passes. It runs everything CI runs except the startup smoke test (`scripts/check --help`). When it fails, fix the cause.
 - You exercised the change itself: in the dev build (`cd app && pnpm tauri dev`) for anything a user sees or does, with before/after screenshots for UI.
 - The PR says, in this order:
   - **What Changed and Why:** Issue, Why this change was necessary, New status quo.
@@ -30,14 +30,14 @@ Start from an issue, in your own worktree, on a branch from current `origin/main
 ## Yours to use freely
 
 - Your worktree, branches, PRs and issues.
-- The dev build. It uses the `Duma.Dev` data folder and its own shortcuts, beside the installed app.
+- Building the dev build. It keeps its own `Duma.Dev` data folder and shortcuts, apart from the installed app.
 - `scripts/check` and the workspace tests. They run offline against fakes, with temp data folders (`DUMA_DATA_DIR`) and no production access. Run them, fix failures and rerun without asking.
 
 ## Ask Elliot first
 
 Use the input tool and say what you'll do and for how long.
 
-- **Anything on his desktop**: opening windows or apps, taking focus, pressing keys, using the microphone, `scripts/check smoke`. He is using the same Mac while you work.
+- **Anything on his desktop**: running the dev build or `scripts/check smoke`, opening other windows or apps, taking focus, pressing keys, using the microphone. He is using the same Mac while you work.
 - **His installed app and its data** (`/Applications/Duma.app`, `~/Library/Application Support/Duma`, its Keychain entries). It's the copy he relies on every day.
 - **Production**: releases, backend deploys, secrets, paid API calls. Real users and real money.
 
