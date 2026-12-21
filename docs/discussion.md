@@ -2,7 +2,7 @@
 
 All 34 topics below are open for discussion on December 21. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
-G1–G21 identify gaps in the December 21 audit only. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
+The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
 The first question is where computation belongs. A separate question is what should be saved. A local calculation can still have a cloud record.
 
