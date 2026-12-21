@@ -12,7 +12,11 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 ## First run
 
-On Mac, open Duma from Spotlight, the Dock or Applications. **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. re’re viewing the original. Saved dictations also have a play button.
+On Mac, open Duma from Spotlight, the Dock or Applications. **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.
+
+Use **Show more** to expand a long entry. Click the clock for timing details when available. Saved recordings have a play button.
+
+Click a result to copy it. In **Side by side**, click either version to copy that version. The copy button copies the full final text unless you chose **Original** or removed AI polish. Failed entries can show captured input without copy controls.
 
 **Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** runs transcription and cleanup again. **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry and shares the original audio. Copy the new result when ready. Duma never pastes a retry into the current window.
 
