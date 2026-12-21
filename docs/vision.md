@@ -39,6 +39,6 @@ Each piece of writing raises six questions. What was supplied? What changed and 
 
 The working hypothesis is a personal writing utility across applications. A narrowly focused dictation tool, a Wispr Flow alternative, a unified writing experience, a personalized system and broader computer control have different boundaries. Elliot has confirmed the flow and goals, with the final boundary still under discussion.
 
-Today Duma uses hosted AI and local arithmetic. Cloud-first has been the chosen direction. It leaves room to discuss where deterministic work, immediate recovery and eventual backup belong. A private Mac milestone is complete. Public release is a separate decision.
+Today Duma uses hosted AI and local arithmetic. Cloud-first has been the chosen direction. It leaves room to discuss where deterministic work, immediate recovery and eventual backup belong. Elliot confirmed daily Mac use in the [reliability handoff](https://github.com/ElliotDrel/duma/issues/54). Public release is a separate decision.
 
 [Current implementation](architecture.md) · [Decisions to discuss](discussion.md) · [Evidence](audit-2026-12-21.md)

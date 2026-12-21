@@ -2,6 +2,8 @@
 
 All 34 topics below are open for discussion on December 21. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
+G1–G21 identify gaps in the December 21 audit only. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
+
 The first question is where computation belongs. A separate question is what should be saved. A local calculation can still have a cloud record.
 
 ## Direction and gaps
@@ -12,7 +14,7 @@ Keep one math implementation and sync its result? Compare local and hosted trans
 
 **D2 · Product boundary, audience and differentiation**
 
-Which promise wins when scope conflicts? Consider voice edits, presets and tone against the [vision](vision.md). [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
+What would make someone choose Duma over [Handy](https://github.com/cjpais/Handy) or Wispr Flow? Which promise wins when scope conflicts? Consider voice edits, presets and tone against the [vision](vision.md). [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
 
 **D3 · G1 meaning and quality threshold**
 
@@ -36,7 +38,7 @@ Which writes can leave the response path? Test crash recovery and replay without
 
 **D8 · G6 public installation, G15 updates**
 
-Who can install from a public site, and when? Verify updater behavior, support, changelog and rollback. [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
+Who can install from a public site, and when? How do we prevent a single user exhausting shared AI capacity? #18. Verify updater behavior, support, changelog and rollback. [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
 
 **D9 · G7 delivery proof and G13 actual T3 verification**
 
@@ -90,7 +92,7 @@ Measure hotkey to insertion, startup, release, queue, provider, storage and tail
 
 **D21 · Local models and automatic tuning**
 
-Defer local models and automatic fine-tuning until reviewed evidence supports a gain? [#9](https://github.com/ElliotDrel/duma/issues/9) [#10](https://github.com/ElliotDrel/duma/issues/10)
+What evidence would justify reopening local models (closed at audit time) or starting automatic fine-tuning? [#9](https://github.com/ElliotDrel/duma/issues/9) [#10](https://github.com/ElliotDrel/duma/issues/10)
 
 **D22 · Plugin marketplace**
 
