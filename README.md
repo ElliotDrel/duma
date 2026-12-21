@@ -55,15 +55,14 @@ Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End
 
 ## Develop
 
-Requirements: Rust [pinned by the project](rust-toolchain.toml), Node 26, pnpm.
+Requirements: Rust [pinned by the project](rust-toolchain.toml), Node 26, pnpm and, for the backend tests, Deno 2.
 
 ```sh
-cd app && pnpm install && pnpm tauri dev   # run the app beside the installed build
-cargo test --workspace                     # tests
-cargo clippy --workspace --all-targets -- -D warnings
+scripts/check                          # what CI runs: frontend, Rust and backend checks
+cd app && pnpm install && pnpm tauri dev   # run the dev build beside the installed app
 ```
 
-For desktop tests, agree on a hands-off window first. Open test pages in a dedicated tab group or isolated browser and keep their IDs. Before returning control, close only the tabs, windows and processes you opened, eject test images, remove disposable fixtures and verify nothing was left open.
+Found a bug or want a feature? [Open an issue](https://github.com/ElliotDrel/duma/issues/new/choose). To change Duma, follow [AGENTS.md](AGENTS.md): one issue, one branch, one PR, merged when CI is green. It's written for coding agents and works the same for people.
 
 Dev uses `Duma.Dev` and separate shortcuts. Dev and production use separate OS credential entries for their rotating refresh tokens. Access tokens and realtime secrets stay in memory. The public Supabase project URL and publishable key are in [config.rs](crates/duma-core/src/config.rs).
 
