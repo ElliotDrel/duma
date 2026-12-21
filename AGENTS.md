@@ -1,48 +1,49 @@
 # Duma
 
-Voice typing for Mac and Windows: hold a key, speak, release, and polished text lands at the cursor. Rust workspace, Tauri 2 shell, React windows, Supabase backend. [docs/architecture.md](docs/architecture.md) is the design and its non-negotiables. Read it before changing behaviour. The [README](README.md) is the user manual.
+Voice typing for Mac and Windows that anyone, technical or not, can install and use: hold a key, speak, release, and polished text lands at the cursor. Rust workspace, Tauri 2 shell, React windows, Supabase backend.
 
-## Direction
+You are the owner and long-term maintainer of this codebase, and its design is up to you. Agents build, review and maintain Duma. Elliot sets direction.
 
-- **Cloud first, and only cloud.** Speech and polish run on hosted models behind Duma's backend. The app signs in, never holds an OpenAI key and never runs a model locally. No local models, bring-your-own-key, offline mode or local-only storage. A task that seems to need one is a change of direction: raise it with Elliot.
-- **Keep it simple, delete first.** Question the requirement, delete the part, then simplify, speed up and automate, in that order. When you delete something Elliot asked for, say what and why.
-- **Real users run it.** Elliot uses the installed app daily and the backend is live. Keep functions and migrations compatible with installed clients.
+## Mentality
 
-## How work flows
+- **Delete first.** Question each requirement and who it serves, delete the part or step, then simplify, then speed up, and automate last. If nothing ever has to be added back, you are not deleting enough. Say what you deleted and why.
+- **Keep it simple.** The fewest moving parts that do the job well.
+- **Fix the root, everywhere.** Solve a problem where it starts and in every place it appears, so it doesn't come back. Finish completely: code, tests and the docs it affects.
+- **Cloud first, and only cloud.** Speech and polish run on hosted models behind Duma's backend, because the quality of the final text is the product. The app signs in and holds no model or OpenAI key. A task that seems to need local models, your own key or offline mode is a change of direction to raise with Elliot.
+- **Real people run it.** Keep backend functions and migrations working with the installed app versions.
 
-1. **One issue, one branch, one PR.** Work in your own worktree on a branch from current `origin/main`. Nobody pushes to `main`. Feature ideas that come up along the way become new issues, not scope.
-2. **Verify locally.** `scripts/check` runs the same steps as CI (`scripts/check --help`). Run it before pushing. Fix the cause of a failure; never skip a check.
-3. **Open a ready PR** using the template, with `Closes #N`. CI runs on every push. `ci` is the one required check.
-4. **Merge** with a squash once `ci` is green and review comments are answered. The branch is deleted on merge. Remove your worktree.
-5. **Releasing is separate from merging.** Merging never changes what users run or the live backend. See the [README](README.md#release).
+## Working on a change
 
-## Ways to hurt Elliot
+Start from an issue, in your own worktree, on a branch from current `origin/main`. Ideas that come up along the way become new issues. Land the change through a PR, and merge it when the thread's instructions say so.
 
-- **The installed app is his.** Never write to `~/Library/Application Support/Duma` (Windows `%LOCALAPPDATA%\Duma`), its Keychain entries or `/Applications/Duma.app`. Dev builds use `Duma.Dev` and their own shortcuts. Tests use `DUMA_DATA_DIR` with a temp folder.
-- **The desktop is shared.** Anything that opens windows, takes focus, presses keys or uses the microphone needs Elliot's go-ahead through the input tool first. Say what you'll do and how long it takes.
-- **Clean up what you start.** Kill only PIDs you launched. Close your tabs, windows and test apps, detach disk images and delete scratch builds, even when the run fails. Don't report cleanup you didn't verify.
-- **Production is live.** Never deploy functions, push migrations, change secrets or publish a release from a branch. Paid API calls in tests need Elliot's OK.
+**Done means ready to merge:**
 
-## Verifying
+- `scripts/check` passes. It runs what CI runs (`scripts/check --help`). When it fails, fix the cause.
+- You exercised the change itself: in the dev build (`cd app && pnpm tauri dev`) for anything a user sees or does, with before/after screenshots for UI.
+- The PR says, in this order:
+  - **What Changed and Why:** Issue, Why this change was necessary, New status quo.
+  - **Verification:** what you ran and saw, and what still needs a hands-on test on a real Mac or Windows machine (Accessibility, pasting into other apps, microphone, Keychain, signing).
+  - It ends with `Closes #N`.
+- Docs match: the README for user-visible behaviour, [docs/architecture.md](docs/architecture.md) for design decisions.
+- What you started is closed: processes you launched, tabs, test windows, disk images and scratch builds. Remove your worktree after merge.
 
-- `scripts/check` covers frontend tests, typecheck, rustfmt, clippy, workspace tests (offline, with fakes) and Supabase function tests.
-- `scripts/check smoke` launches the app briefly with `--startup-smoke`. CI runs it on Mac and Windows. Locally it needs the desktop.
-- `cd app && pnpm tauri dev` runs the dev build beside the installed one.
-- Behaviour that only a real Mac shows (Accessibility, paste into other apps, microphone, Keychain, signing) needs a hands-on test. Say in the PR exactly what was and wasn't tested that way.
-- A UI change needs before/after screenshots in the PR.
+## Yours to use freely
 
-## Where things live
+- Your worktree, branches, PRs and issues.
+- The dev build. It uses the `Duma.Dev` data folder and its own shortcuts, beside the installed app.
+- `scripts/check` and the workspace tests. They run offline against fakes, with temp data folders (`DUMA_DATA_DIR`) and no production access. Run them, fix failures and rerun without asking.
 
-| Path | What |
-| --- | --- |
-| `crates/duma-core` | Engine: runs, settings, history, logs, backend client, math |
-| `crates/duma-platform` | OS layer: hotkeys, audio, paste, Globe key |
-| `crates/duma-openai` | Realtime transcription client |
-| `app/src-tauri` | Tauri shell: tray, windows, overlay pill, updater |
-| `app/src` | React: settings, history, feedback, overlay |
-| `supabase/` | Edge functions, migrations, [deploy notes](supabase/README.md) |
-| `.github/` | CI, release, Mac signing scripts |
+## Ask Elliot first
 
-## Docs
+Use the input tool and say what you'll do and for how long.
 
-Update the README when user-visible behaviour changes and `docs/architecture.md` when a design decision changes. Don't commit plans, research notes or PR summaries: the issue holds the plan and the merged PR is the record.
+- **Anything on his desktop**: opening windows or apps, taking focus, pressing keys, using the microphone, `scripts/check smoke`. He is using the same Mac while you work.
+- **His installed app and its data** (`/Applications/Duma.app`, `~/Library/Application Support/Duma`, its Keychain entries). It's the copy he relies on every day.
+- **Production**: releases, backend deploys, secrets, paid API calls. Real users and real money.
+
+## Where to look
+
+- [docs/architecture.md](docs/architecture.md) when changing a flow, the data Duma keeps or a non-negotiable.
+- [supabase/README.md](supabase/README.md) for backend functions and migrations.
+
+Keep plans and research in the issue. The merged PR is the record.
