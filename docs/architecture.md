@@ -4,7 +4,7 @@
 
 > **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. [Google OAuth and the server secret](../supabase/README.md) are configured for the private trial.
 
-Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
+This describes the private Mac milestone and shared desktop code as of December 21, 2026. The November design has evolved. Future scope remains open.
 
 ## Core features
 
@@ -13,7 +13,7 @@ Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the c
 3. **Solve math selection** fills equations locally without spell check or a network request.
 4. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
 
-Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit watch.
+The current build has no personal dictionary, threads, voice edits, presets, undo or post-paste edit tracking.
 
 ## Moving parts
 
