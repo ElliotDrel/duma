@@ -1,12 +1,14 @@
 # Duma v1 architecture
 
+[Product vision](vision.md) · [Open decisions](discussion.md)
+
 > **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. [Google OAuth and the server secret](../supabase/README.md) are configured for the private trial.
 
 Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
 
 ## Core features
 
-1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](../README.md#first-run). Duma records, transcribes, polishes and pastes at the current cursor.
+1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](guide.md#first-run). Duma records, transcribes, polishes and pastes at the current cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
 3. **Solve math selection** fills equations locally without spell check or a network request.
 4. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
