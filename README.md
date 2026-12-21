@@ -8,7 +8,12 @@ Duma streams microphone audio to OpenAI for live transcription using a client se
 
 ## Install
 
-There are no published installers yet. For the Apple Silicon test build, sign in to GitHub and download the Mac artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) within seven days. Unzip the download, open `Duma.dmg`, drag Duma to Applications, then open Duma from Applications. This test build uses production data and shortcuts. Main builds reuse the same self-signed identity and include microphone access. If Accessibility still shows an older Duma as enabled but shortcuts are disconnected, remove Duma there and add `/Applications/Duma.app` again.
+- **Mac** (Apple Silicon and Intel, macOS 13+): [download Duma-mac.dmg](https://github.com/ElliotDrel/duma/releases/latest/download/Duma-mac.dmg), open it and drag Duma to Applications. The first time you open it, macOS says it can't verify the developer: open **System Settings → Privacy & Security** and choose **Open Anyway**.
+- **Windows** (x64): [download Duma-windows-setup.exe](https://github.com/ElliotDrel/duma/releases/latest/download/Duma-windows-setup.exe) and run it. If SmartScreen warns, choose **More info → Run anyway**.
+
+Duma updates itself after that. Sign-in is limited to invited Google accounts for now.
+
+To try unreleased changes on a Mac, download the `Duma-mac-…` artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) (signed in to GitHub, kept for seven days) and install it the same way. It uses your normal data and shortcuts and is replaced by the next release. If Accessibility shows Duma as enabled but shortcuts don't work, remove Duma there and add `/Applications/Duma.app` again.
 
 ## First run
 
@@ -70,11 +75,9 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
+Run `scripts/release patch` (or `minor`, `major`) and merge the PR it opens. That builds, signs and publishes both installers and the update feed, and deploys the backend if it changed. See [docs/releasing.md](docs/releasing.md) for the pipeline, dry runs, secrets and recovery.
+
 Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
-
-To update existing test installs, choose a higher version than the installed build. Bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
-
-Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Initial installer trust and macOS permission continuity require separate OS signing setup. Verify microphone and Accessibility access after an actual Mac upgrade.
 
 ## License
 
