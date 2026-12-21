@@ -13,7 +13,7 @@ Duma streams microphone audio to OpenAI for live transcription using a client se
 
 Duma updates itself after that. Sign-in is limited to invited Google accounts for now.
 
-To try unreleased changes on a Mac, download the `Duma-mac-…` artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) (signed in to GitHub, kept for seven days) and install it the same way. It uses your normal data and shortcuts and is replaced by the next release. If Accessibility shows Duma as enabled but shortcuts don't work, remove Duma there and add `/Applications/Duma.app` again.
+To try unreleased changes on an Apple Silicon Mac, download the `Duma-mac-…` artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) (signed in to GitHub, kept for seven days) and install it the same way. It uses your normal data and shortcuts and is replaced by the next release. If Accessibility shows Duma as enabled but shortcuts don't work, remove Duma there and add `/Applications/Duma.app` again.
 
 ## First run
 

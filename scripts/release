@@ -37,6 +37,10 @@ fi
   { echo "v$next must be higher than v$current." >&2; exit 1; }
 
 branch="release/v$next"
+if git rev-parse -q --verify "refs/heads/$branch" >/dev/null || git ls-remote --exit-code -q --heads origin "$branch" >/dev/null; then
+  echo "$branch already exists from an earlier attempt. Delete it locally and on origin, or open its PR." >&2
+  exit 1
+fi
 git switch -q -c "$branch" origin/main
 sed -i.bak -E "s/^version = \"$current\"/version = \"$next\"/" Cargo.toml && rm Cargo.toml.bak
 sed -i.bak -E "s/\"version\": \"$current\"/\"version\": \"$next\"/" app/package.json && rm app/package.json.bak

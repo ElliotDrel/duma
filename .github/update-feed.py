@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import subprocess
+from functools import cache
 from pathlib import Path
 
 repo = os.environ["GH_REPO"]
@@ -26,6 +27,7 @@ config = json.loads(Path("app/src-tauri/tauri.conf.json").read_text())
 Path("updater.pub").write_bytes(base64.b64decode(config["plugins"]["updater"]["pubkey"]))
 
 
+@cache
 def download(name):
     endpoint = f"repos/{repo}/releases/assets/{assets[name]}"
     return subprocess.check_output(["gh", "api", endpoint, "-H", "Accept: application/octet-stream"])
