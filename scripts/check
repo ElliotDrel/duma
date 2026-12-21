@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# The checks CI runs, runnable locally. CI calls this script, so a local pass means the same steps pass.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/check [step...]
+
+Steps (default: app rust functions):
+  app        Frontend install, unit tests, typecheck and build (app/dist)
+  rust       cargo fmt --check, clippy -D warnings, cargo test (builds app/dist first if missing)
+  functions  deno fmt --check, lint and test for supabase/functions
+  smoke      Build the desktop app and run --startup-smoke in a throwaway data folder.
+             Opens a tray icon and windows for a few seconds, so CI runs it; locally run it
+             only when the desktop is yours to use.
+  all        app rust functions smoke
+
+Run from anywhere inside the repository.
+USAGE
+}
+
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+
+step() { printf '\n==> %s\n' "$*"; }
+
+app() {
+  step "app: install, tests, typecheck, build"
+  (cd app && pnpm install --frozen-lockfile && node --test tests/*.test.mjs && pnpm build)
+}
+
+rust() {
+  # The Tauri crate embeds app/dist at compile time.
+  [ -f app/dist/index.html ] || app
+  step "rust: fmt"
+  cargo fmt --all --check
+  step "rust: clippy"
+  cargo clippy --workspace --all-targets -- -D warnings
+  step "rust: test"
+  cargo test --workspace
+}
+
+functions() {
+  if ! command -v deno >/dev/null; then
+    if [ "${explicit_functions:-}" = 1 ]; then
+      echo "deno is not installed (brew install deno)." >&2
+      exit 1
+    fi
+    printf '\n==> functions: SKIPPED, deno is not installed (brew install deno). CI runs these.\n'
+    skipped=" (skipped functions: no deno)"
+    return
+  fi
+  step "functions: fmt, lint, test"
+  deno fmt --check supabase/functions
+  deno lint supabase/functions
+  deno test supabase/functions
+}
+
+smoke() {
+  [ -f app/dist/index.html ] || app
+  step "smoke: build and --startup-smoke"
+  cargo build -p duma --features custom-protocol
+  local data status=0
+  data=$(mktemp -d)
+  DUMA_DATA_DIR="$data" ./target/debug/duma --startup-smoke || status=$?
+  rm -rf "$data"
+  return "$status"
+}
+
+# Naming `functions` makes a missing deno an error. The default run skips it with a notice.
+explicit_functions=
+for s in "$@"; do
+  case "$s" in
+    -h | --help | help) usage; exit 0 ;;
+    app | rust | smoke | all) ;;
+    functions) explicit_functions=1 ;;
+    *) echo "Unknown step: $s" >&2; usage >&2; exit 2 ;;
+  esac
+done
+steps=("$@")
+[ ${#steps[@]} -gt 0 ] || steps=(app rust functions)
+
+for s in "${steps[@]}"; do
+  case "$s" in
+    all) app; rust; functions; smoke ;;
+    *) "$s" ;;
+  esac
+done
+printf '\n==> passed: %s%s\n' "${steps[*]}" "${skipped:-}"
