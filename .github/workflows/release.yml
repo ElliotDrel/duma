@@ -1,87 +1,134 @@
 name: Release
 
+# Merging a version bump to main releases it: `scripts/release` opens that PR, and merging it
+# is the approval. Nothing else publishes. Run it by hand with `dry_run` to build without publishing.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify everything, publish nothing
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SUPABASE_PROJECT: lppvkjxiuixbljckwyfg
+
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
+      backend: ${{ steps.v.outputs.backend }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="v$version"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected a stable version like 1.2.3, got $version"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "$tag" <<< "$published" && [ "$DRY_RUN" != true ]; then
+            echo "$tag is already published. Nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          [ "$DRY_RUN" = true ] && echo "publish=false" >> "$GITHUB_OUTPUT" || echo "publish=true" >> "$GITHUB_OUTPUT"
+          # Deploy the backend only when it changed since the last release.
+          previous=$(git tag --list 'v*' --sort=-v:refname --merged HEAD | grep -vFx "$tag" | head -1 || true)
+          if [ -z "$previous" ] || ! git diff --quiet "$previous" HEAD -- supabase/migrations supabase/functions; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "backend=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Releasing $tag (previous: ${previous:-none})"
+
   test:
+    needs: version
+    if: needs.version.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
+  # One draft that every build uploads to. Clients only see it once publish completes it.
+  draft:
+    needs: [version, test]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.d.outputs.id }}
+    steps:
+      - id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          id=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | head -1)
+          if [ -z "$id" ]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Duma $TAG" --generate-notes \
+              --notes "Download: [Mac](https://github.com/$GH_REPO/releases/download/$TAG/Duma-mac.dmg) · [Windows](https://github.com/$GH_REPO/releases/download/$TAG/Duma-windows-setup.exe). Installed copies update themselves."
+            id=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | head -1)
+          else
+            # A rerun after a fix on main: the tag must point at the commit being built.
+            gh api -X PATCH "repos/$GH_REPO/releases/$id" -f target_commitish="$GITHUB_SHA" > /dev/null
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build:
-    needs: test
+    needs: [version, test, draft]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.draft.result != 'failure' }}
     permissions:
       contents: write
     strategy:
-      # Let the first build create the draft before the second looks it up.
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             args: --target universal-apple-darwin
+            rust-targets: aarch64-apple-darwin x86_64-apple-darwin
           - os: windows-latest
             args: ""
+            rust-targets: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-
-      - name: Tag matches Cargo version
-        shell: bash
-        run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable tag like v1.2.3, got $GITHUB_REF_NAME"; exit 1; }
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
-
-      - name: Refuse to overwrite a published version
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
-          if grep -Fxq "$GITHUB_REF_NAME" <<< "$published"; then echo "$GITHUB_REF_NAME already published"; exit 1; fi
-
-      # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
-      - name: Install pinned Rust tools
-        shell: bash
-        run: |
-          rustup toolchain install
-          if [ "$RUNNER_OS" = macOS ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: pnpm/action-setup@v5
+      - uses: ./.github/actions/setup
         with:
-          package_json_file: app/package.json
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
+          rust-targets: ${{ matrix.rust-targets }}
       - run: pnpm install --frozen-lockfile
         working-directory: app
 
-      # Apple signing + notarization: active only when the Developer ID secrets are set.
-      - name: Enable macOS signing
-        if: matrix.os == 'macos-latest'
-        shell: bash
+      # The same self-signed identity as CI test builds, so Keychain, microphone and
+      # Accessibility grants carry over from one version to the next.
+      - name: Import the Mac signing identity
+        if: runner.os == 'macOS'
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -n "$APPLE_CERTIFICATE" ]; then
-            for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-              echo "$name=${!name}" >> "$GITHUB_ENV"
-            done
-          else
-            echo "::warning::macOS build uses ad-hoc signing (APPLE_CERTIFICATE secret not set)"
-          fi
+          DUMA_MAC_P12: ${{ secrets.DUMA_MAC_P12 }}
+          DUMA_MAC_P12_PASSWORD: ${{ secrets.DUMA_MAC_P12_PASSWORD }}
+        run: bash .github/sign-mac.sh
       # Windows signing (Azure Artifact Signing) is added here once Elliot's account exists.
 
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
@@ -91,16 +138,59 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: app
-          tagName: ${{ github.ref_name }}
-          releaseName: Duma ${{ github.ref_name }}
-          releaseBody: See the commits since the last release.
-          releaseDraft: true
-          # Generate the feed once from the final signatures, including on reruns.
+          # Empty on a dry run, so the action only builds.
+          releaseId: ${{ needs.draft.outputs.id }}
+          tagName: ${{ needs.draft.outputs.id && needs.version.outputs.tag || '' }}
+          # publish builds the feed once from the final signatures, including on reruns.
           includeUpdaterJson: false
           args: ${{ matrix.args }}
 
+      - name: Verify the universal Mac app
+        if: runner.os == 'macOS'
+        run: bash .github/verify-mac.sh target/universal-apple-darwin/release/bundle/macos/Duma.app
+
+      - name: Keep dry-run installers
+        if: needs.version.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Duma-${{ needs.version.outputs.tag }}-${{ runner.os }}
+          path: |
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            target/release/bundle/nsis/*.exe
+          retention-days: 7
+
+  # Backend before clients: migrations, then functions. Both must stay compatible with
+  # installed clients, since not everyone updates at once.
+  backend:
+    needs: [version, build]
+    if: needs.version.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      DRY_RUN: ${{ needs.version.outputs.publish != 'true' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.7.0
+      - run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ] || [ -z "$SUPABASE_DB_PASSWORD" ]; then
+            echo "::error::The backend changed, but SUPABASE_ACCESS_TOKEN or SUPABASE_DB_PASSWORD is not set. See docs/releasing.md."
+            exit 1
+          fi
+          supabase link --project-ref "$SUPABASE_PROJECT" --password "$SUPABASE_DB_PASSWORD"
+          if [ "$DRY_RUN" = true ]; then
+            supabase db push --remote --skip-vault --dry-run --password "$SUPABASE_DB_PASSWORD"
+            echo "Dry run: functions not deployed."
+          else
+            supabase db push --remote --skip-vault --yes --password "$SUPABASE_DB_PASSWORD"
+            supabase functions deploy token polish --use-api --yes
+          fi
+
   publish:
-    needs: build
+    needs: [version, draft, build, backend]
+    if: ${{ !cancelled() && needs.version.outputs.publish == 'true' && needs.build.result == 'success' && needs.backend.result != 'failure' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -112,9 +202,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_ID: ${{ needs.draft.outputs.id }}
         run: |
-          id=$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)
-          gh api "repos/$GH_REPO/releases/$id" > release.json
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" > release.json
           python3 .github/update-feed.py
-          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          gh release upload "$TAG" latest.json Duma-mac.dmg Duma-windows-setup.exe --clobber
+          gh release edit "$TAG" --draft=false --latest

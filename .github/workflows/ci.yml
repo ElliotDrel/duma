@@ -48,8 +48,9 @@ jobs:
         timeout-minutes: 15
 
   # A signed, installable Mac test build of every main commit. PRs never see the signing secrets.
+  # Skipped when Release calls this workflow: it builds its own packages.
   package-mac:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.workflow == 'CI' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: check
     runs-on: macos-latest
     steps:

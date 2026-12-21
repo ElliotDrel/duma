@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Open the PR that releases Duma. Merging it publishes the release; nothing else does.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/release <patch|minor|major|X.Y.Z>
+
+Bumps the version from current origin/main on a new branch release/vX.Y.Z, commits,
+pushes and opens a PR whose body previews the changelog. Merging that PR (after `ci` passes)
+runs .github/workflows/release.yml: tests, Mac + Windows builds, backend deploy if
+supabase/ changed, then publishes the GitHub release and update feed.
+Needs a clean working tree, cargo and an authenticated gh.
+USAGE
+}
+
+case "${1:-}" in "" | -h | --help | help) usage; exit 0 ;; esac
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+[ -z "$(git status --porcelain)" ] || { echo "Commit or set aside your changes first." >&2; exit 1; }
+
+git fetch -q origin main --tags
+current=$(git show origin/main:Cargo.toml | grep -m1 '^version' | cut -d'"' -f2)
+IFS=. read -r major minor patch <<< "$current"
+case "$1" in
+  patch) next="$major.$minor.$((patch + 1))" ;;
+  minor) next="$major.$((minor + 1)).0" ;;
+  major) next="$((major + 1)).0.0" ;;
+  *) next=$1 ;;
+esac
+[[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a stable version: $next" >&2; exit 2; }
+if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
+  echo "v$next is already tagged." >&2
+  exit 1
+fi
+[ "$(printf '%s\n%s\n' "$current" "$next" | sort -V | tail -1)" = "$next" ] && [ "$next" != "$current" ] ||
+  { echo "v$next must be higher than v$current." >&2; exit 1; }
+
+branch="release/v$next"
+git switch -q -c "$branch" origin/main
+sed -i.bak -E "s/^version = \"$current\"/version = \"$next\"/" Cargo.toml && rm Cargo.toml.bak
+sed -i.bak -E "s/\"version\": \"$current\"/\"version\": \"$next\"/" app/package.json && rm app/package.json.bak
+cargo update --workspace --offline -q 2>/dev/null || cargo update --workspace -q
+git diff --stat
+git commit -qam "Release v$next"
+git push -q -u origin "$branch"
+
+repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+notes=$(gh api "repos/$repo/releases/generate-notes" -f tag_name="v$next" -f target_commitish=main --jq .body)
+gh pr create --head "$branch" --title "Release v$next" --body "$(cat <<BODY
+Merging this publishes **v$next**: installers on GitHub Releases, the update feed that installed copies poll, and the backend if \`supabase/\` changed since the last release. See [docs/releasing.md](docs/releasing.md).
+
+## Changelog preview
+
+$notes
+BODY
+)"
