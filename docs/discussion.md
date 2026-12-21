@@ -38,7 +38,7 @@ Which writes can leave the response path? Test crash recovery and replay without
 
 **D8 · G6 public installation, G15 updates**
 
-Who can install from a public site, and when? How do we prevent a single user exhausting shared AI capacity? #18. Verify updater behavior, support, changelog and rollback. [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
+Who can install from a public site, and when? How do we prevent a single user exhausting shared AI capacity? See [#18](https://github.com/ElliotDrel/duma/issues/18). Verify updater behavior, support, changelog and rollback. [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
 
 **D9 · G7 delivery proof and G13 actual T3 verification**
 
