@@ -8,8 +8,8 @@ Usage: scripts/release <patch|minor|major|X.Y.Z>
 
 Bumps the version from current origin/main on a new branch release/vX.Y.Z, commits,
 pushes and opens a PR whose body previews the changelog. Merging that PR (after `ci` passes)
-runs .github/workflows/release.yml: tests, Mac + Windows builds, backend deploy if
-supabase/ changed, then publishes the GitHub release and update feed.
+runs .github/workflows/release.yml: tests, Mac + Windows builds, backend deploy,
+then publishes the GitHub release and update feed.
 Needs a clean working tree, cargo and an authenticated gh.
 USAGE
 }
@@ -52,7 +52,7 @@ git push -q -u origin "$branch"
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 notes=$(gh api "repos/$repo/releases/generate-notes" -f tag_name="v$next" -f target_commitish=main --jq .body)
 gh pr create --head "$branch" --title "Release v$next" --body "$(cat <<BODY
-Merging this publishes **v$next**: installers on GitHub Releases, the update feed that installed copies poll, and the backend if \`supabase/\` changed since the last release. See [docs/releasing.md](docs/releasing.md).
+Merging this publishes **v$next**: installers on GitHub Releases, the update feed that installed copies poll, and the backend (migrations, then functions). See [docs/releasing.md](docs/releasing.md).
 
 ## Changelog preview
 
