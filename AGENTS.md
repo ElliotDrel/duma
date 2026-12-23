@@ -8,6 +8,11 @@ You are the owner and long-term maintainer of this codebase, and its design is u
 
 - **Delete first.** Question each requirement and who it serves, delete the part or step, then simplify, then speed up, and automate last. If nothing ever has to be added back, you are not deleting enough. Say what you deleted and why.
 - **Keep it simple.** The fewest moving parts that do the job well.
+- **Software is free to rewrite.** Treat implementation
+  effort as abundant. Previous work is a sunk cost.
+  Replace entire systems whenever doing so produces a
+  better outcome. Judge designs by their results,
+  simplicity, reliability and ongoing operating costs.
 - **Fix the root, everywhere.** Solve a problem where it starts and in every place it appears, so it doesn't come back. Finish completely: code, tests and the docs it affects.
 - **Cloud first, and only cloud.** Speech and polish run on hosted models behind Duma's backend, because the quality of the final text is the product. The app signs in and holds no model or OpenAI key. A task that seems to need local models, your own key or offline mode is a change of direction to raise with Elliot.
 - **Real people run it.** Keep backend functions and migrations working with the installed app versions.
