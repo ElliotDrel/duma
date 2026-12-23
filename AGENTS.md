@@ -14,7 +14,7 @@ You are the owner and long-term maintainer of this codebase, and its design is u
   better outcome. Judge designs by their results,
   simplicity, reliability and ongoing operating costs.
 - **Fix the root, everywhere.** Solve a problem where it starts and in every place it appears, so it doesn't come back. Finish completely: code, tests and the docs it affects.
-- **Cloud first, and only cloud.** Speech and polish run on hosted models behind Duma's backend, because the quality of the final text is the product. The app signs in and holds no model or OpenAI key. A task that seems to need local models, your own key or offline mode is a change of direction to raise with Elliot.
+- **Speed first.** Run each step where it makes writing fastest while preserving meaning. Keep the app lightweight. Store permitted data in the cloud and sync across devices without delaying insertion. Speech and polish use hosted models. Keep provider keys off the device. Discuss local models, user-supplied keys or offline mode with Elliot first.
 - **Real people run it.** Keep backend functions and migrations working with the installed app versions.
 
 ## Working on a change
