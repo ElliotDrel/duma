@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 was decided on December 23, 2026. D2 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 and D2 were decided on December 23, 2026. D3 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -12,11 +12,11 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D2 · Product boundary, audience and differentiation**
 
-What would make someone choose Duma over [Handy](https://github.com/cjpais/Handy) or Wispr Flow? Which edits should happen automatically between capture and the final send, and which should require a request? Consider voice edits, presets and tone against the [vision](vision.md). [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
+**Decided.** Duma supports the whole writing process as a [product goal](vision.md). Any draft can be the starting point. Voice is the primary way to direct edits. Speed, applying personal preferences and learning from revisions distinguish Duma. Presets and per-app tone remain possible implementations. [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
 
 **D3 · G1 meaning and quality threshold**
 
-Which changes must stop an edit? Start with negation, quantities, names and valid self-corrections. [#60](https://github.com/ElliotDrel/duma/issues/60)
+Which changes can happen automatically, and which require an explicit instruction? Start with negation, quantities, names and valid self-corrections. [#60](https://github.com/ElliotDrel/duma/issues/60)
 
 **D4 · G2 reviewed evaluation set**
 

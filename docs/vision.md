@@ -1,38 +1,42 @@
 # From thought to finished text
 
-Duma should let people write at the speed they think, from the first spoken thought through editing to the words they choose to send. It should feel like one continuous experience inside the apps they already use. Someone without technical knowledge should be able to install it and start writing.
+Duma helps people write at the speed they think, from the first idea to the words they choose to send. Start with speech, typing, pasted text or a draft already open in another app. Voice is the primary way to direct edits, whatever the source. The experience should be simple enough for anyone to install and use.
+
+A model can rewrite a paragraph. Duma earns its place by knowing which paragraph to change, applying the writer's preferences without repeated prompting and returning the right words fast enough to keep the thought going. Learning from how people revise their work should make the next edit better.
 
 ## Confirmed direction (December 23, 2026)
 
 - **Speed and performance first.** Optimize the whole interaction, including how soon the user can start the next thought. Protect meaning throughout. A fast edit that reverses an instruction fails.
 - **Keep the app lightweight.** Run each step where it gives the best end-to-end result. Local work is welcome when it saves time. Measure latency, memory, storage and reliability before adding another service or implementation.
 - **Sync across devices.** Keep as much permitted writing data as possible in the cloud. Make results, preferences and corrections available across devices without making insertion wait for sync. A calculation can run locally and still have a cloud record.
-- **Learn how each person writes.** Elliot wants detailed evidence of how he speaks, develops a thought and edits it into finished writing. Compare speech with transcription, raw text with polish, and selections with spelling corrections. Use reviewed examples to tune each model to real usage. Keep the original recoverable. A paste, pause or later edit alone cannot establish intent or prove a send.
+- **Learn how each person writes.** Elliot wants detailed evidence of how he speaks, develops a thought and edits it into finished writing. Compare speech with transcription, raw text with polish, and selections with spelling corrections. Evaluate candidate improvements against reviewed examples. New collection and model training require separate decisions. Keep the original recoverable. A paste, pause or later edit alone cannot establish intent or prove a send.
 - **Keep the experience coherent.** Speaking and correcting selected text are first-class ways to write. Hands-free use, overlapping actions, recovery and Math Mode are real parts of the Mac workflow.
 - **Treat implementation effort as abundant.** Replace entire systems when the result is better. Prior effort carries no weight. Compare outcomes, reliability, operating costs, migration safety and ongoing complexity. A shorter file alone proves little.
 
-## The writing flow Elliot approved
+## The writing flow
 
 ```text
-        Speech               Selected text
+        Speech          Typed, pasted or existing text
            │                       │
      Transcription                 │
            │                       │
            └──────────┬────────────┘
                       │
-                Original text
+                Current draft
                       │
              Requested changes
-          Polish · Spell check · Math
+  Polish, spell check, math or a directed edit
                       │
-                 Final text
+               Revised text
                       │
              Insert and verify
                       │
           Recover · Review · Improve
 ```
 
-This describes the user’s experience. A selection can go straight to math. A spell check can leave correct text untouched. An explicit retry can stop at History. The user can start speaking again while an earlier result finishes.
+For example, select a typed email and say "Make this more direct." Then say "Move the second paragraph up." The revised draft becomes the starting point for the next instruction. A writer can also explain a new argument and ask Duma to rewrite the email around it. The spoken instruction guides the edit and stays out of the email.
+
+Directed voice edits are a [product goal](https://github.com/ElliotDrel/duma/issues/5). Today, simpler paths already work. A selection can go straight to math. A spell check can leave correct text untouched. An explicit retry can stop at History. The user can start speaking again while an earlier result finishes.
 
 Each piece of writing raises six questions. What was supplied? What changed and why? What text was prepared? What actually reached the destination? Which version did the user prefer? What failed? Unknown answers stay unknown. A shared record is one proposal for answering these questions. The schema and placement of individual steps remain open.
 
