@@ -1,20 +1,18 @@
 # Product discussions
 
-All 34 topics below are open for discussion on December 21. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 was decided on December 23, 2026. D2 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
-
-The first question is where computation belongs. A separate question is what should be saved. A local calculation can still have a cloud record.
 
 ## Direction and gaps
 
 **D1 · Cloud versus device responsibilities, including Math Mode**
 
-Keep one math implementation and sync its result? Compare local and hosted transforms for speed, consistency and offline behavior. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
+**Decided.** Speed first, lightweight client, cloud storage and cross-device sync. Choose execution location by measured performance. Math can run locally and sync its result. Audio policy and sync mechanics remain open. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
 
 **D2 · Product boundary, audience and differentiation**
 
-What would make someone choose Duma over [Handy](https://github.com/cjpais/Handy) or Wispr Flow? Which promise wins when scope conflicts? Consider voice edits, presets and tone against the [vision](vision.md). [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
+What would make someone choose Duma over [Handy](https://github.com/cjpais/Handy) or Wispr Flow? Which edits should happen automatically between capture and the final send, and which should require a request? Consider voice edits, presets and tone against the [vision](vision.md). [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
 
 **D3 · G1 meaning and quality threshold**
 
