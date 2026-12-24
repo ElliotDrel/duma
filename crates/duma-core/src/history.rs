@@ -156,6 +156,8 @@ pub struct HistoryItem {
     pub started_at: String,
     pub action: String,
     pub original: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub math_ranges: Vec<(usize, usize)>,
     pub raw: bool,
     pub text: String,
     pub outcome: String,
@@ -242,11 +244,12 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     // Field context can include unrelated text and is not the selected input.
     let original = match action {
         "dictate" => evidence["transcript"]["text"].as_str(),
+        "solve_math" => evidence["selection"].as_str(),
         "spell_check" => evidence["spell_input"].as_str(),
         _ => return None,
     };
     let result = &run["outcome"];
-    let (outcome, text) = if action == "spell_check" && result == "unchanged" {
+    let (outcome, text) = if action != "dictate" && result == "unchanged" {
         ("unchanged", original.unwrap_or_default())
     } else if result["status"] == "failed"
         && result["stage"] == "delivery"
@@ -304,6 +307,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         started_at: row["started_at"].as_str()?.to_owned(),
         action: action.to_owned(),
         original: original.map(str::to_owned),
+        math_ranges: serde_json::from_value(evidence["math_ranges"].clone()).unwrap_or_default(),
         raw: false,
         text: text.to_owned(),
         outcome: outcome.to_owned(),

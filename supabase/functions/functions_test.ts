@@ -301,6 +301,7 @@ Deno.test("validate before writing and count Unicode characters at both limits",
         { text: "\u0085\u2003" },
         { text: text + "x" },
         { context: [] },
+        { context: { math_mode: "true" } },
         { context: { window_title: 4 } },
         { context: { before_cursor: before_cursor + "x" } },
         { context: { app_name: "a".repeat(201) } },
@@ -529,4 +530,19 @@ Deno.test("successful polish reports numeric server timings without extra reques
   assert.equal(saved.attempts[0].elapsed_ms, timings.provider_attempt_1_ms);
   assert.equal(saved.attempts[1].elapsed_ms, timings.provider_attempt_2_ms);
   assert.equal(saved.attempts[1].response_id, "resp_id");
+});
+
+Deno.test("math instructions leave the calculation to the desktop", () => {
+  for (const mode of ["dictate", "spellcheck"] as const) {
+    const plain = prompt(mode, "2+2=", {});
+    assert.deepEqual(prompt(mode, "2+2=", { math_mode: false }), plain);
+    const math = prompt(mode, "2+2=", { math_mode: true });
+    assert.equal(math.input, plain.input);
+    assert.match(
+      math.instructions,
+      mode === "dictate"
+        ? /Never calculate or supply an answer/
+        : /Never solve/,
+    );
+  }
 });

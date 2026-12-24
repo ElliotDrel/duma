@@ -1,6 +1,6 @@
 import { diffArrays, diffWordsWithSpace } from "diff";
 
-type Edit = { value: string; added?: boolean; removed?: boolean; rewrite?: boolean };
+type Edit = { value: string; added?: boolean; removed?: boolean; rewrite?: boolean; math?: boolean };
 const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
 const words = (text: string) => text.match(/[\p{L}\p{N}]+/gu)?.length ?? 0;
 
@@ -55,4 +55,28 @@ function compare(before: string, after: string, deadline: number): Edit[] {
     return [...edits.slice(0, start), ...replace(oldText, newText), ...edits.slice(end)];
   }
   return edits;
+}
+
+// Split added text at Math Mode answer ranges (UTF-16 [start, end) offsets into the final text).
+export function markMath(parts: Edit[], ranges: [number, number][]): Edit[] {
+  if (!ranges.length) return parts;
+  const result: Edit[] = [];
+  let offset = 0;
+  let range = 0;
+  for (const part of parts) {
+    if (part.removed) { result.push(part); continue; }
+    const start = offset;
+    offset += part.value.length;
+    if (!part.added) { result.push(part); continue; }
+    let cursor = start;
+    while (cursor < offset) {
+      while (range < ranges.length && ranges[range][1] <= cursor) range++;
+      const next = ranges[range];
+      const math = !!next && next[0] <= cursor;
+      const end = next ? Math.min(offset, math ? next[1] : next[0]) : offset;
+      result.push({ ...part, value: part.value.slice(cursor - start, end - start), math });
+      cursor = end;
+    }
+  }
+  return result;
 }

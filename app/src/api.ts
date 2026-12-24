@@ -11,7 +11,7 @@ export type HistoryItem = {
   id: string;
   raw: boolean;
   feedback: Rating | null;
-  action: "dictate" | "spell_check";
+  action: "dictate" | "spell_check" | "solve_math";
   original: string | null;
   outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried";
   failure: string | null;
@@ -21,11 +21,14 @@ export type HistoryItem = {
   duration_ms: number;
   timings: [string, number][];
   has_audio: boolean;
+  math_ranges?: [number, number][];
 };
 
 export type Settings = {
   show_menu_bar_icon?: boolean;
-  hotkeys: { dictate: string; spell_check: string; paste_last: string; paste_raw: string; cancel: string };
+  math_dictation?: boolean;
+  math_spell_check?: boolean;
+  hotkeys: { dictate: string; spell_check: string; solve_math: string; paste_last: string; paste_raw: string; cancel: string };
   microphone: string | null;
   capture: { save_audio: boolean; excluded_apps: string[] };
 };

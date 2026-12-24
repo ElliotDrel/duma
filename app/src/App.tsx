@@ -220,7 +220,7 @@ export function App() {
 
         <h2>Shortcuts</h2>
         <section className="card">
-          {(["dictate", "spell_check", "paste_last", "paste_raw", "cancel"] as const).map((action) => (
+          {(["dictate", "spell_check", "solve_math", "paste_last", "paste_raw", "cancel"] as const).map((action) => (
             <Shortcut key={action} action={action} value={hotkeys[action]}
               error={status.shortcut_errors.find(([name]) => name === action)?.[1]}
               save={(value) => save({ ...settings, hotkeys: { ...hotkeys, [action]: value } })} />
@@ -235,6 +235,16 @@ export function App() {
               onChange={(event) => save({ ...settings, show_menu_bar_icon: event.target.checked })} />
             Show Duma in the menu bar
           </label>}
+          <label className="check">
+            <input type="checkbox" checked={settings.math_dictation ?? false}
+              onChange={(event) => save({ ...settings, math_dictation: event.target.checked })} />
+            Math mode for voice typing
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={settings.math_spell_check ?? false}
+              onChange={(event) => save({ ...settings, math_spell_check: event.target.checked })} />
+            Math mode for spell check
+          </label>
           <label className="check">
             <input type="checkbox" checked={capture.save_audio}
               onChange={(event) => save({ ...settings, capture: { ...capture, save_audio: event.target.checked } })} />

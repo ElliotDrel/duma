@@ -32,6 +32,7 @@ use ports::{Native, Ports};
 enum Action {
     Dictate,
     SpellCheck,
+    SolveMath,
     PasteLast,
     PasteRaw,
     Cancel,
@@ -44,6 +45,7 @@ pub(crate) enum Mode {
 }
 
 const DICTATE: &str = "dictate";
+const SOLVE_MATH: &str = "solve_math";
 const SPELL_CHECK: &str = "spell_check";
 const PASTE_LAST: &str = "paste_last";
 const PASTE_RAW: &str = "paste_raw";
@@ -111,6 +113,10 @@ impl crate::settings::Hotkeys {
             && ["32+55+58", "32+54+58", "32+55+61", "32+54+61"]
                 .iter()
                 .any(|key| bindings.contains_key(*key));
+        let math = matches!(self.solve_math.as_str(), "Cmd+Alt+M" | "Alt+Cmd+M")
+            && ["46+55+58", "46+54+58", "46+55+61", "46+54+61"]
+                .iter()
+                .any(|key| bindings.contains_key(*key));
         // Flow sorts key codes as strings. Command is 55/54, Control is 59/62 and V is 9.
         let paste = matches!(self.paste_last.as_str(), "Cmd+Ctrl+V" | "Ctrl+Cmd+V")
             && ["55+59+9", "54+59+9", "55+62+9", "54+62+9"]
@@ -133,6 +139,7 @@ impl crate::settings::Hotkeys {
         let conflicts: Vec<_> = [
             voice.then_some("dictation"),
             spelling.then_some("⌘⌥U"),
+            math.then_some("⌘⌥M"),
             paste.then_some("⌘⌃V"),
             raw.then_some("⌘⌃⇧V"),
         ]
@@ -153,6 +160,9 @@ impl crate::settings::Hotkeys {
             (SPELL_CHECK.into(), self.spell_check.clone()),
             (PASTE_LAST.into(), self.paste_last.clone()),
         ];
+        if !self.solve_math.is_empty() {
+            bindings.push((SOLVE_MATH.into(), self.solve_math.clone()));
+        }
         if !self.paste_raw.is_empty() {
             bindings.push((PASTE_RAW.into(), self.paste_raw.clone()));
         }
@@ -204,6 +214,7 @@ impl Event {
             "latch" if event.pressed => return Some(Self::Latch),
             DICTATE => Action::Dictate,
             SPELL_CHECK => Action::SpellCheck,
+            SOLVE_MATH => Action::SolveMath,
             PASTE_LAST => Action::PasteLast,
             PASTE_RAW => Action::PasteRaw,
             CANCEL => Action::Cancel,
@@ -788,6 +799,7 @@ impl State {
     fn check_wispr(&mut self) {
         let keys = &self.settings.hotkeys;
         if keys.dictate != "Fn"
+            && !matches!(keys.solve_math.as_str(), "Cmd+Alt+M" | "Alt+Cmd+M")
             && !matches!(keys.spell_check.as_str(), "Cmd+Alt+U" | "Alt+Cmd+U")
             && !matches!(keys.paste_last.as_str(), "Cmd+Ctrl+V" | "Ctrl+Cmd+V")
             && !keys.uses_shifted_paste()
@@ -1175,6 +1187,14 @@ impl Queue {
         mode: Mode,
         (action, at, recording): (Action, Instant, Recording),
     ) {
+        if action == Action::SolveMath && mode == Mode::Active {
+            (state.ui)(UiEvent::Secondary {
+                working: false,
+                label: "Finish the current action before solving math.".into(),
+                level: Level::Info,
+            });
+            return;
+        }
         // Repeating the same shortcut before the check finishes risks two paid
         // calls and a second paste at the now-collapsed selection.
         if action == Action::SpellCheck && self.check.is_some() {

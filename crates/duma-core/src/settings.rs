@@ -15,6 +15,8 @@ pub struct Hotkeys {
     pub dictate: String,
     /// Replace the selected text with a spelling- and grammar-corrected version.
     pub spell_check: String,
+    /// Fill unfinished equations in the selection without changing prose.
+    pub solve_math: String,
     /// Paste Duma's last result at the cursor (recovery when a paste could not land).
     pub paste_last: String,
     /// Paste the last dictation as transcribed, before cleanup.
@@ -62,6 +64,10 @@ impl Default for Capture {
 pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_menu_bar_icon: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub math_dictation: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub math_spell_check: bool,
     pub hotkeys: Hotkeys,
     /// Input device ID; `None` uses the system default.
     pub microphone: Option<String>,
@@ -80,7 +86,11 @@ impl Settings {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Ok(settings) = serde_json::from_slice::<Self>(&bytes) {
+        if let Ok(mut settings) = serde_json::from_slice::<Self>(&bytes) {
+            // The first Math Mode build saved an empty string on upgrades.
+            if settings.hotkeys.solve_math.is_empty() {
+                settings.hotkeys.solve_math = Hotkeys::default().solve_math;
+            }
             return Ok(settings);
         }
         let backup = Self::preserve(path, &bytes)?;
@@ -124,6 +134,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_shortcut_fills_empty_bindings_and_keeps_custom_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (saved, expected) in [
+            ("", Hotkeys::default().solve_math),
+            ("Alt+K", "Alt+K".into()),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"hotkeys":{"solve_math":saved}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(Settings::load(&path).unwrap().hotkeys.solve_math, expected);
+        }
+    }
 
     #[test]
     fn menu_bar_is_opt_in_for_new_and_existing_installs() {

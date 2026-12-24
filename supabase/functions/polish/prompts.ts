@@ -14,6 +14,7 @@ const SPELL_CHECK_PROMPT =
 Return only the resulting text, with no quotes or commentary.`;
 
 export type PromptContext = {
+  math_mode?: boolean;
   app_name?: string;
   window_title?: string;
   before_cursor?: string;
@@ -26,7 +27,10 @@ export function prompt(
 ) {
   if (mode === "spellcheck") {
     return {
-      instructions: SPELL_CHECK_PROMPT,
+      instructions: context.math_mode === true
+        ? SPELL_CHECK_PROMPT +
+          "\nPreserve all equations exactly, including blank answers. Never solve them."
+        : SPELL_CHECK_PROMPT,
       input: `<text>\n${text}\n</text>`,
     };
   }
@@ -42,7 +46,10 @@ export function prompt(
   // Rust str::trim uses Unicode White_Space, which differs from JS trim.
   const transcript = text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
   return {
-    instructions: DICTATION_PROMPT,
+    instructions: context.math_mode === true
+      ? DICTATION_PROMPT +
+        "\nWrite spoken equations in mathematical notation using digits, +, -, *, /, %, parentheses and =. Preserve unanswered equals signs. Never calculate or supply an answer. Example: two times three equals → 2*3="
+      : DICTATION_PROMPT,
     input: `${block}<transcript>\n${transcript}\n</transcript>`,
   };
 }

@@ -27,6 +27,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "htt
 hound = "3.5"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 rusqlite = { version = "0.44.0", default-features = false }
+num-rational = "0.4.2"
+num-traits = "0.2.19"
+regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
