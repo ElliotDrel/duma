@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 and D2 were decided on December 23, 2026. D3 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. D4 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -16,7 +16,7 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D3 · G1 meaning and quality threshold**
 
-Which changes can happen automatically, and which require an explicit instruction? Start with negation, quantities, names and valid self-corrections. [#60](https://github.com/ElliotDrel/duma/issues/60)
+**Decided.** [Natural polish](vision.md#automatic-polish) by default, personalized phrasing as Duma learns. Preserve intent at every stage, including uncertainty and commitments. [#60](https://github.com/ElliotDrel/duma/issues/60)
 
 **D4 · G2 reviewed evaluation set**
 

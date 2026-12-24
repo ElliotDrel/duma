@@ -13,6 +13,12 @@ A model can rewrite a paragraph. Duma earns its place by knowing which paragraph
 - **Keep the experience coherent.** Speaking and correcting selected text are first-class ways to write. Hands-free use, overlapping actions, recovery and Math Mode are real parts of the Mac workflow.
 - **Treat implementation effort as abundant.** Replace entire systems when the result is better. Prior effort carries no weight. Compare outcomes, reliability, operating costs, migration safety and ongoing complexity. A shorter file alone proves little.
 
+## Automatic polish
+
+Start with natural cleanup. Remove filler and false starts, fix punctuation and honor clear self-corrections. As Duma learns the writer's preferences, adapt phrasing, rhythm and tone. **Never change the writer's intent.** What the writer means now takes precedence over their usual style.
+
+For example, "Um, we should probably remove it" can become "We should probably remove it." Even for a direct writer, "Let's delete it" turns a suggestion into a decision. When in doubt, keep the original wording. A deliberate change of meaning comes from the writer through a correction or an explicit edit request.
+
 ## The writing flow
 
 ```text
@@ -42,7 +48,7 @@ Each piece of writing raises six questions. What was supplied? What changed and 
 
 ## What is still open
 
-The end-to-end writing experience is the goal. Which edits should Duma make automatically, and which require a request? How should Duma distinguish corrections from changes of mind? Consent, exclusions, recording retention, audio sync and evidence of a final send remain open. This direction does not authorize new monitoring, uploads, training or sending messages.
+The end-to-end writing experience is the goal. How should Duma distinguish corrections from changes of mind? Consent, exclusions, recording retention, audio sync and evidence of a final send remain open. This direction does not authorize new monitoring, uploads, training or sending messages.
 
 Today Duma uses hosted AI and local arithmetic. Full cross-device sync remains a goal. Elliot confirmed daily Mac use in the [reliability handoff](https://github.com/ElliotDrel/duma/issues/54). Public release is a separate decision.
 
