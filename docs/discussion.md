@@ -8,15 +8,15 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D1 · Cloud versus device responsibilities, including Math Mode**
 
-**Decided.** Speed first, lightweight client, cloud storage and cross-device sync. Choose execution location by measured performance. Math can run locally and sync its result. Audio policy and sync mechanics remain open. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
+**Decided.** See [confirmed direction](vision.md#confirmed-direction-december-23-2026). Audio policy and sync mechanics remain open. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
 
 **D2 · Product boundary, audience and differentiation**
 
-**Decided.** Duma supports the whole writing process as a [product goal](vision.md). Any draft can be the starting point. Voice is the primary way to direct edits. Speed, applying personal preferences and learning from revisions distinguish Duma. Presets and per-app tone remain possible implementations. [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
+**Decided.** See the [product vision](vision.md). Presets and per-app tone remain possible implementations. [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
 
 **D3 · G1 meaning and quality threshold**
 
-**Decided.** [Natural polish](vision.md#automatic-polish) by default, personalized phrasing as Duma learns. Preserve intent at every stage, including uncertainty and commitments. [#60](https://github.com/ElliotDrel/duma/issues/60)
+**Decided.** See [automatic polish](vision.md#automatic-polish). [#60](https://github.com/ElliotDrel/duma/issues/60)
 
 **D4 · G2 reviewed evaluation set**
 
