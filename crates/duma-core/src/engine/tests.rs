@@ -24,6 +24,7 @@ struct World {
     keychain: Option<String>,
     refreshes: usize,
     secrets: usize,
+    connected: Option<mpsc::Sender<()>>,
     prefetched: Option<mpsc::Sender<()>>,
     recordings: usize,
     credential_reads: usize,
@@ -84,6 +85,11 @@ impl Backend for Fake {
             done.send(()).unwrap();
         }
         Ok(())
+    }
+    async fn connect(&self) {
+        if let Some(connected) = &self.world().connected {
+            connected.send(()).unwrap();
+        }
     }
     async fn send(
         &self,
@@ -853,6 +859,32 @@ fn short_complete_dictation_survives_stalled_cleanup() {
     assert!(run["timings"]["polish_timeout"].is_number());
     assert!(run["timings"]["release_to_paste_ms"].is_number());
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn release_opens_the_connection_while_the_transcript_is_still_pending() {
+    let rig = Rig::new();
+    let (tx, connected) = mpsc::channel();
+    let (blocked, transcribing) = mpsc::channel();
+    rig.fake.world().connected = Some(tx);
+    rig.fake.world().blocked = Some((Block::Live, blocked));
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    assert!(connected.try_recv().is_err(), "still speaking");
+    rig.release();
+    let wait = Duration::from_secs(3);
+    transcribing.recv_timeout(wait).unwrap();
+    connected.recv_timeout(wait).unwrap();
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    cancel(&rig);
+
+    // A cancelled recording has nothing to send.
+    rig.fake.world().blocked = None;
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert!(connected.try_recv().is_err());
 }
 
 #[test]

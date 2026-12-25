@@ -203,6 +203,8 @@ impl From<reqwest::Error> for Error {
 pub(crate) trait Backend: Clone + Send + Sync + 'static {
     fn load(&self) -> Result<Option<String>, Error>;
     fn save(&self, token: Option<&str>) -> Result<(), Error>;
+    /// Opens a connection to the polish function without asking it for anything.
+    fn connect(&self) -> impl Future<Output = ()> + Send;
     fn send(
         &self,
         path: &str,
@@ -239,6 +241,17 @@ impl Backend for Http {
 
     fn save(&self, token: Option<&str>) -> Result<(), Error> {
         secrets::save(token).map_err(|_| Error::Store)
+    }
+
+    async fn connect(&self) {
+        // Functions deployed before they answered OPTIONS reply 401. Either way the
+        // connection is open and the function is running, which is all this is for.
+        let _ = self
+            .client
+            .request(reqwest::Method::OPTIONS, format!("{}{POLISH}", self.url))
+            .header("apikey", &self.key)
+            .send()
+            .await;
     }
 
     async fn send(
@@ -416,6 +429,22 @@ impl Session {
         let backend = backend.clone();
         tokio::spawn(async move {
             let _ = session.secret(&backend).await;
+        });
+    }
+
+    /// Renews the login if needed and opens the connection while the transcript is still
+    /// on its way, so the text never waits for either.
+    pub(crate) fn warm(self: &Arc<Self>, backend: &impl Backend) {
+        let session = Arc::clone(self);
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            if session
+                .credential(&backend, Credential::Access)
+                .await
+                .is_ok()
+            {
+                backend.connect().await;
+            }
         });
     }
 

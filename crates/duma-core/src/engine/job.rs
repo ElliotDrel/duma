@@ -486,6 +486,7 @@ impl<P: Ports> Job<P> {
         if let Some(at) = released {
             self.timings
                 .insert("key_released", at.duration_since(self.at).as_millis());
+            self.snapshot.session.warm(self.ports.backend());
         }
         self.mark("mic_stopping");
         let (samples, stats) = stop()?;
