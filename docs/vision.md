@@ -23,7 +23,31 @@ For example, "Um, we should probably remove it" can become "We should probably r
 
 Did the writer get the text they wanted, in the format they wanted, at that moment? Judge the result in the destination, including meaning, wording, tone and layout. Judge transcription separately. If the writer says "two bullets, call Sam, email Jo", a verbatim transcript can be accurate while a single paragraph still fails the task.
 
-Keep the [evaluation set](https://github.com/ElliotDrel/duma/issues/11) current with real use. Add ordinary examples as vocabulary and workflows change, turn new failures into tests and correct old expectations when evidence warrants it. Record why an expectation changed. Compare competing versions on the same snapshot. Treat the final sent text as evidence of intent and flag uncertain cases for review. A writer can change their mind after a good edit.
+Keep the [evaluation set](https://github.com/ElliotDrel/duma/issues/11) current with real use. Add ordinary examples as vocabulary and workflows change, turn new failures into tests and correct old expectations when evidence warrants it. Record why an expectation changed. Compare competing versions on the same snapshot, blind where possible. Keep private examples out of Git and reserve a held-out set for evaluation only. Treat the final sent text as evidence of intent and flag uncertain cases for review. A writer can change their mind after a good edit.
+
+## Personal dictionary
+
+Use one dictionary for transcription, polish and spell check, including manually typed text. Rank hints by context, frequency and recency without dropping rare terms. Learn reversible preferences automatically from repeated, reliable corrections. Only the writer can make a replacement unconditional. Apply explicit aliases and expansions locally, even when polish times out.
+
+## Following a passage
+
+With permission, follow only the passage Duma touched. On Elliot's installation this should happen automatically once privacy boundaries are agreed. Connect input, transformations, manual edits, later Duma actions and reliably confirmed submissions. Stop when the passage is uncertain. Exclude unrelated typing and surrounding conversations.
+
+Adding “PM” may reveal a preference. Changing Tuesday to Wednesday may reflect a new plan. Explicit feedback outweighs either inference. Keep the last observed draft separate from a confirmed send.
+
+## Sync priorities
+
+Use one background sync path. Queue dictionary and preference edits immediately and the latest result immediately after insertion. Batch permitted History, diagnostics, feedback and evaluation data. Fetch on demand. Preserve pending work through interruptions without repeating model calls. Add live connections only if measured delays justify them.
+
+## Who comes first
+
+Perfect Duma for Elliot's daily Mac use first. Make the same open-source app easy for a nontechnical person to install and use. Protect shared AI capacity before widening access. Defer commercialization until real demand justifies it.
+
+## Insertion rules
+
+Dictation and explicit Paste last commands use the current cursor when ready. Spell check, selection math and directed voice edits may change only the original, unchanged target. When that target is uncertain, leave it alone and offer manual recovery where permitted. Never steal focus or retry an uncertain paste automatically. A dispatched paste is distinct from verified insertion.
+
+These are product decisions. The [current implementation](architecture.md) can still paste a correction into a different app.
 
 ## The writing flow
 
@@ -54,7 +78,7 @@ Each piece of writing raises six questions. What was supplied? What changed and 
 
 ## What is still open
 
-The end-to-end writing experience is the goal. How should Duma distinguish corrections from changes of mind? Consent, exclusions, recording retention, audio sync and evidence of a final send remain open. This direction does not authorize new monitoring, uploads, training or sending messages.
+Consent controls, exclusion rules, retention and deletion, audio sync and reliable evidence of a final send remain open. This direction does not authorize new monitoring, uploads, training or sending messages.
 
 Today Duma uses hosted AI and local arithmetic. Full cross-device sync remains a goal. Elliot confirmed daily Mac use in the [reliability handoff](https://github.com/ElliotDrel/duma/issues/54). Public release is a separate decision.
 

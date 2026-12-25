@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 through D3 were decided on December 23, 2026. D4 was decided on December 25, 2026. D5 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. D4 through D9 were decided on December 25, 2026. D10 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -8,7 +8,7 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D1 · Cloud versus device responsibilities, including Math Mode**
 
-**Decided.** See [confirmed direction](vision.md#confirmed-direction-december-23-2026). Audio policy and sync mechanics remain open. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
+**Decided.** See [confirmed direction](vision.md#confirmed-direction-december-23-2026). See D7 for sync priorities and D19 for audio policy. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
 
 **D2 · Product boundary, audience and differentiation**
 
@@ -24,23 +24,23 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D5 · G3 shared vocabulary and replacements**
 
-One vocabulary for speech, polish and checks with model hints and deterministic aliases? Include hundreds of terms. [#3](https://github.com/ElliotDrel/duma/issues/3) [#33](https://github.com/ElliotDrel/duma/issues/33) [#34](https://github.com/ElliotDrel/duma/issues/34)
+**Decided.** See [personal dictionary](vision.md#personal-dictionary). [Build #3](https://github.com/ElliotDrel/duma/issues/3)
 
 **D6 · G4 preferred wording, G19 consent and edit signals**
 
-How can users indicate preferred wording? Distinguish drafts, edits and confirmed sends. Define consent, retention and exclusions first. [#8](https://github.com/ElliotDrel/duma/issues/8) [#36](https://github.com/ElliotDrel/duma/issues/36)
+**Decided.** See [following a passage](vision.md#following-a-passage). [Build #36](https://github.com/ElliotDrel/duma/issues/36)
 
 **D7 · G5 background persistence and blocking telemetry**
 
-Which writes can leave the response path? Test crash recovery and replay without repeated AI calls. Eventual backup versus live push. [#38](https://github.com/ElliotDrel/duma/issues/38) [#2](https://github.com/ElliotDrel/duma/issues/2)
+**Decided.** See [sync priorities](vision.md#sync-priorities). [Build #38](https://github.com/ElliotDrel/duma/issues/38)
 
 **D8 · G6 public installation, G15 updates**
 
-Who can install from a public site, and when? How do we prevent a single user exhausting shared AI capacity? See [#18](https://github.com/ElliotDrel/duma/issues/18). Verify updater behavior, support, changelog and rollback. [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
+**Decided.** See [who comes first](vision.md#who-comes-first). [Build #70](https://github.com/ElliotDrel/duma/issues/70)
 
 **D9 · G7 delivery proof and G13 actual T3 verification**
 
-Which evidence proves insertion? Test real T3, native editors and rich text, including focus moves, clipboard restoration and duplicate prevention. [#54](https://github.com/ElliotDrel/duma/issues/54) [#45](https://github.com/ElliotDrel/duma/issues/45) [#15](https://github.com/ElliotDrel/duma/issues/15) [PR #42](https://github.com/ElliotDrel/duma/pull/42)
+**Decided.** See [insertion rules](vision.md#insertion-rules). [Build #71](https://github.com/ElliotDrel/duma/issues/71)
 
 **D10 · G8 fallback and short dictations**
 
