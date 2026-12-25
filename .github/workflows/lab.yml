@@ -19,6 +19,6 @@ jobs:
         run: |
           for i in 1 2 3; do for h in /c/ch /d/ch; do
             rm -rf "$h"; s=$(date +%s); CARGO_HOME=$(cygpath -w "$h") cargo fetch --locked -q; e=$(date +%s)
-            tar -cf "$RUNNER_TEMP/x.tar" -C "$h" .; rm -rf "$h"; mkdir "$h"; t=$(date +%s); tar -xf "$RUNNER_TEMP/x.tar" -C "$h"
+            tar --force-local -cf "$RUNNER_TEMP/x.tar" -C "$h" .; rm -rf "$h"; mkdir "$h"; t=$(date +%s); tar --force-local -xf "$RUNNER_TEMP/x.tar" -C "$h"
             echo "RESULT $h round $i: fetch $((e - s))s, unpack $(( $(date +%s) - t ))s" | tee -a "$GITHUB_STEP_SUMMARY"
           done; done
