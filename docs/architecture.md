@@ -66,7 +66,7 @@ Start with the local `logs/duma-YYYY-MM-DD.jsonl` file near the reported time. M
 
 ## Paying for users' AI
 
-Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) on the OpenAI project before broadening access. Alerts alone do not stop requests, and enforcement can lag. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
+Elliot funds current usage up to the provider limits he reports. See [shared AI costs](vision.md#shared-ai-costs) for the product decision. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
 
 ## Speed
 

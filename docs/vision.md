@@ -33,7 +33,9 @@ Use one dictionary for transcription, polish and spell check, including manually
 
 ## Following a passage
 
-With permission, follow only the passage Duma touched. On Elliot's installation this should happen automatically once privacy boundaries are agreed. Connect input, transformations, manual edits, later Duma actions and reliably confirmed submissions. Stop when the passage is uncertain. Exclude unrelated typing and surrounding conversations.
+Start with permission to follow the passage Duma touched. Investigate how that passage changes in the actual text box where Duma inserted it, including edits made without another Duma action. On Elliot's installation this should happen automatically once privacy boundaries are agreed. Connect input, transformations, manual edits, later Duma actions and reliably confirmed submissions. Stop when the passage is uncertain. Exclude unrelated typing and surrounding conversations.
+
+Discuss observation separately before implementation. Explore whole drafts later only in individually approved apps, including drafts begun without Duma. Define consent, exclusions, retention, deletion and sync boundaries first. Do not collect general keystrokes.
 
 Adding “PM” may reveal a preference. Changing Tuesday to Wednesday may reflect a new plan. Explicit feedback outweighs either inference. Keep the last observed draft separate from a confirmed send.
 
@@ -43,7 +45,11 @@ Use one background sync path. Queue dictionary and preference edits immediately 
 
 ## Who comes first
 
-Perfect Duma for Elliot's daily Mac use first. Make the same open-source app easy for a nontechnical person to install and use. Protect shared AI capacity before widening access. Defer commercialization until real demand justifies it.
+Perfect Duma for Elliot's daily Mac use first. Make the same open-source app easy for a nontechnical person to install and use. Prioritize getting existing writing features right before adding large new ones.
+
+## Shared AI costs
+
+Elliot is willing to fund current users up to his existing provider limits. Defer per-user quotas, dashboards, billing infrastructure and commercialization. Remove waste when measurable savings preserve speed and quality. If capacity runs out, explain the failure and keep the input recoverable.
 
 ## Insertion rules
 
@@ -147,6 +153,18 @@ Duma should automatically select an approved hosted model by task, complexity an
 Build and prove the experience on Mac first. Maintain Windows using the same writing engine. Share writing preferences, transformations, evaluation and recovery rules across platforms. Keep native input, permissions and insertion behavior where they belong.
 
 The goal is Duma everywhere the writer writes, including on a phone. Keep the writing logic independent of desktop APIs. A mobile build comes later. Original recordings stay on the device that captured them.
+
+## Hands-free sessions
+
+First make existing hands-free shortcuts, microphone switching and audio restoration reliable. Persistent voice typing is a separate, later feature. An explicitly started session would let the writer alternate between dictation and spoken edits, pause and finish without repeated shortcuts. Keep microphone state visible and provide an immediate physical stop.
+
+## Concurrent writing
+
+Let people start the next action while earlier work finishes. Process independent actions concurrently with bounded resources. Preserve dictation order within a writing flow, recheck replacement targets and coordinate clipboard access. Keep cancellation, feedback and recovery attached to each action. Report overload before accepting work that cannot be preserved.
+
+## Interrupted recordings
+
+With saving enabled, preserve audio incrementally in the background. Recover partial recordings on startup. Show cancelled, interrupted and failed attempts in normal History with distinct labels, filters, playback and explicit recovery. Warn on storage failure. Keep cancelled and interrupted attempts out of automatic retries and Paste last. Preserve permanent local storage under [recording retention](#recording-retention).
 
 ## What is still open
 

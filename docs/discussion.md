@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D24 on December 25, 2026. D25 through D34 remain open. D6 and D8 still have boundaries to settle before rollout. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D29 on December 25, 2026. D30 through D34 remain open. D6 and D25 need a separate privacy discussion. Public release timing under D8 is still open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -102,29 +102,29 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **Decided.** See [platforms](vision.md#platforms). [Build #73](https://github.com/ElliotDrel/duma/issues/73)
 
-## Proposed deferrals
+## Scope and reliability
 
-**D25 · Broad keyboard monitoring**
+**D25 · Edits in the destination text box**
 
-Prefer reviewed corrections and narrow span observations over broad keyboard monitoring? No collection change approved. [#8](https://github.com/ElliotDrel/duma/issues/8) [#36](https://github.com/ElliotDrel/duma/issues/36)
+**Direction approved for separate discussion.** Investigate the actual field and later opt-in draft observation. No live collection approved. See [following a passage](vision.md#following-a-passage). [Discussion #8](https://github.com/ElliotDrel/duma/issues/8)
 
-**D26 · Billing scope**
+**D26 · Shared spending and cost optimization**
 
-Defer billing infrastructure while deciding access, spend protection and usage visibility before expansion? [#18](https://github.com/ElliotDrel/duma/issues/18) [#13](https://github.com/ElliotDrel/duma/issues/13)
+**Decided.** See [shared AI costs](vision.md#shared-ai-costs). [Build #13](https://github.com/ElliotDrel/duma/issues/13)
+
+**D27 · Persistent voice typing**
+
+**Later backlog.** Stabilize existing hands-free behavior first. See [hands-free sessions](vision.md#hands-free-sessions). [Backlog #74](https://github.com/ElliotDrel/duma/issues/74)
+
+**D28 · Independent concurrent actions**
+
+**Decided.** See [concurrent writing](vision.md#concurrent-writing). [Build #76](https://github.com/ElliotDrel/duma/issues/76)
+
+**D29 · Cancelled and interrupted recording recovery**
+
+**Decided.** See [interrupted recordings](vision.md#interrupted-recordings). [Build #75](https://github.com/ElliotDrel/duma/issues/75)
 
 ## Behaviors to protect and workflow
-
-**D27 · Hands-free and device switching**
-
-Preserve hands-free shortcuts, audio routing and mute restoration. Verify Globe crash recovery, headset changes and conflicts. [#14](https://github.com/ElliotDrel/duma/issues/14) [#41](https://github.com/ElliotDrel/duma/issues/41) [#48](https://github.com/ElliotDrel/duma/issues/48) [#12](https://github.com/ElliotDrel/duma/issues/12)
-
-**D28 · Parallel dictation and spell check**
-
-Preserve parallel dictation and spell check. Verify both completion orders, cancellation and rating targets. [#54](https://github.com/ElliotDrel/duma/issues/54) [#50](https://github.com/ElliotDrel/duma/issues/50)
-
-**D29 · Original recordings and recovery**
-
-How should recovery work if the original device is unavailable or runs out of space? Preserve D19 local retention. [#49](https://github.com/ElliotDrel/duma/issues/49) [#51](https://github.com/ElliotDrel/duma/issues/51)
 
 **D30 · Raw and polished versions**
 
@@ -146,7 +146,9 @@ Which native checks should be required before a cross-platform release under D24
 
 How should independent work, visually distinct dev builds, shared checks and releases coexist? Prefer mechanical checks over repeated instructions. [#52](https://github.com/ElliotDrel/duma/issues/52) [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #56](https://github.com/ElliotDrel/duma/pull/56) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
 
-## Execution order proposed for discussion
+## Execution priorities
+
+Finish discussion and collect approvals before the coordinated execution batch. Prioritize core reliability, use independent reviews and verify each change. Save nonblocking findings for the next discussion batch. Repeat until verified. Keep D25 observation work separate and D27 out of the first batch.
 
 1. Protect meaning and fix short-input fallback. Establish reproducible failure cases before changing behavior.
 2. Prove delivery and measure every wait. Benchmark the entire user action after each change.
