@@ -1,24 +1,20 @@
 name: Release
 
 # Merging a version bump to main releases it: `scripts/release` opens that PR, and merging it
-# is the approval. Nothing else publishes. Run it by hand with `dry_run` to build without publishing.
+# is the approval. Nothing else publishes. A manual run is a dry run: it builds and checks everything.
 on:
   push:
     branches: [main]
     paths: [Cargo.toml]
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: Build and verify everything, publish nothing
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
 concurrency:
   group: release
-  cancel-in-progress: false
+  # By default a newer run replaces a waiting one, which would silently drop that release.
+  queue: max
 
 defaults:
   run:
@@ -41,7 +37,6 @@ jobs:
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ inputs.dry_run }}
           BEFORE: ${{ github.event.before }}
         run: |
           read_version() { grep -m1 '^version' | cut -d'"' -f2; }
@@ -49,21 +44,20 @@ jobs:
           tag="v$version"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected a stable version like 1.2.3, got $version"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # Other Cargo.toml edits, such as dependency changes, also trigger this workflow.
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$(git show "$BEFORE:Cargo.toml" | read_version)" = "$version" ]; then
-            echo "The version is still $version. Nothing to release."
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
-          if grep -Fxq "$tag" <<< "$published" && [ "$DRY_RUN" != true ]; then
-            echo "$tag is already published. Nothing to release."
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            # Other Cargo.toml edits, such as dependency changes, also trigger this workflow.
+            if [ "$(git show "$BEFORE:Cargo.toml" | read_version)" = "$version" ]; then
+              echo "The version is still $version. Nothing to release."
+              exit 0
+            fi
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+            if grep -Fxq "$tag" <<< "$published"; then
+              echo "$tag is already published. Nothing to release."
+              exit 0
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
           echo "release=true" >> "$GITHUB_OUTPUT"
-          [ "$DRY_RUN" = true ] && echo "publish=false" >> "$GITHUB_OUTPUT" || echo "publish=true" >> "$GITHUB_OUTPUT"
-          echo "Releasing $tag"
 
   test:
     needs: version
@@ -96,7 +90,7 @@ jobs:
 
   build:
     needs: [version, test, draft]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.draft.result != 'failure' }}
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.draft.result == 'success' || needs.version.outputs.publish != 'true') }}
     permissions:
       contents: write
     strategy:
@@ -176,7 +170,7 @@ jobs:
             echo "::error::SUPABASE_ACCESS_TOKEN or SUPABASE_DB_PASSWORD is not set. See docs/releasing.md."
             exit 1
           fi
-          supabase link --project-ref "$SUPABASE_PROJECT" --password "$SUPABASE_DB_PASSWORD"
+          supabase link --project-ref "$SUPABASE_PROJECT"
           if [ "$DRY_RUN" = true ]; then
             supabase db push --remote --skip-vault --dry-run --password "$SUPABASE_DB_PASSWORD"
             echo "Dry run: functions not deployed."

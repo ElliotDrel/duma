@@ -22,7 +22,7 @@ PR titles become the changelog, so write them for users: "Paste into Google Docs
 
 ## Dry run
 
-Actions → Release → Run workflow, with **dry run** checked (default), on `main`. It runs the tests, builds both installers (kept as run artifacts for seven days), and runs `supabase db push --dry-run`. It creates and publishes nothing.
+Actions → Release → Run workflow, on `main`. A manual run never publishes. It runs the tests, builds both installers (kept as run artifacts for seven days), and runs `supabase db push --dry-run`. It creates no release.
 
 ## Secrets
 
