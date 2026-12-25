@@ -1,13 +1,15 @@
 //! Streaming transcription through `wss://api.openai.com/v1/realtime?intent=transcription`.
 //!
-//! Audio is mono PCM16 at 24 kHz. The socket is opened and configured (waiting for
+//! Callers hand over mono PCM16 at 24 kHz. It goes out as G.711 μ-law at 8 kHz, one sixth of the bytes.
+//! The socket is opened and configured (waiting for
 //! `session.updated`) while the user starts speaking; audio is streamed as it arrives and committed
 //! once at the end. The final transcript is `conversation.item.input_audio_transcription.completed`.
 //! Docs: <https://developers.openai.com/api/docs/guides/realtime-transcription>
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -17,7 +19,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+use crate::ulaw::{Encoder, RATIO};
 
 pub const SAMPLE_RATE: u32 = 24_000;
 /// Minimum audio length for a commit (100 ms).
@@ -36,7 +40,7 @@ fn session_update() -> Value {
         "session": {
             "type": "transcription",
             "audio": { "input": {
-                "format": { "type": "audio/pcm", "rate": SAMPLE_RATE },
+                "format": { "type": "audio/pcmu" },
                 "transcription": {"model":"gpt-live-transcribe", "delay":"low"},
                 "turn_detection": Value::Null
             }}
@@ -120,11 +124,32 @@ fn connection_error(error: &SocketError) -> anyhow::Error {
     }
 }
 
+/// One TLS setup for every connection. Reconnecting resumes the previous session, which skips the
+/// certificate chain and the reload of the system roots.
+fn tls() -> Result<Connector> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(Connector::Rustls(Arc::clone(config)));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs();
+    let (added, _) = roots.add_parsable_certificates(found.certs);
+    // Not cached, so a failed read is retried on the next dictation.
+    ensure!(added > 0, "no system root certificates: {:?}", found.errors);
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Connector::Rustls(Arc::clone(
+        CONFIG.get_or_init(|| Arc::new(config)),
+    )))
+}
+
 async fn open_inner(client_secret: &str, record: &mut Transcript, started: Instant) -> Result<Ws> {
     let request = handshake(client_secret)?;
-    let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
-        .await
-        .map_err(|error| connection_error(&error))?;
+    let (mut ws, _response) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, true, Some(tls()?))
+            .await
+            .map_err(|error| connection_error(&error))?;
     record.connect_ms = ms(started);
     let update = session_update();
     ws.send(Message::text(update.to_string())).await?;
@@ -169,7 +194,7 @@ fn parse(message: Message) -> Result<Value> {
 }
 
 enum Command {
-    Audio(Vec<u8>),
+    Audio(Vec<i16>),
     Commit,
 }
 
@@ -189,11 +214,7 @@ pub struct LiveSession {
 impl LiveSession {
     /// Queues mono PCM16 samples at 24 kHz. Returns false once the session has failed.
     pub fn send_audio(&self, samples: &[i16]) -> bool {
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        self.tx.send(Command::Audio(bytes)).is_ok()
+        self.tx.send(Command::Audio(samples.to_vec())).is_ok()
     }
 
     /// Commits the audio and waits for the final transcript (bounded). Check `error` on the result.
@@ -245,6 +266,21 @@ impl Transcript {
     }
 }
 
+async fn append(
+    sink: &mut futures_util::stream::SplitSink<Ws, Message>,
+    out: &mut Transcript,
+    bytes: &[u8],
+) -> Result<()> {
+    out.audio_chunks_sent += 1;
+    out.audio_bytes_sent += bytes.len();
+    let audio = base64::engine::general_purpose::STANDARD.encode(bytes);
+    send(
+        sink,
+        &json!({ "type": "input_audio_buffer.append", "audio": audio }),
+    )
+    .await
+}
+
 async fn send(
     sink: &mut futures_util::stream::SplitSink<Ws, Message>,
     event: &Value,
@@ -264,26 +300,27 @@ async fn run(
     let (mut sink, mut stream) = ws.split();
     let mut committed_at: Option<Instant> = None;
     let mut input_open = true;
+    let mut encoder = Encoder::new();
     let deadline = tokio::time::sleep(Duration::from_mins(30));
     tokio::pin!(deadline);
 
     loop {
         tokio::select! {
             command = rx.recv(), if input_open => match command {
-                Some(Command::Audio(bytes)) => {
-                    out.audio_chunks_sent += 1;
-                    out.audio_bytes_sent += bytes.len();
-                    let audio = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    send(&mut sink, &json!({ "type": "input_audio_buffer.append", "audio": audio })).await?;
+                Some(Command::Audio(samples)) => {
+                    let bytes = encoder.encode(&samples);
+                    append(&mut sink, out, &bytes).await?;
                 }
                 Some(Command::Commit) => {
                     input_open = false;
                     // The API rejects commits under ~100 ms of audio; treat that as silence.
-                    if out.audio_bytes_sent < MIN_SAMPLES * 2 {
+                    let tail = encoder.finish();
+                    if out.audio_bytes_sent + tail.len() < MIN_SAMPLES / RATIO {
                         out.too_short = true;
                         let _ = sink.close().await;
                         return Ok(());
                     }
+                    append(&mut sink, out, &tail).await?;
                     let commit = json!({ "type": "input_audio_buffer.commit" });
                     committed_at = Some(Instant::now());
                     out.commit_sent_ms = Some(ms(started));
@@ -349,7 +386,7 @@ mod tests {
         let update = session_update();
         assert_eq!(update["session"]["type"], "transcription");
         let input = &update["session"]["audio"]["input"];
-        assert_eq!(input["format"]["rate"], 24_000);
+        assert_eq!(input["format"], json!({ "type": "audio/pcmu" }));
         assert_eq!(input["transcription"]["model"], "gpt-live-transcribe");
         assert_eq!(input["transcription"]["delay"], "low");
         assert!(input["turn_detection"].is_null());

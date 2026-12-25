@@ -1114,6 +1114,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tokio",
