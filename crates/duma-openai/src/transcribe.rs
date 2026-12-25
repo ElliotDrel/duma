@@ -5,9 +5,10 @@
 //! once at the end. The final transcript is `conversation.item.input_audio_transcription.completed`.
 //! Docs: <https://developers.openai.com/api/docs/guides/realtime-transcription>
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -17,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 pub const SAMPLE_RATE: u32 = 24_000;
 /// Minimum audio length for a commit (100 ms).
@@ -78,7 +79,6 @@ impl Connection {
         }
     }
 
-    /// Starts streaming.
     pub fn start(self) -> LiveSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let (mut done_tx, done_rx) = oneshot::channel();
@@ -90,7 +90,8 @@ impl Connection {
                 result = run(self.ws, rx, &mut record, self.started) => result,
             };
             if let Err(error) = result {
-                record.error.get_or_insert(error.to_string());
+                // The alternate form keeps the cause of a dropped socket.
+                record.error.get_or_insert(format!("{error:#}"));
             }
             let _ = done_tx.send(record);
         });
@@ -120,11 +121,32 @@ fn connection_error(error: &SocketError) -> anyhow::Error {
     }
 }
 
+/// One TLS setup for every connection. Reconnecting resumes the previous session, which skips the
+/// certificate chain and the reload of the system roots.
+fn tls() -> Result<Connector> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(Connector::Rustls(Arc::clone(config)));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs();
+    let (added, _) = roots.add_parsable_certificates(found.certs);
+    // Not cached, so a failed read is retried on the next dictation.
+    ensure!(added > 0, "no system root certificates: {:?}", found.errors);
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Connector::Rustls(Arc::clone(
+        CONFIG.get_or_init(|| Arc::new(config)),
+    )))
+}
+
 async fn open_inner(client_secret: &str, record: &mut Transcript, started: Instant) -> Result<Ws> {
     let request = handshake(client_secret)?;
-    let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
-        .await
-        .map_err(|error| connection_error(&error))?;
+    let (mut ws, _response) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, true, Some(tls()?))
+            .await
+            .map_err(|error| connection_error(&error))?;
     record.connect_ms = ms(started);
     let update = session_update();
     ws.send(Message::text(update.to_string())).await?;
@@ -418,6 +440,41 @@ mod tests {
             error.to_string(),
             "server closed the socket (1008): session expired"
         );
+    }
+
+    /// A live session against a local socket, plus the server's end of it.
+    async fn local_session() -> (LiveSession, WebSocketStream<TcpStream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = async {
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let url = format!("ws://{address}");
+            tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(tcp))
+                .await
+                .unwrap()
+                .0
+        };
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        };
+        let (ws, server) = tokio::join!(client, server);
+        let session = Connection {
+            ws,
+            record: Transcript::default(),
+            started: Instant::now(),
+        }
+        .start();
+        (session, server)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_socket_keeps_its_cause() {
+        let (session, server) = local_session().await;
+        drop(server);
+        let error = session.done.await.unwrap().error.unwrap();
+        let cause = error.strip_prefix("realtime socket error: ");
+        assert!(cause.is_some_and(|cause| !cause.is_empty()), "{error}");
     }
 
     #[test]
