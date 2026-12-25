@@ -77,11 +77,12 @@ export async function polish(request: Request, ctx: Context) {
     store: true,
   });
   const parseMs = since(parseStarted);
-  const saveStarted = performance.now();
-  await save(ctx, call, run);
-  const initialDbMs = since(saveStarted);
-
   const started = performance.now();
+  // Record the request while the model works. This serializes the call before any
+  // attempt is added to it.
+  let initialDbMs = 0;
+  const refused = save(ctx, call, run).then(() => null, failure)
+    .finally(() => initialDbMs = since(started));
   let output = null;
   let error = null;
   try {
@@ -95,6 +96,10 @@ export async function polish(request: Request, ctx: Context) {
     error = failure(cause);
   }
   const providerMs = since(started);
+  // Another user owns this run. Any other failed write must not cost the user text
+  // that is already here: the final record below carries the same request.
+  const refusal = await refused;
+  if (refusal?.code === "bad_request") throw refusal;
   const server_timings: Record<string, number> = {
     auth_ms: ctx.authMs,
     parse_ms: parseMs,
@@ -105,20 +110,20 @@ export async function polish(request: Request, ctx: Context) {
     server_timings[`provider_attempt_${index + 1}_ms`] = attempt
       .elapsed_ms as number;
   });
-  const finishStarted = performance.now();
-  // Write a consistent input/result pair even if two attempts finish out of order.
-  // The user already spoke, so a failed record must not cost them the text or
-  // hide the real error.
-  await finish(ctx, call, {
+  // The first write has settled, so this one always lands last. It never delays the
+  // text, replaces the real error or fails the request.
+  ctx.defer(finish(ctx, call, {
     ...run,
     result: output,
     model_name: model,
     error_code: error?.code ?? null,
     stages: { ...timings, polish_ms: providerMs, server_timings },
-  });
-  const finalDbMs = since(finishStarted);
+  }));
   if (error) throw error;
-  server_timings.final_db_ms = finalDbMs;
-  server_timings.total_ms = since(ctx.started);
-  return { text: output, model, server_timings };
+  const total_ms = since(ctx.started);
+  return {
+    text: output,
+    model,
+    server_timings: { ...server_timings, total_ms },
+  };
 }

@@ -1,4 +1,13 @@
+import {
+  createLocalJWKSet,
+  createRemoteJWKSet,
+  errors as jose,
+  jwtVerify,
+  type JWTVerifyGetKey,
+} from "npm:jose@6.2.0";
 import type { trace } from "./trace.ts";
+
+declare const EdgeRuntime: { waitUntil(work: Promise<unknown>): void };
 
 const errors = {
   unauthorized: [401, "Sign in to continue."],
@@ -27,40 +36,72 @@ export type Context = {
   // performance.now() when the request reached the handler.
   started: number;
   authMs: number;
+  // Finishes work after the response is sent. The runtime keeps the function alive for it.
+  defer: (work: Promise<unknown>) => void;
 };
 
 type Action = (request: Request, context: Context) => Promise<object>;
 
+// The runtime injects the project's public signing keys, so verifying a login needs no
+// request. The published set covers a key rotated in since this function started.
+function signingKeys(
+  supabase: string,
+  injected = '{"keys":[]}',
+): JWTVerifyGetKey {
+  const local = createLocalJWKSet(JSON.parse(injected));
+  const published = createRemoteJWKSet(
+    new URL(`${supabase}/auth/v1/.well-known/jwks.json`),
+  );
+  return (header, token) =>
+    local(header, token).catch(() => published(header, token));
+}
+
+async function verify(token: string, supabase: string, keys: JWTVerifyGetKey) {
+  try {
+    const { payload } = await jwtVerify(token, keys, {
+      issuer: `${supabase}/auth/v1`,
+      audience: "authenticated",
+      requiredClaims: ["exp"],
+    });
+    return payload;
+  } catch (error) {
+    // Failing to load the keys says nothing about the token.
+    const unavailable = ["ERR_JWKS_TIMEOUT", "ERR_JWKS_INVALID"];
+    throw error instanceof jose.JOSEError &&
+        error.code !== "ERR_JOSE_GENERIC" &&
+        !unavailable.includes(error.code)
+      ? new Failure("unauthorized")
+      : error;
+  }
+}
+
 export function endpoint(
   action: Action,
   env = (name: string) => Deno.env.get(name),
+  defer = (work: Promise<unknown>) => EdgeRuntime.waitUntil(work),
 ) {
+  let keys: JWTVerifyGetKey | undefined;
   return async (request: Request) => {
+    // Duma sends this while the user is still speaking, to start the function and open
+    // the connection before there is any text to polish.
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204 });
+    }
     const started = performance.now();
     try {
-      const authorization = request.headers.get("authorization");
-      if (!authorization || !/^Bearer \S+$/i.test(authorization)) {
-        throw new Failure("unauthorized");
-      }
+      const token = /^Bearer (\S+)$/i.exec(
+        request.headers.get("authorization") ?? "",
+      )?.[1];
+      if (!token) throw new Failure("unauthorized");
       const supabase = env("SUPABASE_URL");
-      const publishableKey =
-        JSON.parse(env("SUPABASE_PUBLISHABLE_KEYS") ?? "{}").default;
-      if (!supabase || !publishableKey) throw new Failure("internal");
+      if (!supabase) throw new Failure("internal");
 
-      // Auth verifies the JWT and resolves the user. Never trust a caller-supplied id.
+      // The signature proves the user. Never trust a caller-supplied id.
       const authStarted = performance.now();
-      const auth = await fetch(`${supabase}/auth/v1/user`, {
-        headers: { apikey: publishableKey, authorization },
-      });
-      if (!auth.ok) {
-        await auth.body?.cancel().catch(() => {});
-        throw new Failure(
-          [400, 401, 403].includes(auth.status) ? "unauthorized" : "internal",
-        );
-      }
-      const user = await auth.json();
+      keys ??= signingKeys(supabase, env("SUPABASE_JWKS"));
+      const user = await verify(token, supabase, keys);
       const authMs = Math.round(performance.now() - authStarted);
-      if (!user?.id || user.role !== "authenticated" || user.is_anonymous) {
+      if (!user.sub || user.role !== "authenticated" || user.is_anonymous) {
         throw new Failure("unauthorized");
       }
       if (request.method !== "POST") throw new Failure("bad_request");
@@ -69,12 +110,13 @@ export function endpoint(
       const openaiKey = env("OPENAI_API_KEY");
       if (!openaiKey || !serviceKey) throw new Failure("internal");
       const result = await action(request, {
-        userId: user.id,
+        userId: user.sub,
         supabase,
         serviceKey,
         openaiKey,
         started,
         authMs,
+        defer,
       });
       return Response.json(result, {
         headers: { "Cache-Control": "no-store" },
