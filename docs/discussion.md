@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D19 on December 25, 2026. D20 through D34 remain open. D6 and D8 still have boundaries to settle before rollout. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D24 on December 25, 2026. D25 through D34 remain open. D6 and D8 still have boundaries to settle before rollout. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -8,11 +8,11 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D1 · Cloud versus device responsibilities, including Math Mode**
 
-**Decided.** See [confirmed direction](vision.md#confirmed-direction-december-23-2026). See D7 for sync priorities and D19 for audio policy. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
+**Decided.** See [confirmed direction](vision.md#confirmed-direction). See D7 for sync priorities and D19 for audio policy. [#38](https://github.com/ElliotDrel/duma/issues/38) [#63](https://github.com/ElliotDrel/duma/issues/63)
 
 **D2 · Product boundary, audience and differentiation**
 
-**Decided.** See the [product vision](vision.md). Presets and per-app tone remain possible implementations. [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
+**Decided.** See the [product vision](vision.md). See D22 for personal commands. Per-app tone remains open. [#4](https://github.com/ElliotDrel/duma/issues/4) [#5](https://github.com/ElliotDrel/duma/issues/5) [#6](https://github.com/ElliotDrel/duma/issues/6)
 
 **D3 · G1 meaning and quality threshold**
 
@@ -82,27 +82,27 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **Decided.** See [recording retention](vision.md#recording-retention). [Build #51](https://github.com/ElliotDrel/duma/issues/51)
 
-**D20 · End-to-end speed priorities**
+**D20 · End-to-end speed and execution order**
 
-Measure hotkey to insertion, startup, release, queue, provider, storage and tail latency. Test deletion before priority pricing or speculative polish. [#39](https://github.com/ElliotDrel/duma/issues/39) [#55](https://github.com/ElliotDrel/duma/issues/55) [#17](https://github.com/ElliotDrel/duma/issues/17) [#1](https://github.com/ElliotDrel/duma/issues/1)
+**Decided.** See [speed and execution order](vision.md#speed-and-execution-order). [Build #55](https://github.com/ElliotDrel/duma/issues/55)
+
+**D21 · Hosted personalization and deferred local models**
+
+**Decided.** See [hosted personalization](vision.md#hosted-personalization). [Build #10](https://github.com/ElliotDrel/duma/issues/10)
+
+**D22 · Voice commands and reusable instructions**
+
+**Decided.** See [personal voice commands](vision.md#personal-voice-commands). [Build #6](https://github.com/ElliotDrel/duma/issues/6)
+
+**D23 · Automatic model selection**
+
+**Decided.** See [model selection](vision.md#model-selection). [Build #72](https://github.com/ElliotDrel/duma/issues/72)
+
+**D24 · Mac first, Windows maintained and phones later**
+
+**Decided.** See [platforms](vision.md#platforms). [Build #73](https://github.com/ElliotDrel/duma/issues/73)
 
 ## Proposed deferrals
-
-**D21 · Local models and automatic tuning**
-
-What evidence would justify reopening local models (closed at audit time) or starting automatic fine-tuning? [#9](https://github.com/ElliotDrel/duma/issues/9) [#10](https://github.com/ElliotDrel/duma/issues/10)
-
-**D22 · Plugin marketplace**
-
-Defer a plugin system or prompt marketplace? Compare with simple presets. [#6](https://github.com/ElliotDrel/duma/issues/6)
-
-**D23 · Multiple AI providers**
-
-Defer configurable providers while evaluating alternatives behind the same interface? [#11](https://github.com/ElliotDrel/duma/issues/11)
-
-**D24 · Windows optimization scope**
-
-Defer speculative Windows optimization while preserving compatibility? [#54](https://github.com/ElliotDrel/duma/issues/54)
 
 **D25 · Broad keyboard monitoring**
 
@@ -140,7 +140,7 @@ Preserve deterministic math last, independent switches and standalone spelling n
 
 **D33 · Cross-platform architecture**
 
-Preserve cross-platform architecture with Mac as the daily proving ground. [#52](https://github.com/ElliotDrel/duma/issues/52) [#53](https://github.com/ElliotDrel/duma/issues/53)
+Which native checks should be required before a cross-platform release under D24? [#52](https://github.com/ElliotDrel/duma/issues/52) [#53](https://github.com/ElliotDrel/duma/issues/53)
 
 **D34 · Agent workflow, release process and PR follow-up**
 

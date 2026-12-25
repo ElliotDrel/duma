@@ -4,7 +4,7 @@ Duma helps people write at the speed they think, from the first idea to the word
 
 A model can rewrite a paragraph. Duma earns its place by knowing which paragraph to change, applying the writer's preferences without repeated prompting and returning the right words fast enough to keep the thought going. Learning from how people revise their work should make the next edit better.
 
-## Confirmed direction (December 23, 2026)
+## Confirmed direction
 
 - **Speed and performance first.** Optimize the whole interaction, including how soon the user can start the next thought. Protect meaning throughout. A fast edit that reverses an instruction fails.
 - **Keep the app lightweight.** Run each step where it gives the best end-to-end result. Local work is welcome when it saves time. Measure latency, memory, storage and reliability before adding another service or implementation.
@@ -121,6 +121,32 @@ Sign-out must immediately block access to that account's records and pending ope
 Keep every permitted dictation recording permanently on the device that captured it, including failed and cancelled attempts. No cloud audio backup, cross-device audio sync, automatic expiry or eviction. Preserve the original through sign-out, updates and text sync. A cancelled recording remains ineligible for automatic retry and Paste last.
 
 Playback and full audio retry require the original device. Live transcription and explicit audio retries still send audio to the hosted transcription service for processing. Keeping a recording grants no permission to train on it.
+
+## Speed and execution order
+
+Aim for text to appear the moment the writer finishes. Question every step and every dependency from shortcut to verified insertion and the next action. Delete redundant work, start necessary work as soon as its inputs exist, overlap independent steps and defer anything that can safely wait. For example, microphone capture can start while a connection opens. Keep delivery ordered and preserve the clipboard. Rewrite any layer if it improves the result.
+
+Initial median targets to dispatch Paste are under 500 ms from dictation release or spell-check press and under 100 ms for selection math or Paste last. Verify actual insertion separately. Report median, p95, confirmation coverage, failures and quality on matched workloads. Higher inference costs are acceptable for meaningful speed gains at equal or better quality. Every valid, uncancelled dictation still gets a polish request.
+
+## Hosted personalization
+
+Use hosted AI for now. Keep fast deterministic work such as math and explicit replacements local. Defer on-device models. Help the writer turn an incomplete thought into the words and format they intended. Never invent facts or commitments. A current instruction takes precedence over learned style.
+
+Start with vocabulary and writing preferences. Test relevant reviewed examples and, later, personalized models against simpler alternatives on the same held-out cases. Skip approaches that do not improve the result. Training requires separate approval.
+
+## Personal voice commands
+
+Let the writer direct a one-off edit in ordinary language. For repeated edits, let them save a named instruction and invoke it by voice or shortcut. “Make this agent-ready” could expand into the writer's own instructions for turning a draft into a task. Suggest useful shortcuts for approval. Defer a plugin marketplace and a general workflow builder.
+
+## Model selection
+
+Duma should automatically select an approved hosted model by task, complexity and context. Use measured results to decide when a different model earns its place. Keep a reliable default and avoid extra requests just to choose a model. Keep provider keys on the backend. Changing who processes personal data requires disclosure and approval.
+
+## Platforms
+
+Build and prove the experience on Mac first. Maintain Windows using the same writing engine. Share writing preferences, transformations, evaluation and recovery rules across platforms. Keep native input, permissions and insertion behavior where they belong.
+
+The goal is Duma everywhere the writer writes, including on a phone. Keep the writing logic independent of desktop APIs. A mobile build comes later. Original recordings stay on the device that captured them.
 
 ## What is still open
 
