@@ -19,6 +19,12 @@ Start with natural cleanup. Remove filler and false starts, fix punctuation and 
 
 For example, "Um, we should probably remove it" can become "We should probably remove it." Even for a direct writer, "Let's delete it" turns a suggestion into a decision. When in doubt, keep the original wording. A deliberate change of meaning comes from the writer through a correction or an explicit edit request.
 
+## How we judge quality
+
+Did the writer get the text they wanted, in the format they wanted, at that moment? Judge the result in the destination, including meaning, wording, tone and layout. Judge transcription separately. If the writer says "two bullets, call Sam, email Jo", a verbatim transcript can be accurate while a single paragraph still fails the task.
+
+Keep the [evaluation set](https://github.com/ElliotDrel/duma/issues/11) current with real use. Add ordinary examples as vocabulary and workflows change, turn new failures into tests and correct old expectations when evidence warrants it. Record why an expectation changed. Compare competing versions on the same snapshot. Treat the final sent text as evidence of intent and flag uncertain cases for review. A writer can change their mind after a good edit.
+
 ## The writing flow
 
 ```text
