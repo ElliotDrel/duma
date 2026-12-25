@@ -1,8 +1,6 @@
-# package-mac matches this name to skip itself when Release calls this workflow.
 name: CI
 
 # Every PR and every push to main run the same checks as `scripts/check`.
-# Branch protection requires only the final `ci` job, so jobs can be added or split freely.
 on:
   pull_request:
   push:
@@ -14,9 +12,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # A new push to a PR replaces its old run. Every main commit finishes, so each one has a build.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A new push to a PR replaces its old run. Main commits never share a group, so each one gets a build.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -85,17 +83,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The one required status check.
+  # The one check to require, so jobs can be added or split freely.
   ci:
     if: always()
     needs: [functions, check, package-mac]
     runs-on: ubuntu-latest
     steps:
-      - name: Every job passed or was skipped on purpose
-        env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "Job results: $RESULTS"
-          for result in $RESULTS; do
-            case "$result" in success | skipped) ;; *) exit 1 ;; esac
-          done
+      - name: A job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
