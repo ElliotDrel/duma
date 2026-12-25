@@ -1,4 +1,4 @@
-# Temporary: same-machine A/B comparisons. Never merged.
+# Temporary: same-machine drive comparison. Never merged.
 name: Lab
 on:
   push:
@@ -9,47 +9,16 @@ defaults:
   run:
     shell: bash
 jobs:
-  ab:
-    name: same-machine ${{ matrix.p }}
-    strategy:
-      fail-fast: false
-      matrix:
-        p: [release, dev]
+  drives:
+    name: crate download by drive
     runs-on: windows-latest
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
-      M: app/src-tauri/Cargo.toml
     steps:
       - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup
-      - run: scripts/check app
-      - name: warm dependencies
+      - run: rustup toolchain install && df -h /c /d
+      - name: fetch into C and D in turn
         run: |
-          F="--features duma/custom-protocol"
-          if [ ${{ matrix.p }} = release ]; then cargo build --release --bin duma $F; else cargo test --workspace --no-run $F; fi
-      - name: alternate old and new crate types
-        run: |
-          F="--features duma/custom-protocol"
-          cp $M new.toml; perl -0pe 's/name = "duma_app"\n/name = "duma_app"\ncrate-type = ["staticlib", "cdylib", "rlib"]\n/' $M > old.toml; grep crate-type old.toml
-          for i in 1 2 3; do for v in old new; do
-            cp $v.toml $M; touch app/src-tauri/src/lib.rs app/src-tauri/src/main.rs; s=$(date +%s)
-            if [ ${{ matrix.p }} = release ]; then cargo build -q --release --bin duma $F; else cargo test -q --workspace --no-run $F; fi
-            echo "RESULT ${{ matrix.p }} $v round $i: $(( $(date +%s) - s ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3; do for h in /c/ch /d/ch; do
+            rm -rf "$h"; s=$(date +%s); CARGO_HOME=$(cygpath -w "$h") cargo fetch --locked -q; e=$(date +%s)
+            tar -cf "$RUNNER_TEMP/x.tar" -C "$h" .; rm -rf "$h"; mkdir "$h"; t=$(date +%s); tar -xf "$RUNNER_TEMP/x.tar" -C "$h"
+            echo "RESULT $h round $i: fetch $((e - s))s, unpack $(( $(date +%s) - t ))s" | tee -a "$GITHUB_STEP_SUMMARY"
           done; done
-  debuginfo:
-    name: same-machine debug info
-    runs-on: windows-latest
-    env:
-      CARGO_INCREMENTAL: 0
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/setup
-      - run: scripts/check app && cargo fetch --locked
-      - name: cold test build with and without debug info
-        run: |
-          for d in 2 0 2 0; do
-            rm -rf target; s=$(date +%s)
-            CARGO_PROFILE_DEV_DEBUG=$d cargo test -q --workspace --no-run --features duma/custom-protocol
-            echo "RESULT debug=$d cold test build: $(( $(date +%s) - s ))s, target $(du -sm target | cut -f1) MB" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
