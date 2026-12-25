@@ -1,0 +1,54 @@
+# Temporary: measures Intel Mac runners. Never merged. No signing secrets, nothing published.
+name: Lab
+on:
+  push:
+    branches: [t3/theo-ci-speed-lab]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  intel:
+    name: check ${{ matrix.os }} ${{ matrix.v }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26-intel, v: native }
+          - { os: macos-26-intel, v: lint-arm64, target: "--target aarch64-apple-darwin" }
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install && rustup target add aarch64-apple-darwin && sysctl -n machdep.cpu.brand_string hw.ncpu
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: "lab-intel-${{ matrix.v }}" }
+      - uses: pnpm/action-setup@v5
+        with: { package_json_file: app/package.json }
+      - uses: actions/setup-node@v5
+        with: { node-version: 26 }
+      - run: scripts/check app
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --features duma/custom-protocol ${{ matrix.target }} -- -D warnings
+      - name: test build
+        run: cargo test --workspace --features duma/custom-protocol --no-run
+      - name: test run
+        run: cargo test --workspace --features duma/custom-protocol
+      - name: smoke
+        timeout-minutes: 10
+        run: scripts/check smoke
+  universal:
+    name: universal on Intel
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+        with: { rust-targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - name: tauri build
+        working-directory: app
+        run: pnpm tauri build --ci --bundles app,dmg --target universal-apple-darwin --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - run: bash .github/verify-mac.sh "$(find target -name Duma.app -path '*bundle/macos*' | head -1)"
