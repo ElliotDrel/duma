@@ -1,4 +1,4 @@
-# Temporary: measures Intel Mac runners. Never merged. No signing secrets, nothing published.
+# Temporary: same-machine A/B comparisons. Never merged.
 name: Lab
 on:
   push:
@@ -9,46 +9,47 @@ defaults:
   run:
     shell: bash
 jobs:
-  intel:
-    name: check ${{ matrix.os }} ${{ matrix.v }}
+  ab:
+    name: same-machine ${{ matrix.p }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-26-intel, v: native }
-          - { os: macos-26-intel, v: lint-arm64, target: "--target aarch64-apple-darwin" }
-    runs-on: ${{ matrix.os }}
+        p: [release, dev]
+    runs-on: windows-latest
     env:
+      CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install && rustup target add aarch64-apple-darwin && sysctl -n machdep.cpu.brand_string hw.ncpu
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: "lab-intel-${{ matrix.v }}" }
-      - uses: pnpm/action-setup@v5
-        with: { package_json_file: app/package.json }
-      - uses: actions/setup-node@v5
-        with: { node-version: 26 }
-      - run: scripts/check app
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --features duma/custom-protocol ${{ matrix.target }} -- -D warnings
-      - name: test build
-        run: cargo test --workspace --features duma/custom-protocol --no-run
-      - name: test run
-        run: cargo test --workspace --features duma/custom-protocol
-      - name: smoke
-        timeout-minutes: 10
-        run: scripts/check smoke
-  universal:
-    name: universal on Intel
-    runs-on: macos-26-intel
+      M: app/src-tauri/Cargo.toml
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup
-        with: { rust-targets: "aarch64-apple-darwin x86_64-apple-darwin" }
-      - run: pnpm install --frozen-lockfile
-        working-directory: app
-      - name: tauri build
-        working-directory: app
-        run: pnpm tauri build --ci --bundles app,dmg --target universal-apple-darwin --config '{"bundle":{"createUpdaterArtifacts":false}}'
-      - run: bash .github/verify-mac.sh "$(find target -name Duma.app -path '*bundle/macos*' | head -1)"
+      - run: scripts/check app
+      - name: warm dependencies
+        run: |
+          F="--features duma/custom-protocol"
+          if [ ${{ matrix.p }} = release ]; then cargo build --release --bin duma $F; else cargo test --workspace --no-run $F; fi
+      - name: alternate old and new crate types
+        run: |
+          F="--features duma/custom-protocol"
+          cp $M new.toml; perl -0pe 's/name = "duma_app"\n/name = "duma_app"\ncrate-type = ["staticlib", "cdylib", "rlib"]\n/' $M > old.toml; grep crate-type old.toml
+          for i in 1 2 3; do for v in old new; do
+            cp $v.toml $M; touch app/src-tauri/src/lib.rs app/src-tauri/src/main.rs; s=$(date +%s)
+            if [ ${{ matrix.p }} = release ]; then cargo build -q --release --bin duma $F; else cargo test -q --workspace --no-run $F; fi
+            echo "RESULT ${{ matrix.p }} $v round $i: $(( $(date +%s) - s ))s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done; done
+  debuginfo:
+    name: same-machine debug info
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: scripts/check app && cargo fetch --locked
+      - name: cold test build with and without debug info
+        run: |
+          for d in 2 0 2 0; do
+            rm -rf target; s=$(date +%s)
+            CARGO_PROFILE_DEV_DEBUG=$d cargo test -q --workspace --no-run --features duma/custom-protocol
+            echo "RESULT debug=$d cold test build: $(( $(date +%s) - s ))s, target $(du -sm target | cut -f1) MB" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
