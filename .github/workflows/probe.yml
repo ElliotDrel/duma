@@ -1,0 +1,17 @@
+# Temporary: how long each Mac label waits for a runner. Never merged.
+name: Mac runner probe
+on:
+  push:
+    branches: [t3/theo-ci-speed-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: sysctl -n machdep.cpu.brand_string hw.ncpu; sw_vers -productVersion
