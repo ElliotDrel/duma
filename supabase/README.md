@@ -13,13 +13,13 @@ retain their summaries. Signed-in users can read only their own traces.
 Pushing desktop changes to `main` does not deploy these functions.
 
 `polish` saves the input and exact Responses request while it calls OpenAI
-with `store: true`, so the write adds no wait. It returns nothing if another user owns
-the run ID. The final write records the run summary and every attempt
+with `store: true`, so the write adds no wait. The database refuses to change a run
+another user owns. The final write records the run summary and every attempt
 in `openai_calls`, including timing, status, request and response IDs and the complete successful
 response with usage. Errors keep structured codes instead of messages that can
 echo credentials. That write starts once the text is ready, as a
 [background task](https://supabase.com/docs/guides/functions/background-tasks), and
-always lands after the first write. The function retries a failed final write once with
+after the first write settles. The function retries a failed final write once with
 the same call ID. A persistent outage can leave the initial request without
 a result, or no record at all. The desktop still gets its text.
 
@@ -34,11 +34,12 @@ the desktop in the same response. The final write is not timed, because nobody w
 it. There is no additional analytics request.
 
 Both functions [verify the user JWT](https://supabase.com/docs/guides/auth/jwts) against
-the project's public signing keys, which the runtime injects as `SUPABASE_JWKS`. No request
-to Supabase Auth is needed. A signed-out session's token works until it expires, up to an
-hour, as it already does for reading `runs`. If a key isn't in that set, for example after a
-rotation, the function reads the project's published set. This happens in the handler so a
-failed check returns Duma's JSON error. Only database writes use the
+the project's public signing keys, which the runtime injects as `SUPABASE_JWKS`. That
+normally takes no request. If a key isn't in that set, for example after a rotation, the
+function fetches the project's published set from Supabase Auth. A project whose current
+key is a legacy HS256 secret would reject every login, so check that before deploying. A
+signed-out session's token works until it expires, up to an hour, as it already does for
+reading `runs`. This happens in the handler so a failed check returns Duma's JSON error. Only database writes use the
 [default secret key](https://supabase.com/docs/guides/functions/secrets).
 
 ## Offline checks

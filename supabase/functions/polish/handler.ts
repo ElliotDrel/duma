@@ -79,10 +79,13 @@ export async function polish(request: Request, ctx: Context) {
   const parseMs = since(parseStarted);
   const started = performance.now();
   // Record the request while the model works. This serializes the call before any
-  // attempt is added to it.
-  let initialDbMs = 0;
-  const refused = save(ctx, call, run).then(() => null, failure)
-    .finally(() => initialDbMs = since(started));
+  // attempt is added to it. The text never waits for the write to settle.
+  const first: { ms?: number; error?: Failure } = {};
+  const recorded = save(ctx, call, run)
+    .catch((cause) => {
+      first.error = failure(cause);
+    })
+    .finally(() => first.ms = since(started));
   let output = null;
   let error = null;
   try {
@@ -96,29 +99,31 @@ export async function polish(request: Request, ctx: Context) {
     error = failure(cause);
   }
   const providerMs = since(started);
-  // Another user owns this run. Any other failed write must not cost the user text
-  // that is already here: the final record below carries the same request.
-  const refusal = await refused;
-  if (refusal?.code === "bad_request") throw refusal;
+  // Another user owns this run, and the database refuses to change it. Any other failed
+  // write must not cost the user text that is already here: the final record below
+  // carries the same request.
+  if (first.error?.code === "bad_request") throw first.error;
   const server_timings: Record<string, number> = {
     auth_ms: ctx.authMs,
     parse_ms: parseMs,
-    initial_db_ms: initialDbMs,
     provider_ms: providerMs,
   };
+  if (first.ms !== undefined) server_timings.initial_db_ms = first.ms;
   call.attempts.forEach((attempt, index) => {
     server_timings[`provider_attempt_${index + 1}_ms`] = attempt
       .elapsed_ms as number;
   });
-  // The first write has settled, so this one always lands last. It never delays the
-  // text, replaces the real error or fails the request.
-  ctx.defer(finish(ctx, call, {
-    ...run,
-    result: output,
-    model_name: model,
-    error_code: error?.code ?? null,
-    stages: { ...timings, polish_ms: providerMs, server_timings },
-  }));
+  // Sent only after the first write settles, so the result replaces the request. It
+  // never delays the text, replaces the real error or fails the request.
+  ctx.defer(recorded.then(() =>
+    finish(ctx, call, {
+      ...run,
+      result: output,
+      model_name: model,
+      error_code: error?.code ?? null,
+      stages: { ...timings, polish_ms: providerMs, server_timings },
+    })
+  ));
   if (error) throw error;
   const total_ms = since(ctx.started);
   return {

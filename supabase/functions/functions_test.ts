@@ -354,7 +354,7 @@ Deno.test("validate before writing and count Unicode characters at both limits",
   expectError(await invoke(token, { body: {} }), 400, "bad_request");
 });
 
-Deno.test("another user's run is never overwritten or answered", async () => {
+Deno.test("another user's run is never overwritten", async () => {
   const result = await invoke(polish, {
     body: { ...run, user_id: "other" },
     begin: () => Response.json(false),
@@ -387,27 +387,19 @@ Deno.test("a failed database write never costs the user their text", async () =>
   expectError(both, 502, "upstream");
 });
 
-Deno.test("the model starts before the first write ends and the text leaves before the last", async () => {
+Deno.test("the text never waits for either database write, and they stay in order", async () => {
   const order: string[] = [];
-  let asked = () => {};
-  const model = new Promise<void>((resolve) => asked = resolve);
   let answered = () => {};
   const response = new Promise<void>((resolve) => answered = resolve);
   const original = globalThis.fetch;
   globalThis.fetch = async (input) => {
     if (!String(input).endsWith("/rpc/save_openai_call")) {
       order.push("model");
-      asked();
       return Response.json(success);
     }
-    // Each write only finishes once the step it used to block has happened.
-    if (!order.includes("first write")) {
-      await model;
-      order.push("first write");
-    } else {
-      await response;
-      order.push("last write");
-    }
+    // No write finishes until the text has been returned.
+    await response;
+    order.push(order.includes("first write") ? "last write" : "first write");
     return Response.json(true);
   };
   try {
@@ -429,7 +421,7 @@ Deno.test("the model starts before the first write ends and the text leaves befo
   } finally {
     globalThis.fetch = original;
   }
-  assert.deepEqual(order, ["model", "first write", "text", "last write"]);
+  assert.deepEqual(order, ["model", "text", "first write", "last write"]);
 });
 
 Deno.test("a response that arrived is never sent to OpenAI twice", async () => {
@@ -458,15 +450,22 @@ for (const action of [token, polish]) {
         await login({ claims: { role: "anon" } }),
         await login({ claims: { is_anonymous: true } }),
         await login({ claims: { sub: undefined } }),
-        // Signed by a key Supabase never published, under a known and an unknown name.
+        // A forged signature under the name of a real key.
         await login({ key: rotated }),
-        await login({ key: rotated, kid: "forged" }),
       ]
     ) {
       const result = await invoke(action, { auth });
       expectError(result, 401, "unauthorized");
-      assert.ok(result.calls.every(({ url }) => url.endsWith("/jwks.json")));
+      assert.equal(result.calls.length, 0);
     }
+    // Only an unknown key name is worth asking Supabase about.
+    const unknown = await invoke(action, {
+      auth: await login({ key: rotated, kid: "forged" }),
+    });
+    expectError(unknown, 401, "unauthorized");
+    assert.deepEqual(unknown.calls.map(({ url }) => url), [
+      "https://project.invalid/auth/v1/.well-known/jwks.json",
+    ]);
     expectError(await invoke(action, { method: "GET" }), 400, "bad_request");
     // A warm-up needs no login and does no work.
     const warm = await endpoint(action, () => undefined)(
