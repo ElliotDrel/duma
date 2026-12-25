@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D14 on December 25, 2026. D15 through D34 remain open. D6 and D8 still have boundaries to settle before rollout. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D19 on December 25, 2026. D20 through D34 remain open. D6 and D8 still have boundaries to settle before rollout. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -28,7 +28,7 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D6 · G4 preferred wording, G19 consent and edit signals**
 
-**Passage scope decided.** Consent controls, exclusions, retention and deletion remain open. See [following a passage](vision.md#following-a-passage). [Build #36](https://github.com/ElliotDrel/duma/issues/36)
+**Passage scope decided.** Consent controls, exclusions, retention and deletion for observed edits remain open. See [following a passage](vision.md#following-a-passage). [Build #36](https://github.com/ElliotDrel/duma/issues/36)
 
 **D7 · G5 background persistence and blocking telemetry**
 
@@ -64,23 +64,23 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D15 · G14 failed dictation and retry**
 
-When should retry reuse audio versus text? Preserve failures and avoid pasting retries into unrelated fields. [#49](https://github.com/ElliotDrel/duma/issues/49)
+**Decided.** See [retry and recovery](vision.md#retry-and-recovery). [Build #49](https://github.com/ElliotDrel/duma/issues/49)
 
 **D16 · G16 selection capture**
 
-How do we tell empty selection from failed capture and diagnose a recent miss by time? [#37](https://github.com/ElliotDrel/duma/issues/37)
+**Decided.** See [selection and diagnostics](vision.md#selection-and-diagnostics). [Build #37](https://github.com/ElliotDrel/duma/issues/37)
 
 **D17 · G17 progressive setup and History controls**
 
-Show one setup step and prioritize one History action? Keep failed-result recovery obvious. [#64](https://github.com/ElliotDrel/duma/issues/64)
+**Decided.** See [setup and History](vision.md#setup-and-history). [Build #64](https://github.com/ElliotDrel/duma/issues/64)
 
 **D18 · G18 account ownership**
 
-Who owns local data at sign-out, including standalone math and legacy records? [#62](https://github.com/ElliotDrel/duma/issues/62)
+**Decided.** See [account ownership](vision.md#account-ownership). [Build #62](https://github.com/ElliotDrel/duma/issues/62)
 
 **D19 · G20 retention and audio recovery**
 
-How long should audio remain available? Preview storage and loss of playback or retry before choosing a policy. [#51](https://github.com/ElliotDrel/duma/issues/51)
+**Decided.** See [recording retention](vision.md#recording-retention). [Build #51](https://github.com/ElliotDrel/duma/issues/51)
 
 **D20 · End-to-end speed priorities**
 
@@ -124,7 +124,7 @@ Preserve parallel dictation and spell check. Verify both completion orders, canc
 
 **D29 · Original recordings and recovery**
 
-Preserve original recordings and recovery while discussing retention. [#49](https://github.com/ElliotDrel/duma/issues/49) [#51](https://github.com/ElliotDrel/duma/issues/51)
+How should recovery work if the original device is unavailable or runs out of space? Preserve D19 local retention. [#49](https://github.com/ElliotDrel/duma/issues/49) [#51](https://github.com/ElliotDrel/duma/issues/51)
 
 **D30 · Raw and polished versions**
 

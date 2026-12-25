@@ -8,7 +8,7 @@ A model can rewrite a paragraph. Duma earns its place by knowing which paragraph
 
 - **Speed and performance first.** Optimize the whole interaction, including how soon the user can start the next thought. Protect meaning throughout. A fast edit that reverses an instruction fails.
 - **Keep the app lightweight.** Run each step where it gives the best end-to-end result. Local work is welcome when it saves time. Measure latency, memory, storage and reliability before adding another service or implementation.
-- **Sync across devices.** Keep as much permitted writing data as possible in the cloud. Make results, preferences and corrections available across devices without making insertion wait for sync. A calculation can run locally and still have a cloud record.
+- **Sync across devices.** Keep as much permitted writing data as possible in the cloud. Original dictation recordings stay on the device that captured them. Make results, preferences and corrections available across devices without making insertion wait for sync. A calculation can run locally and still have a cloud record.
 - **Learn how each person writes.** Elliot wants detailed evidence of how he speaks, develops a thought and edits it into finished writing. Compare speech with transcription, raw text with polish, and selections with spelling corrections. Evaluate candidate improvements against reviewed examples. New collection and model training require separate decisions. Keep the original recoverable. A paste, pause or later edit alone cannot establish intent or prove a send.
 - **Keep the experience coherent.** Speaking and correcting selected text are first-class ways to write. Hands-free use, overlapping actions, recovery and Math Mode are real parts of the Mac workflow.
 - **Treat implementation effort as abundant.** Replace entire systems when the result is better. Prior effort carries no weight. Compare outcomes, reliability, operating costs, migration safety and ongoing complexity. A shorter file alone proves little.
@@ -39,7 +39,7 @@ Adding “PM” may reveal a preference. Changing Tuesday to Wednesday may refle
 
 ## Sync priorities
 
-Use one background sync path. Queue dictionary and preference edits immediately and the latest result immediately after insertion. Batch permitted History, diagnostics, feedback and evaluation data. Fetch on demand. Preserve pending work through interruptions without repeating model calls. Add live connections only if measured delays justify them.
+Use one background sync path. Queue dictionary and preference edits immediately and the latest result immediately after insertion. Batch permitted History, diagnostics, feedback and evaluation data. Exclude audio from every sync path. Fetch on demand. Preserve pending work through interruptions without repeating model calls. Add live connections only if measured delays justify them.
 
 ## Who comes first
 
@@ -96,9 +96,35 @@ Save a rating immediately against the exact result and version, even when action
 
 Link permitted evidence to the result. Review both successes and failures for the evaluation set. A downvote flags a case for review. A later edit alone cannot establish a mistake. Neither triggers automatic training.
 
+## Retry and recovery
+
+Resume at the failed step. Reuse a local recording for transcription, the original transcript for polish, a saved selection for spell check or the prepared result for manual insertion. Retry transient failures automatically only when there is no risk of duplicate actions or unintended charges. Never automatically retry an uncertain paste.
+
+Explicit historical retries use the latest available model, dictionary and preferences. Preserve the original settings and source. Show the alternative in History without touching the current field.
+
+## Selection and diagnostics
+
+Read selections through native accessibility APIs first. Use a safe clipboard fallback when necessary and preserve focus and clipboard contents. Add editor-specific handling for demonstrated gaps. Distinguish an empty selection from a failed read or a changed target. A local time and run ID should be enough to trace each attempt, including partial failures, without capturing unrelated text.
+
+## Setup and History
+
+Show the next required setup step and skip completed ones. Prioritize the result, copy, feedback and diff on success. On failure, put recovery first. Reveal versions, retry options and technical details on demand. Keep shortcuts and future voice commands available without a second interface.
+
+## Account ownership
+
+The account owns the writing history, recordings, dictionary, learned preferences, feedback and evaluation examples. Sync permitted non-audio data. Keep microphone choice and OS permissions device-specific and allow device overrides for shortcuts.
+
+Sign-out must immediately block access to that account's records and pending operations while preserving local work for its return. Never assign signed-out math or legacy records to the next person who signs in. Reassignment requires an explicit migration decision. The [current build](guide.md#history-and-recovery) still shares local History within an OS account.
+
+## Recording retention
+
+Keep every permitted dictation recording permanently on the device that captured it, including failed and cancelled attempts. No cloud audio backup, cross-device audio sync, automatic expiry or eviction. Preserve the original through sign-out, updates and text sync. A cancelled recording remains ineligible for automatic retry and Paste last.
+
+Playback and full audio retry require the original device. Live transcription and explicit audio retries still send audio to the hosted transcription service for processing. Keeping a recording grants no permission to train on it.
+
 ## What is still open
 
-Consent controls, exclusion rules, retention and deletion, audio sync and reliable evidence of a final send remain open. This direction does not authorize new monitoring, uploads, training or sending messages.
+Consent controls, exclusion rules and retention for observing edits remain open, as does reliable evidence of a final send. This direction does not authorize new monitoring, uploads, training or sending messages.
 
 Today Duma uses hosted AI and local arithmetic. Full cross-device sync remains a goal. Elliot confirmed daily Mac use in the [reliability handoff](https://github.com/ElliotDrel/duma/issues/54). Public release is a separate decision.
 
