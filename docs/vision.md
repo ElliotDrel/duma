@@ -15,6 +15,8 @@ A model can rewrite a paragraph. Duma earns its place by knowing which paragraph
 
 ## Automatic polish
 
+Always request polish for valid, uncancelled dictation, even a single word. Improve speed by removing waits in the polish path. Skipping polish is a future decision. An unchanged answer is fine. If polish fails, times out or changes meaning, keep a safe fallback, identify what was used and never overwrite it with a late response.
+
 Start with natural cleanup. Remove filler and false starts, fix punctuation and honor clear self-corrections. As Duma learns the writer's preferences, adapt phrasing, rhythm and tone. **Never change the writer's intent.** What the writer means now takes precedence over their usual style.
 
 For example, "Um, we should probably remove it" can become "We should probably remove it." Even for a direct writer, "Let's delete it" turns a suggestion into a decision. When in doubt, keep the original wording. A deliberate change of meaning comes from the writer through a correction or an explicit edit request.
@@ -74,7 +76,25 @@ For example, select a typed email and say "Make this more direct." Then say "Mov
 
 Directed voice edits are a [product goal](https://github.com/ElliotDrel/duma/issues/5). Today, simpler paths already work. A selection can go straight to math. A spell check can leave correct text untouched. An explicit retry can stop at History. The user can start speaking again while an earlier result finishes.
 
-Each piece of writing raises six questions. What was supplied? What changed and why? What text was prepared? What actually reached the destination? Which version did the user prefer? What failed? Unknown answers stay unknown. A shared record is one proposal for answering these questions. The schema and placement of individual steps remain open.
+## Reversible writing history
+
+Keep one writing record from input through each transformation. Distinguish what was prepared, what reached the destination and what the writer chose. Unknown outcomes stay unknown. Make every transformation individually reversible in History, including polish, formatting, dictionary replacements and math. Preserve the original and unrelated changes. Restoring a saved version requires no model call and leaves other apps untouched.
+
+**Paste last** uses the chosen version of the latest eligible completed result. Prioritize manual recovery immediately after a failed insertion where permitted. **Paste last raw dictation** skips later spelling checks. Cancelled runs are ineligible. Retries are linked alternatives until chosen. Preserve these rules across restarts and synced devices.
+
+## Writing checks
+
+Require component tests and isolated end-to-end replay before merging changes to the writing experience. Prove replay catches a deliberately wrong insertion. Use synthetic inputs and controlled responses in CI. Verify native changes in real editors, evaluate quality changes on reviewed cases and rehearse installation and upgrade before release.
+
+## Stable updates
+
+On first install, guide the writer through sign-in, necessary permissions and the first writing action. Download and verify approved stable updates automatically. Install when idle, preserve permissions and work, recover safely from failures and make release notes available. Ask before new permissions, expanded collection or irreversible migrations. Keep development builds separate.
+
+## Feedback and corrections
+
+Save a rating immediately against the exact result and version, even when actions overlap. After a thumbs-down, offer an optional dictated correction or explanation. Start recording only on request. Keep the pill visible on hover and show the matching diff on click.
+
+Link permitted evidence to the result. Review both successes and failures for the evaluation set. A downvote flags a case for review. A later edit alone cannot establish a mistake. Neither triggers automatic training.
 
 ## What is still open
 

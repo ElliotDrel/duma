@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 through D3 were decided on December 23, 2026. D4 through D9 were decided on December 25, 2026. D10 through D34 remain open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D14 on December 25, 2026. D15 through D34 remain open. D6 and D8 still have boundaries to settle before rollout. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -28,7 +28,7 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D6 · G4 preferred wording, G19 consent and edit signals**
 
-**Decided.** See [following a passage](vision.md#following-a-passage). [Build #36](https://github.com/ElliotDrel/duma/issues/36)
+**Passage scope decided.** Consent controls, exclusions, retention and deletion remain open. See [following a passage](vision.md#following-a-passage). [Build #36](https://github.com/ElliotDrel/duma/issues/36)
 
 **D7 · G5 background persistence and blocking telemetry**
 
@@ -36,7 +36,7 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D8 · G6 public installation, G15 updates**
 
-**Decided.** See [who comes first](vision.md#who-comes-first). [Build #70](https://github.com/ElliotDrel/duma/issues/70)
+**Audience decided.** Public availability and launch timing require a separate decision. See D13 for updates and [who comes first](vision.md#who-comes-first). [Build #70](https://github.com/ElliotDrel/duma/issues/70)
 
 **D9 · G7 delivery proof and G13 actual T3 verification**
 
@@ -44,23 +44,23 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D10 · G8 fallback and short dictations**
 
-How should short input avoid wasted waiting? Compare bypass, faster cleanup and fallback quality. [#61](https://github.com/ElliotDrel/duma/issues/61)
+**Decided.** See [automatic polish](vision.md#automatic-polish). [Build #61](https://github.com/ElliotDrel/duma/issues/61)
 
 **D11 · G9 recovery, G21 shared transformation model**
 
-How should prepared, delivered and preferred text relate across transforms, cancellation, retry and devices? Consider one recovery rule and reversible math. [#63](https://github.com/ElliotDrel/duma/issues/63) [#7](https://github.com/ElliotDrel/duma/issues/7)
+**Decided.** See [reversible writing history](vision.md#reversible-writing-history). [Build #63](https://github.com/ElliotDrel/duma/issues/63)
 
 **D12 · G10 behavioral replay and CI**
 
-Which disposable end-to-end checks must pass before merge? Include a deliberate bad insertion. [#65](https://github.com/ElliotDrel/duma/issues/65) [PR #56](https://github.com/ElliotDrel/duma/pull/56)
+**Decided.** See [writing checks](vision.md#writing-checks). [Build #65](https://github.com/ElliotDrel/duma/issues/65)
 
 **D13 · G11 clean install and signing**
 
-What proves a clean first install and quiet upgrade? Verify microphone, Accessibility, Keychain and signing continuity. [#40](https://github.com/ElliotDrel/duma/issues/40)
+**Decided.** See [stable updates](vision.md#stable-updates). [Build #40](https://github.com/ElliotDrel/duma/issues/40)
 
 **D14 · G12 feedback to evaluation**
 
-Which feedback creates a regression case? Consider hover, overlapping results, diff access and version labels. [#11](https://github.com/ElliotDrel/duma/issues/11) [#35](https://github.com/ElliotDrel/duma/issues/35) [#46](https://github.com/ElliotDrel/duma/issues/46) [#47](https://github.com/ElliotDrel/duma/issues/47) [#50](https://github.com/ElliotDrel/duma/issues/50)
+**Decided.** See [feedback and corrections](vision.md#feedback-and-corrections). [Build #50](https://github.com/ElliotDrel/duma/issues/50)
 
 **D15 · G14 failed dictation and retry**
 
@@ -136,7 +136,7 @@ Preserve readable diffs and feedback, including unsaved notes and overlapping re
 
 **D32 · Deterministic Math Mode**
 
-Preserve deterministic math last, independent switches and standalone spelling neutrality. Discuss reversible answers. [#63](https://github.com/ElliotDrel/duma/issues/63)
+Preserve deterministic math last, independent switches and standalone spelling neutrality. Verify reversal restores the original equation under D11. [#63](https://github.com/ElliotDrel/duma/issues/63)
 
 **D33 · Cross-platform architecture**
 
