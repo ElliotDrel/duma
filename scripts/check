@@ -23,6 +23,10 @@ USAGE
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$root"
 
+# Every cargo step builds the app as it ships, with its pages embedded. Identical flags also let
+# the smoke build reuse what the tests compiled; `-p duma` or other features would rebuild Tauri.
+shipped=(--workspace --features duma/custom-protocol)
+
 step() { printf '\n==> %s\n' "$*"; }
 
 app() {
@@ -36,9 +40,9 @@ rust() {
   step "rust: fmt"
   cargo fmt --all --check
   step "rust: clippy"
-  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy "${shipped[@]}" --all-targets -- -D warnings
   step "rust: test"
-  cargo test --workspace
+  cargo test "${shipped[@]}"
 }
 
 functions() {
@@ -52,7 +56,7 @@ functions() {
 smoke() {
   [ -f app/dist/index.html ] || app
   step "smoke: build and --startup-smoke"
-  cargo build -p duma --features custom-protocol
+  cargo build "${shipped[@]}"
   local data status=0
   data=$(mktemp -d)
   DUMA_DATA_DIR="$data" ./target/debug/duma --startup-smoke || status=$?
