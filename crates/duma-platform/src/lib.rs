@@ -98,6 +98,21 @@ pub fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Terminals send Copy to the running process as an interrupt and their text views aren't
+/// the shell's input, so Duma neither copies from them nor sets their text directly.
+pub fn is_terminal(app: &AppContext) -> bool {
+    const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
+    [app.app_name.as_deref(), app.app_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|name| {
+            let name = name.to_lowercase();
+            TERMINALS
+                .split_whitespace()
+                .any(|terminal| name.contains(terminal))
+        })
+}
+
 fn save_clipboard() -> Result<ClipboardSnapshot> {
     capture_clipboard(ClipboardSnapshot::capture)
 }

@@ -1,20 +1,6 @@
 //! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context,
 //! UTF-16 conversions.
 
-/// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
-pub(crate) fn is_terminal(app: &duma_platform::AppContext) -> bool {
-    const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
-    [app.app_name.as_deref(), app.app_id.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|name| {
-            let name = name.to_lowercase();
-            TERMINALS
-                .split_whitespace()
-                .any(|terminal| name.contains(terminal))
-        })
-}
-
 /// Removes only the exact framing added by the spell-check prompt.
 pub(crate) fn strip_wrapping(output: &str) -> String {
     let framed = output.trim();

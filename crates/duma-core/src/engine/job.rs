@@ -95,7 +95,7 @@ fn read_selection(
     // Some editors expose a selected space through Accessibility for a real selection.
     // Avoid Copy at a known empty caret: editors can copy the entire line.
     } else if focus.state.selection.is_some_and(|(_, len)| len > 0)
-        && !text::is_terminal(&focus.app)
+        && !duma_platform::is_terminal(&focus.app)
     {
         let copied = desktop
             .copy_selection(&focus)
