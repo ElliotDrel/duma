@@ -89,6 +89,9 @@ jobs:
     needs: [functions, check, package-mac]
     runs-on: ubuntu-latest
     steps:
-      - name: A job failed or was cancelled
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+      # List what may pass. A job that never got a runner reports neither failure nor cancelled.
+      - name: A required job did not succeed
+        if: needs.functions.result != 'success' || needs.check.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.package-mac.result)
+        run: |
+          echo '${{ toJSON(needs.*.result) }}'
+          exit 1
