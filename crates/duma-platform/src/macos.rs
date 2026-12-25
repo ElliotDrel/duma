@@ -208,12 +208,15 @@ impl Element {
             .zip(usize::try_from(range.length).ok()))
     }
 
+    /// Returns false only if the app rejected the value. An app that times out may still
+    /// have applied it.
     fn set(&self, attribute: &str, value: &impl TCFType) -> bool {
         let name = CFString::new(attribute);
         // SAFETY: self owns the target and both borrowed CF values live through the call.
-        (unsafe {
+        let error = unsafe {
             AXUIElementSetAttributeValue(self.0, name.as_concrete_TypeRef(), value.as_CFTypeRef())
-        }) == kAXErrorSuccess
+        };
+        error == kAXErrorSuccess || error == kAXErrorCannotComplete
     }
 }
 
