@@ -244,6 +244,12 @@ fn unsaved_feedback() -> bool {
         .any(|state| state.load(Ordering::SeqCst) != SAVED)
 }
 
+// A new document has a new JS draft registry. Hiding a window or unmounting
+// a History row does not reload the document, so those drafts still count.
+fn clear_feedback_session(label: &str) {
+    pending_for(label).store(SAVED, Ordering::SeqCst);
+}
+
 #[test]
 fn hidden_drafts_block_an_update_without_prompting_an_unmounted_editor() {
     for label in ["main", "overlay"] {
@@ -257,6 +263,12 @@ fn hidden_drafts_block_an_update_without_prompting_an_unmounted_editor() {
         draft.store(SAVED, Ordering::SeqCst);
         assert!(!unsaved_feedback(), "saved");
     }
+    MAIN_PENDING.store(HIDDEN_DRAFT, Ordering::SeqCst);
+    OVERLAY_PENDING.store(EDITING, Ordering::SeqCst);
+    clear_feedback_session("main");
+    assert_eq!(pending_feedback(), Some("overlay"));
+    clear_feedback_session("overlay");
+    assert!(!unsaved_feedback(), "both documents reloaded");
 }
 
 fn prompt_feedback(app: &AppHandle, label: &str) {
@@ -438,15 +450,34 @@ fn show_main(app: &AppHandle) {
     open_page(app, "history");
 }
 
-fn open_page(app: &AppHandle, page: &str) {
-    if let Some(window) = app.get_webview_window("main") {
+// Acquire the shared guard on the UI thread, where the show actually runs.
+// A queued tray click or overlay callback cannot reopen a hidden window after
+// the updater takes its exclusive reservation.
+fn show_if_running(app: &AppHandle, show: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(engine) = handle.try_state::<Engine>() else {
+            return;
+        };
+        let Ok(_activity) = engine.settings_activity() else {
+            return;
+        };
+        show(&handle);
+    });
+}
+
+fn open_page(app: &AppHandle, page: &'static str) {
+    show_if_running(app, move |app| {
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
         let _ = window.emit("duma://page", page);
         #[cfg(target_os = "macos")]
         let _ = app.show();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-    }
+    });
 }
 
 fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -492,7 +523,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         if startup == Startup::Normal {
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
-                    pending_for(label).store(SAVED, Ordering::SeqCst);
+                    clear_feedback_session(label);
                 }
                 overlay::on_event(&ui_handle, &UiEvent::Idle);
                 overlay::close(&ui_handle);
@@ -649,6 +680,14 @@ pub fn run() -> tauri::Result<()> {
                 }
             }
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                clear_feedback_session(webview.label());
+                if webview.label() == "overlay" && overlay::editing() {
+                    overlay::close(webview.app_handle());
+                }
+            }
         })
         .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![

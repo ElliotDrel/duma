@@ -1888,18 +1888,35 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
 fn restart_waits_for_history_writes_and_their_data_survives_a_failed_install() {
     let rig = Rig::new();
     let engine = &rig.engine;
-    engine
-        .with_profile(|paths| {
-            assert!(
-                engine.activity.try_write().is_err(),
-                "writing a feedback draft"
-            );
-            std::fs::write(paths.root.join("draft"), "saved")?;
-            Ok(())
-        })
-        .unwrap();
-    let reservation = rig.reserve_restart().unwrap();
-    drop(reservation);
+    std::thread::scope(|scope| {
+        let (started, writing) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        scope.spawn(move || {
+            engine
+                .with_profile(|paths| {
+                    let draft = paths.root.join("draft");
+                    std::fs::write(&draft, "pending")?;
+                    started.send(()).unwrap();
+                    finish.recv_timeout(Duration::from_secs(5)).unwrap();
+                    std::fs::write(&draft, "saved")?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(rig.reserve_restart().is_none(), "active feedback write");
+        release.send(()).unwrap();
+    });
+
+    let install = || -> std::io::Result<()> {
+        let _reservation = rig.reserve_restart().unwrap();
+        assert!(engine.with_profile(|_| Ok(())).is_err());
+        Err(std::io::ErrorKind::Interrupted.into())
+    };
+    assert_eq!(
+        install().unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
     let draft = engine
         .with_profile(|paths| Ok(std::fs::read_to_string(paths.root.join("draft"))?))
         .unwrap();

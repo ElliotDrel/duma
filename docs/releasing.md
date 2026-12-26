@@ -38,7 +38,25 @@ Keep [backend changes](../supabase/README.md) additive and compatible with insta
 
 Use an authorized isolated Mac profile and two approved builds from the same signing identity. Require consent in the app before using new permissions, expanding collection or applying an irreversible migration. If a change cannot wait for consent, keep it off the automatic update feed. Publishing a version never grants consent for a writer.
 
-1. On both bundles run `codesign --verify --strict "$app"` and compare `codesign -d -r- "$app" 2>&1`, entitlements, identifier and certificate. A matching leaf certificate alone did not prevent a [previous Keychain prompt](https://github.com/ElliotDrel/duma/issues/40).
+1. Put the two approved bundles in `before/Duma.app` and `after/Duma.app` in a disposable directory. From that directory run the [Mac bundle checks](../.github/verify-mac.sh) below. Compare the identifiers and designated requirements in the output. Stop on any mismatch, entitlement change or verification failure. A matching leaf certificate alone did not prevent a [previous Keychain prompt](https://github.com/ElliotDrel/duma/issues/40).
+
+   ```bash
+   (
+     set -eu
+     checks=$(mktemp -d "$PWD/checks.XXXXXXXX")
+     for build in before after; do
+       app="$PWD/$build/Duma.app"
+       codesign --verify --strict "$app"
+       codesign -d -r- --verbose=2 "$app" 2>&1
+       codesign -d --extract-certificates="$checks/$build" "$app"
+       codesign -d --entitlements - --xml "$app" > "$checks/$build.plist"
+       test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$checks/$build.plist")" = true
+     done
+     cmp "$checks/before0" "$checks/after0"
+     diff -u "$checks/before.plist" "$checks/after.plist"
+   )
+   ```
+
 2. Start with an empty profile. Verify sign-in, microphone and Accessibility access, then dictate and check a selection. Record the version and the `credential_read.elapsed_ms` device event separately from `engine_started`. The timing covers startup credential retrieval, including the local sign-out check. Never copy credentials into evidence.
 3. Exercise offline, missing-manifest, bad-signature and interrupted-download cases against a disposable feed. Inspect `update_failed.stage` and `error` under `device-logs/`. Keep writing. Interrupt the installer in the disposable profile, verify the installed path and launch the surviving signed bundle. If automatic restoration failed, preserve `previous_app` and seek approval before restoring it. Never reset the profile.
-4. With a valid update waiting, verify no restart during capture, pending insertion, sign-in, a Settings edit or unsaved feedback in either window. Finish the work. After restart verify the new version, login, permissions, shortcuts, recordings, preferences, feedback and History. Repeat dictation and spell check. Open **Release notes** from Settings.
+4. With a valid update waiting, verify no restart during capture, pending insertion, sign-in, a Settings edit or unsaved feedback in either window. Verify a minimized window still defers installation. Save or discard feedback, finish the work and close the main window. Let the floating pill hide. After ten idle seconds, confirm installation starts with both windows still created but hidden. A reopen request during installation must leave them hidden. After restart verify the new version, login, permissions, shortcuts, recordings, preferences, feedback and History. Repeat dictation and spell check. Open **Release notes** from Settings.

@@ -50,7 +50,20 @@ fn failure(stage: &str, error: &Error) -> Value {
         Error::Reqwest(e) if e.is_timeout() => "timeout",
         Error::Reqwest(e) if e.is_decode() => "invalid_response",
         Error::Reqwest(_) | Error::Network(_) => "network",
-        Error::Serialization(_) | Error::Semver(_) => "invalid_manifest",
+        Error::Serialization(_) | Error::Semver(_) | Error::UrlParse(_) => "invalid_manifest",
+        Error::InvalidUpdaterFormat | Error::BinaryNotFoundInArchive => "invalid_package",
+        #[cfg(windows)]
+        Error::Extract(_) => "archive_extract",
+        Error::TempDirNotFound | Error::TempDirNotOnSameMountPoint => "staging_directory",
+        Error::FailedToDetermineExtractPath => "install_path",
+        Error::AuthenticationFailed => "authorization",
+        Error::Io(e) => match e.kind() {
+            std::io::ErrorKind::StorageFull => "storage_full",
+            std::io::ErrorKind::PermissionDenied => "permission_denied",
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => "invalid_data",
+            std::io::ErrorKind::Interrupted => "interrupted",
+            _ => "io",
+        },
         Error::Base64(_) | Error::Minisign(_) | Error::SignatureUtf8(_) => "invalid_signature",
         Error::SignedVersionMismatch { .. } | Error::MissingSignedVersion => "invalid_version",
         Error::PreviousAppNotRestored(path) => {
@@ -73,12 +86,12 @@ fn stable_package(version: &str, url: &str) -> bool {
 }
 
 fn reserve_if_idle<G>(
-    mut editing: impl FnMut() -> tauri::Result<bool>,
+    mut busy: impl FnMut() -> tauri::Result<bool>,
     reserve: impl FnOnce() -> Option<G>,
 ) -> tauri::Result<Option<G>> {
-    if !editing()?
+    if !busy()?
         && let Some(guard) = reserve()
-        && !editing()?
+        && !busy()?
     {
         return Ok(Some(guard));
     }
@@ -114,15 +127,27 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Value> {
     let main = app
         .get_webview_window("main")
         .ok_or_else(|| json!({"stage":"idle","error":"no_window"}))?;
+    let overlay = app.get_webview_window("overlay");
+    // Visible or minimized windows can regain focus without a tray callback.
+    // Hidden windows can reopen only through show_if_running.
+    let busy = || {
+        if main.is_visible()?
+            || main.is_minimized()?
+            || super::overlay::editing()
+            || super::unsaved_feedback()
+        {
+            return Ok(true);
+        }
+        overlay
+            .as_ref()
+            .map_or(Ok(false), tauri::WebviewWindow::is_visible)
+    };
     let _restart = loop {
         if Instant::now() >= next_check {
             return Ok(());
         }
-        let reservation = reserve_if_idle(
-            || Ok(main.is_focused()? || super::overlay::editing() || super::unsaved_feedback()),
-            || engine.try_reserve_restart(QUIET_PERIOD),
-        )
-        .map_err(|_| json!({"stage":"idle","error":"window_state"}))?;
+        let reservation = reserve_if_idle(busy, || engine.try_reserve_restart(QUIET_PERIOD))
+            .map_err(|_| json!({"stage":"idle","error":"window_state"}))?;
         if let Some(guard) = reservation {
             break guard;
         }
@@ -142,15 +167,20 @@ mod tests {
 
     #[test]
     fn idle_check_yields_even_to_edits_started_during_reservation() {
-        let lock = std::sync::Mutex::new(());
+        let lock = std::sync::RwLock::new(());
         for (before, after) in [(true, false), (false, true), (false, false)] {
             let mut checks = [before, after].into_iter();
             let guard =
-                reserve_if_idle(|| Ok(checks.next().unwrap()), || lock.try_lock().ok()).unwrap();
+                reserve_if_idle(|| Ok(checks.next().unwrap()), || lock.try_write().ok()).unwrap();
             assert_eq!(guard.is_some(), !before && !after);
+            assert_eq!(
+                lock.try_read().is_err(),
+                guard.is_some(),
+                "reopen during install"
+            );
             drop(guard);
             assert!(
-                lock.try_lock().is_ok(),
+                lock.try_read().is_ok(),
                 "deferred or failed install releases engine"
             );
         }
@@ -184,6 +214,22 @@ mod tests {
             assert_eq!(
                 failure("manifest", &error),
                 json!({"stage":"manifest","error":reason})
+            );
+        }
+        for (error, reason) in [
+            (Error::InvalidUpdaterFormat, "invalid_package"),
+            (Error::BinaryNotFoundInArchive, "invalid_package"),
+            (Error::TempDirNotOnSameMountPoint, "staging_directory"),
+            (Error::FailedToDetermineExtractPath, "install_path"),
+            (
+                Error::Io(std::io::ErrorKind::StorageFull.into()),
+                "storage_full",
+            ),
+            (Error::Io(std::io::Error::other("secret")), "io"),
+        ] {
+            assert_eq!(
+                failure("install", &error),
+                json!({"stage":"install","error":reason})
             );
         }
         let error = Error::PreviousAppNotRestored("backup".into());
