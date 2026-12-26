@@ -78,6 +78,22 @@ def metrics(rows, rates):
                 usd_per_success=dollars / successes if successes else None)
 
 
+def task_cost(tasks, rates):
+    successes = missing = 0
+    dollars = 0
+    for stages in tasks.values():
+        delivered = [result for stage, _, result in stages if stage == "delivered"]
+        if len(delivered) != 1:
+            raise ValueError("each linked task needs exactly one delivered result")
+        dollars += sum(cost(row["usage"], rates) for _, row, _ in stages if row is not None)
+        if any(row is None for _, row, _ in stages):
+            missing += 1
+        elif delivered == ["pass"]:
+            successes += 1
+    return dict(samples=len(tasks), successes=successes, missing=missing, usd=dollars,
+                usd_per_success=dollars / successes if successes and not missing else None)
+
+
 def cohort(case, previous):
     old = previous.get(case["id"])
     if old is None:
@@ -135,6 +151,7 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
 
     pairs, reviews, plan = [], [], []
     results = {}
+    tasks = [{}, {}]
     estimate = 0
     for case in cases:
         group = cohort(case, prior)
@@ -149,6 +166,9 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
                 text = row["text"] if row else None
                 result = score(case, text)
                 stage_rows[i].append((row, result))
+                if "task" in case:
+                    stages = tasks[i].setdefault((case["task"], repeat), [])
+                    stages.append((case["stage"], row, result))
                 texts.append(text)
                 scores.append(result)
                 reason = ("new" if not ages else "forced" if force else
@@ -182,6 +202,7 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
                 removed=sorted(prior.keys() - {c["id"] for c in cases}),
                 comparison=data["pass"], models=models, pairs=pairs, **groups,
                 rates=data["rates"],
+                tasks=[task_cost(rows, rate) for rows, rate in zip(tasks, data["rates"], strict=True)],
                 metrics={stage: [metrics(rows, rate) for rows, rate in
                                  zip(by_model, data["rates"], strict=True)]
                          for stage, by_model in results.items()},

@@ -9,7 +9,7 @@ from compare import key
 def example(name, stage, source, meaning, exact, *accepted, **review):
     return dict(id=name, scenario=name, stage=stage,
                 request=dict(input=source, context="team chat", settings={"locale": "en-US"}),
-                meaning=meaning, exact=exact, accepted=accepted,
+                meaning=meaning, exact=exact, accepted=list(accepted),
                 estimate=dict(input_tokens=30, output_tokens=15,
                               audio_seconds=4 if stage == "transcription" else 0), **review)
 
@@ -41,6 +41,8 @@ def sample():
         example("heading", "delivered", "heading launch", "New Markdown workflow",
                 "level two heading", "## Launch"),
     ]
+    for case in cases[:3]:
+        case["task"] = "chat-list"
     previous = deepcopy(cases[:-1])
     previous[-1].update(accepted=["Ask Xiao."], reason="Initial spelling guess")
     models = [dict(revision=rev, prompt="Respect the task and preserve intent.",
