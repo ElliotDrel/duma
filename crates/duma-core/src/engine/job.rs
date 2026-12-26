@@ -16,7 +16,6 @@ use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
 use crate::math;
-use crate::settings::Settings;
 use crate::text;
 use crate::{backend, config, history};
 
