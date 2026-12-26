@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: true
+        description: Require Windows for a combined release and skip private packaging.
   workflow_dispatch:
 
 permissions:
@@ -30,25 +35,33 @@ jobs:
           deno-version: v2.x
       - run: scripts/check functions
 
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  check-mac:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup
       - run: scripts/check app rust
         timeout-minutes: 45
       # Its own step so a hung startup fails in minutes, not at the 45-minute cap.
-      - run: scripts/check smoke
+      - run: scripts/check smoke-built
+        timeout-minutes: 15
+
+  check-windows:
+    runs-on: windows-latest
+    # Advisory during Mac development. Reusable release CI must pass on both platforms.
+    continue-on-error: ${{ !inputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: scripts/check app rust
+        timeout-minutes: 45
+      - run: scripts/check smoke-built
         timeout-minutes: 15
 
   # A signed, installable Mac test build of every main commit. PRs never see the signing secrets.
   package-mac:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: check
+    if: ${{ !inputs.release && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    needs: [check-mac, functions]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -86,12 +99,12 @@ jobs:
   # The one check to require, so jobs can be added or split freely.
   ci:
     if: always()
-    needs: [functions, check, package-mac]
+    needs: [functions, check-mac, package-mac]
     runs-on: ubuntu-latest
     steps:
       # List what may pass. A job that never got a runner reports neither failure nor cancelled.
       - name: A required job did not succeed
-        if: needs.functions.result != 'success' || needs.check.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.package-mac.result)
+        if: needs.functions.result != 'success' || needs.check-mac.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.package-mac.result)
         run: |
           echo '${{ toJSON(needs.*.result) }}'
           exit 1
