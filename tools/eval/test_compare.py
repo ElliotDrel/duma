@@ -13,6 +13,19 @@ class ReplayTest(unittest.TestCase):
     def report(self, **options):
         return compare(self.data, date(2026, 12, 25), weeks=2, **options)
 
+    def test_empty_snapshot_is_not_a_comparison(self):
+        self.data["cases"] = []
+        with self.assertRaisesRegex(ValueError, "current case"):
+            self.report()
+
+    def test_blind_review_validates_both_rate_cards(self):
+        self.data["rates"][1]["input_tokens"] = -1
+        with self.assertRaises(ValueError):
+            self.report(blind=True)
+        self.data["rates"].pop()
+        with self.assertRaisesRegex(ValueError, "rate card"):
+            self.report(blind=True)
+
     def test_review_changes_and_failures(self):
         report = self.report()
         pairs = {p["id"]: p for p in report["pairs"]}

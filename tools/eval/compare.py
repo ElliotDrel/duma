@@ -52,9 +52,7 @@ def validate_units(source):
 
 
 def cost(usage, rates):
-    date.fromisoformat(rates["date"])
     validate_units(usage)
-    validate_units(rates)
     return sum(usage[u] * rates[u] for u in UNITS)
 
 
@@ -94,6 +92,13 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
     if weeks < 1 or repeats < 1:
         raise ValueError("positive window and repetitions required")
     cases, previous = data["cases"], data["previous"]
+    if not cases:
+        raise ValueError("at least one current case required")
+    if len(data["rates"]) != 2:
+        raise ValueError("supply one rate card per model")
+    for rate in data["rates"]:
+        validate_units(rate)
+        date.fromisoformat(rate["date"])
     for snapshot in (cases, previous):
         if len({c["id"] for c in snapshot}) != len(snapshot):
             raise ValueError("duplicate case")
