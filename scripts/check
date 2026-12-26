@@ -59,14 +59,16 @@ functions() {
 
 tools() {
   step "tools: release and writing evaluation tests"
-  local py=python3
-  if ! command -v "$py" >/dev/null; then py=python; fi
-  if ! "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-    echo 'Install Python 3.11 or newer and check PATH.' >&2
-    return 1
-  fi
-  "$py" -B -m unittest discover -s .github
-  "$py" -B -m unittest discover -s tools/eval
+  local py
+  for py in python3 python; do
+    if "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+      "$py" -B -m unittest discover -s .github
+      "$py" -B -m unittest discover -s tools/eval
+      return
+    fi
+  done
+  echo 'Install Python 3.11 or newer and check PATH.' >&2
+  return 1
 }
 
 smoke() {
