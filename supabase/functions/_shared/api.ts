@@ -1,5 +1,7 @@
 import type { trace } from "./trace.ts";
 
+declare const EdgeRuntime: { waitUntil(work: Promise<unknown>): void };
+
 const errors = {
   unauthorized: [401, "Sign in to continue."],
   bad_request: [400, "The request is invalid."],
@@ -27,6 +29,8 @@ export type Context = {
   // performance.now() when the request reached the handler.
   started: number;
   authMs: number;
+  // Finishes work after the response is sent. The runtime keeps the function alive for it.
+  defer: (work: Promise<unknown>) => void;
 };
 
 type Action = (request: Request, context: Context) => Promise<object>;
@@ -34,6 +38,7 @@ type Action = (request: Request, context: Context) => Promise<object>;
 export function endpoint(
   action: Action,
   env = (name: string) => Deno.env.get(name),
+  defer = (work: Promise<unknown>) => EdgeRuntime.waitUntil(work),
 ) {
   return async (request: Request) => {
     const started = performance.now();
@@ -75,6 +80,7 @@ export function endpoint(
         openaiKey,
         started,
         authMs,
+        defer,
       });
       return Response.json(result, {
         headers: { "Cache-Control": "no-store" },

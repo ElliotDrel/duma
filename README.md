@@ -15,7 +15,7 @@ Duma is in private use on Mac. There’s no public installer yet. The test build
 
 - [Install the test build](docs/guide.md#install) · [Use Duma](docs/guide.md#first-run) · [Math Mode](docs/guide.md#math-mode)
 - [Product vision](docs/vision.md) · [Open decisions and issues](docs/discussion.md) · [Mac audit](docs/audit-2026-12-21.md)
-- [Develop](docs/guide.md#develop) · [Architecture](docs/architecture.md) · [Backend](supabase/README.md)
+- [Develop](docs/guide.md#develop) · [Contribute](AGENTS.md) · [Architecture](docs/architecture.md) · [Backend](supabase/README.md)
 
 ## Release
 

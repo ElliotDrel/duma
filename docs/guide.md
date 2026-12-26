@@ -63,13 +63,14 @@ Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End
 
 ## Develop
 
-Requirements: Rust [pinned by the project](../rust-toolchain.toml), Node 26, pnpm.
+Install the [pinned Rust toolchain](../rust-toolchain.toml), Node 26, pnpm and [Deno 2](https://docs.deno.com/runtime/getting_started/installation/). Use Git Bash on Windows.
 
 ```sh
-(cd app && pnpm install && pnpm tauri dev)   # run the app beside the installed build
-cargo test --workspace                     # tests
-cargo clippy --workspace --all-targets -- -D warnings
+scripts/check                               # frontend, Rust and backend
+(cd app && pnpm install && pnpm tauri dev)   # run the dev app
 ```
+
+Follow [the contribution guide](../AGENTS.md) for branches and reviews. Run `scripts/check smoke` for an isolated startup check or `scripts/check all` to include startup in a full run. CI checks Mac and the backend before packaging a private Mac build. Windows results are advisory during Mac development and required for combined releases.
 
 Before merging [writing changes](vision.md#writing-checks), require component tests and the [writing replay](../crates/duma-core/src/engine/tests/replay.rs) included in `cargo test --workspace`. With dependencies cached, run `cargo test --locked --offline -p duma-core --lib engine::tests::replay` twice. Each case uses disposable storage, synthetic input, controlled replies and a simulated editor. The negative control corrupts only the destination. Remove its `#[should_panic]` line locally to see the expected and observed text fail the check, then restore it.
 
