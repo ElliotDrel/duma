@@ -33,8 +33,7 @@ struct World {
     token_error: Option<Error>,
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
-    newest: Option<Result<(Uuid, String), Error>>,
-    cloud_run: Option<Value>,
+    newest: Option<Result<Value, Error>>,
     newest_dictation: Option<Uuid>,
     reads: usize,
     observed: usize,
@@ -62,20 +61,8 @@ struct World {
     live: Transcript,
 }
 
-impl World {
-    fn newest_rows(&self) -> Result<Value, Error> {
-        if let Some(row) = &self.cloud_run {
-            return Ok(json!([row]));
-        }
-        match self.newest.clone() {
-            Some(result) => {
-                let (id, output) = result?;
-                let input = crate::text::strip_wrapping(&output);
-                Ok(json!([{"id":id, "mode":"dictate", "input":input, "output":output}]))
-            }
-            None => Ok(json!([])),
-        }
-    }
+fn cloud_dictation(id: Uuid, input: &str, output: &str) -> Value {
+    json!({"id":id, "mode":"dictate", "input":input, "output":output})
 }
 
 #[derive(Clone, Default)]
@@ -188,7 +175,10 @@ impl Backend for Fake {
             }
             "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
                 assert!(body.is_none());
-                w.newest_rows()
+                Ok(match w.newest.clone().transpose()? {
+                    Some(row) => json!([row]),
+                    None => json!([]),
+                })
             }
             "/auth/v1/logout?scope=local" => Ok(Value::Null),
             path if path
@@ -657,7 +647,7 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     let paths = Paths {
         root: rig.dir.path().into(),
     };
-    rig.fake.world().selection = "typo".into();
+    rig.fake.world().selection = "helo world".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let mut legacy = rig.runs().remove(0);
@@ -709,6 +699,7 @@ fn spell_check_counts_characters_at_the_selection_limit() {
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_unlisted(&rig);
     rig.fake.world().selection.pop();
+    rig.fake.world().answer = format!("É{}", "é".repeat(19_999));
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
 }
@@ -744,7 +735,7 @@ fn polish_choice_survives_restart_and_raw_paste_is_one_shot() {
     assert_eq!(history.len(), 1);
     assert!(history[0].raw);
     assert_eq!(history[0].text, "Hello, world!");
-    rig.fake.world().newest = Some(Ok((id, "Hello, world!".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, "hello world", "Hello, world!")));
     rig.fake.world().newest_dictation = Some(id);
     for action in [Action::PasteRaw, Action::PasteLast] {
         rig.press(action);
@@ -845,11 +836,11 @@ fn blocked_results_survive_real_clipboard_failures() {
 fn spell_check_uses_original_input_and_new_selection_or_caret() {
     for replacement in ["", "new!"] {
         let rig = Rig::new();
-        rig.fake.world().selection = "helo".into();
+        rig.fake.world().selection = "helo world".into();
         rig.fake.world().reselect = Some(replacement.into());
         rig.press(Action::SpellCheck);
         rig.assert_pasted(&rig.finish(), "Hello, world!");
-        assert_eq!(rig.fake.world().requests[0]["text"], "helo");
+        assert_eq!(rig.fake.world().requests[0]["text"], "helo world");
     }
 }
 
@@ -967,7 +958,7 @@ fn assert_unlisted(rig: &Rig) {
 #[test]
 fn failed_spell_checks_join_history_beside_earlier_results() {
     let rig = Rig::new();
-    rig.fake.world().selection = "helo".into();
+    rig.fake.world().selection = "helo world".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     for (selection, error, answer) in [
@@ -991,7 +982,7 @@ fn failed_spell_checks_join_history_beside_earlier_results() {
     let items = history_of(&rig);
     assert_eq!(items.len(), 3);
     assert_eq!(items[2].outcome, "confirmed");
-    assert_eq!(items[2].original.as_deref(), Some("helo"));
+    assert_eq!(items[2].original.as_deref(), Some("helo world"));
     assert_eq!(items[2].text, "Hello, world!");
 }
 
@@ -1304,7 +1295,10 @@ fn paste_last_keeps_local_cleanup_after_failed_polish_and_offline() {
     let older = Uuid::now_v7();
     rig.dictate();
     let pasted = rig.fake.world().pastes[0].1.clone();
-    for response in [Ok((older, "old".into())), Err(Error::Offline)] {
+    for response in [
+        Ok(cloud_dictation(older, "Old", "old")),
+        Err(Error::Offline),
+    ] {
         rig.fake.world().newest = Some(response);
         rig.press(Action::PasteLast);
         rig.assert_pasted(&rig.finish(), &pasted);
@@ -1326,7 +1320,7 @@ fn paste_last_ignores_same_run_after_unchanged_spell_check() {
         }
     ));
     let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
-    rig.fake.world().newest = Some(Ok((id, "unchanged".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, "Unchanged", "unchanged")));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
 }
@@ -1335,7 +1329,7 @@ fn paste_last_ignores_same_run_after_unchanged_spell_check() {
 fn paste_last_uses_newer_cloud_run() {
     let rig = Rig::new();
     rig.dictate();
-    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "cloud".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "Cloud", "cloud")));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "cloud");
 }
@@ -1343,7 +1337,11 @@ fn paste_last_uses_newer_cloud_run() {
 #[test]
 fn paste_last_uses_cloud_after_restart() {
     let rig = Rig::new();
-    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "previous session".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        Uuid::now_v7(),
+        "Previous session",
+        "previous session",
+    )));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "previous session");
 }
@@ -1351,10 +1349,11 @@ fn paste_last_uses_cloud_after_restart() {
 #[test]
 fn paste_last_rechecks_dictation_after_restart() {
     let rig = Rig::new();
-    rig.fake.world().cloud_run = Some(json!({
-        "id": Uuid::now_v7(), "mode": "dictate", "input": "hello",
-        "output": "an unrelated answer invented by the model"
-    }));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        Uuid::now_v7(),
+        "hello",
+        "an unrelated answer invented by the model",
+    )));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello");
 }
@@ -1362,7 +1361,11 @@ fn paste_last_rechecks_dictation_after_restart() {
 #[test]
 fn paste_last_strips_cloud_wrapper() {
     let rig = Rig::new();
-    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "<text>clean</text>".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        Uuid::now_v7(),
+        "Clean",
+        "<text>clean</text>",
+    )));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "clean");
 }
@@ -1465,7 +1468,7 @@ fn spell_check_starts_and_pastes_while_fn_is_held() {
     let rig = Rig::new();
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
-    rig.fake.world().selection = "helo".into();
+    rig.fake.world().selection = "helo world".into();
     rig.press(Action::SpellCheck);
     let seen = rig.until(secondary_result);
     assert!(
@@ -1608,7 +1611,7 @@ fn hands_free_stops_on_fn_after_an_unverified_spell_check_pastes() {
     assert!(matches!(rig.next(), UiEvent::HandsFree));
     {
         let mut w = rig.fake.world();
-        w.selection = "helo".into();
+        w.selection = "helo world".into();
         w.unverified = true;
     }
     rig.press(Action::SpellCheck);
@@ -1633,7 +1636,7 @@ fn a_stalled_copy_never_blocks_the_microphone_shortcut() {
         let mut w = rig.fake.world();
         // Accessibility reports a space, so the check falls back to Copy.
         w.selection = " ".into();
-        w.copied = Some("helo".into());
+        w.copied = Some("helo world".into());
         w.held_copy = Some((entered, held));
     }
     rig.press(Action::SpellCheck);
@@ -1762,9 +1765,9 @@ fn meaning_guard_protects_spell_check_and_cloud_recovery() {
 
     for (mode, expected) in [("spellcheck", source), ("dictate", "Do not email Sam at 5")] {
         let rig = Rig::new();
-        rig.fake.world().cloud_run = Some(json!({
+        rig.fake.world().newest = Some(Ok(json!({
             "id": Uuid::now_v7(), "mode": mode, "input": source, "output": "Do not email Sam at 6."
-        }));
+        })));
         rig.press(Action::PasteLast);
         rig.assert_pasted(&rig.finish(), expected);
     }
@@ -2103,7 +2106,11 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
             json!({"type":"done", "paste_outcome":expected, "run_id":rig.runs()[0]["run_id"]})
         );
         if expected == "Unverified" {
-            rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "different".into())));
+            rig.fake.world().newest = Some(Ok(cloud_dictation(
+                Uuid::now_v7(),
+                "Different",
+                "different",
+            )));
             rig.press(Action::PasteLast);
             rig.assert_pasted(&rig.finish(), "Hello, world!");
         }
@@ -2588,7 +2595,11 @@ fn paste_last_recovers_solved_text_after_math_is_disabled() {
     settings.math_spell_check = false;
     rig.engine.set_settings(settings).unwrap();
     let rig = Rig::start(rig.dir);
-    rig.fake.world().newest = Some(Ok((id, "The total is 4+5=".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        id,
+        "the total is four plus five equals",
+        "The total is 4+5=",
+    )));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "The total is 4+5=9");
 }
@@ -2616,7 +2627,11 @@ async fn math_on_retry_preserves_raw_speech_and_never_pastes() {
 #[test]
 fn local_math_outranks_an_older_cloud_result() {
     let rig = Rig::new();
-    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "old result".into())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        Uuid::now_v7(),
+        "Old result",
+        "old result",
+    )));
     rig.fake.world().selection = "3+4=".into();
     rig.press(Action::SolveMath);
     assert!(matches!(rig.finish(), UiEvent::Done { run_id: None, .. }));

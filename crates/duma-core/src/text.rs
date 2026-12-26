@@ -109,6 +109,14 @@ fn amount(words: &[String]) -> Option<(usize, usize)> {
     Some((total.checked_add(group)?, count))
 }
 
+fn arithmetic(text: &str) -> bool {
+    use std::sync::LazyLock;
+    static BARE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[0-9)]\s*(?:[-+*/×÷−]\s*[-+0-9(]|%)").expect("bare arithmetic")
+    });
+    text.contains('=') || BARE.is_match(text)
+}
+
 // Expand only unambiguous negatives. "cant", "wont" and "well" are words too.
 fn normalize(text: &str) -> Vec<String> {
     use std::sync::LazyLock;
@@ -119,10 +127,13 @@ fn normalize(text: &str) -> Vec<String> {
         LazyLock::new(|| regex::Regex::new(r"([0-9]+)\.([0-9]+)").expect("decimal"));
     let grouped = GROUPED.replace_all(text, |m: &regex::Captures<'_>| m[0].replace(',', ""));
     let mut text = DECIMAL.replace_all(&grouped, "$1 point $2").into_owned();
-    if text.contains('=') {
+    if arithmetic(&text) {
         for (symbol, spoken) in [
             ('+', " plus "),
             ('-', " minus "),
+            ('−', " minus "),
+            ('×', " times "),
+            ('÷', " divided by "),
             ('*', " times "),
             ('/', " divided by "),
             ('=', " equals "),
@@ -236,9 +247,9 @@ enum Input {
 
 fn meaning_guard(source: &str, output: &str, mode: Input) -> Result<(), String> {
     let dictation = matches!(mode, Input::Dictation);
-    let equation = source.contains('=') || output.contains('=');
+    let equation = arithmetic(source) || arithmetic(output);
     if !dictation && equation {
-        let operator = |c: &char| "+-*/%=()".contains(*c);
+        let operator = |c: &char| "+-*/%=()×÷−".contains(*c);
         if source
             .chars()
             .filter(operator)
@@ -271,52 +282,28 @@ fn meaning_guard(source: &str, output: &str, mode: Input) -> Result<(), String> 
         .map(|raw| raw.to_lowercase().replace('’', "'"))
         .filter(|w| !matches!(w.as_str(), "i" | "um" | "uh"))
         .collect();
-    let keep = |word: &&String| {
-        protected(word)
-            || names.contains(*word)
-            || (equation
-                && matches!(
-                    word.as_str(),
-                    "plus"
-                        | "minus"
-                        | "times"
-                        | "divided"
-                        | "percent"
-                        | "equals"
-                        | "point"
-                        | "open"
-                        | "close"
-                        | "paren"
-                ))
-    };
+    let keep = |word: &&String| protected(word) || names.contains(*word);
     if input.iter().filter(keep).ne(result.iter().filter(keep)) {
         return Err("output changed a protected detail".into());
     }
 
-    // A single substitution can reverse an otherwise verbatim instruction.
-    // Spell check can correct a typo, including in prose beside an equation.
-    if input.len() == result.len() {
-        let mut changed = input.iter().zip(&result).filter(|(a, b)| a != b);
-        if let Some((a, b)) = changed.next() {
-            if !dictation && typo(a, b) && changed.clone().all(|(x, y)| typo(x, y)) {
-                return Ok(());
-            }
-            if changed.next().is_none() {
-                return Err("output replaced a word".into());
-            }
-            let original: std::collections::HashSet<_> = input.iter().collect();
-            if result.iter().all(|w| original.contains(w)) {
-                return Err("output reordered words".into());
-            }
+    // Spell check can fix multiple typos, but every word must still be accounted for.
+    // Contractions, amount formatting and punctuation already match after normalization.
+    if !dictation {
+        if input.len() == result.len()
+            && input.iter().zip(&result).all(|(a, b)| a == b || typo(a, b))
+        {
+            return Ok(());
         }
+        return Err("spell check changed the selection content".into());
     }
-    if equation {
-        return Err("output changed an equation".into());
+
+    // Equal-length replacements can reverse an instruction even with high overlap.
+    // For arithmetic only the exact normalized expression may reach the local solver.
+    if equation || input.len() == result.len() {
+        return Err("output replaced words or changed an equation".into());
     }
-    if dictation {
-        overlap_guard(&input, &result)?;
-    }
-    Ok(())
+    overlap_guard(&input, &result)
 }
 
 pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
@@ -348,7 +335,7 @@ fn overlap_guard(source: &[String], result: &[String]) -> Result<(), String> {
             "output has {r} words for {s} spoken: likely dropped content"
         ));
     }
-    if result.len() >= 5 {
+    if !result.is_empty() {
         let spoken: std::collections::HashSet<&str> = source.iter().map(String::as_str).collect();
         let kept = result
             .iter()
@@ -468,6 +455,7 @@ mod tests {
                 "We should reschedule for Friday.",
             ),
             ("meet Jo at three thirty", "Meet Jo at 3:30."),
+            ("five minus three", "5-3"),
             ("uh we we should go", "We should go."),
         ] {
             assert_eq!(
@@ -493,6 +481,11 @@ mod tests {
         }
         for (source, output) in [
             ("Ask Xio", "Ask Xiao."),
+            ("Email the team", "Email the team now."),
+            ("Email the team now", "Email the team."),
+            ("approve hiring", "Reject layoffs."),
+            ("2+2", "2-2"),
+            ("2*2", "2/2"),
             ("She doesnt know", "She does know."),
             ("I approve the plan.", "I reject the plan."),
             ("teh result is 2+2=5", "The result is 2+2=4"),
@@ -543,6 +536,10 @@ mod tests {
             ("we are likely to win", "We are unlikely to win."),
             ("I approve the plan", "I reject the plan."),
             ("um please increase the price", "Please decrease the price."),
+            ("approve hiring", "Reject layoffs."),
+            ("approve hiring", "Reject the layoffs."),
+            ("cost is 2+2", "Cost is 2-2."),
+            ("3 × 4", "3 ÷ 4"),
             ("two plus two equals", "2+2=4"),
             ("two plus two equals", "2-2="),
             ("two plus two equals five", "2+2=4"),
