@@ -3238,6 +3238,11 @@ async fn retry_is_only_used_after_explicit_choice_and_never_changes_raw() {
     let row = history::require_run(&paths, retry).unwrap();
     assert_eq!(row.source_run_id, Some(source));
     assert_eq!(row.selected, None);
+    assert!(row.can_copy_version(&row.text));
+    assert!(!row.can_copy_version("not a stored version"));
+    let mut copy_only = row;
+    copy_only.can_choose_retry = false;
+    assert!(!copy_only.can_copy_version(&copy_only.text));
     rig.fake.world().newest = Some(Ok((retry, "unselected retry".into())));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
@@ -3276,6 +3281,36 @@ fn cancelled_and_secure_results_cannot_be_selected_even_with_a_cloud_answer() {
         }
     }
     assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn recover_server_completion_only_after_a_model_failure() {
+    for (stage, secure, retry, allowed) in [
+        ("polish", false, false, true),
+        ("polish", true, false, false),
+        ("polish", false, true, false),
+        ("delivery", false, false, false),
+    ] {
+        let rig = Rig::new();
+        let paths = rig.client().protected_paths().unwrap();
+        let id = Uuid::now_v7();
+        let row = json!({"event":"run_completed", "run_id":id, "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"failed","stage":stage,"error":"timed out"}},
+            "evidence":{"source_run_id":retry.then(Uuid::now_v7), "target":{"secure":secure},
+                        "transcript":{"text":"hello"}}});
+        std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), row.to_string()).unwrap();
+        rig.fake.world().newest = Some(Ok((id, "Hello!".into())));
+        rig.fake.world().newest_dictation = Some(id);
+        for (action, expected) in [(Action::PasteLast, "Hello!"), (Action::PasteRaw, "hello")] {
+            rig.press(action);
+            if allowed {
+                rig.assert_pasted(&rig.finish(), expected);
+            } else {
+                assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+                assert_eq!(rig.fake.world().pastes.len(), 0);
+            }
+        }
+    }
 }
 
 #[test]

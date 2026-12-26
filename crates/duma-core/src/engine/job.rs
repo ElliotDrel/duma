@@ -369,11 +369,10 @@ impl<P: Ports> Job<P> {
             last.result.is_none()
         };
         drop(last);
-        let saved = if restore {
-            history::latest(paths, latest)?
-        } else {
-            None
-        };
+        let saved = restore
+            .then(|| history::latest(paths, latest))
+            .transpose()?
+            .flatten();
         let mut last = shared.lock().await;
         let cache = if raw {
             &mut last.dictation
@@ -415,6 +414,7 @@ impl<P: Ports> Job<P> {
             result
         };
         let mut last = shared.lock().await;
+        let paths = &self.snapshot.paths;
         // A cancellation may have reached the log queue during the request.
         if matches!(remote, Ok(Some(_))) {
             self.snapshot.log.flush().recv()?;
@@ -425,10 +425,9 @@ impl<P: Ports> Job<P> {
         if let Ok(Some(run)) = remote.as_ref()
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
-            && history::find(paths, run.id)?.is_none()
+            && history::local_paste(paths, run.id)?.is_none()
         {
-            // Server-only results have no terminal delivery evidence until #38.
-            // Never let one replace a known local outcome for the same ID.
+            // Only use the server for missing rows or a failed model request.
             if let Some(transcript) = &run.transcript {
                 last.dictation = Some((run.id, transcript.clone()));
             }
@@ -440,7 +439,7 @@ impl<P: Ports> Job<P> {
         let (id, text) = if raw { &last.dictation } else { &last.result }
             .as_ref()
             .ok_or_else(|| anyhow!(remote.err().map_or(empty, |error| error.message(empty))))?;
-        let (source, output, side) = if let Some(item) = history::find(paths, *id)? {
+        let (source, output, side) = if let Some(item) = history::local_paste(paths, *id)? {
             ensure!(item.eligible(), empty);
             if raw {
                 (*id, item.original.context(empty)?, "original")
@@ -928,7 +927,7 @@ impl<P: Ports> Job<P> {
         self.evidence.insert(
             "target".into(),
             json!({
-                "lookup": focus.lookup, "read_error": focus.read_error,
+                "lookup": focus.lookup, "read_error": focus.read_error, "secure": focus.info.is_secure,
                 "app_id": focus.app.app_id, "pid": focus.app.pid,
                 "selection_utf16": focus.state.selection,
                 "selected_text_available": focus.state.selected_text.is_some(),

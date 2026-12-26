@@ -10,7 +10,7 @@ export type Rating = { helpful: boolean; note: string; attachments?: Attachment[
 export type HistoryItem = {
   id: string;
   can_choose_retry: boolean;
-  source_run_id?: string;
+  source_run_id: string | null;
   root: string;
   stages: string[];
   variants: (string | null)[];
