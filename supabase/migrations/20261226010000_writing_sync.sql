@@ -7,7 +7,8 @@ create table public.writing_state (
     revision uuid not null,
     seq bigint generated always as identity,
     data jsonb not null check (jsonb_typeof(data) = 'object'),
-    check (kind <> 'choice' or ((data->>'run')::uuid is not null and coalesce((data->>'edits')::integer between 0 and 7,false))),
+    -- Four independent History steps map to four bits.
+    check (kind <> 'choice' or ((data->>'run')::uuid is not null and coalesce((data->>'edits')::integer between 0 and 15,false))),
     primary key (owner,channel,kind,id)
 );
 alter table public.writing_state enable row level security;

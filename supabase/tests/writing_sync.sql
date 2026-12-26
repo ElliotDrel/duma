@@ -19,6 +19,12 @@ begin
     raise exception 'invalid choice accepted';
   exception when invalid_text_representation or check_violation then null;
   end;
+  begin
+    perform public.sync_writing(a,'dev',jsonb_build_array(change||jsonb_build_object(
+      'kind','choice','data',jsonb_build_object('run',target,'edits',16))),0);
+    raise exception 'unsupported fifth version bit accepted';
+  exception when check_violation then null;
+  end;
   assert not has_table_privilege('authenticated','public.writing_state','SELECT');
   assert not has_function_privilege('anon','public.sync_writing(uuid,text,jsonb,bigint,integer)','EXECUTE');
   assert has_function_privilege('authenticated','public.sync_writing(uuid,text,jsonb,bigint,integer)','EXECUTE');
@@ -67,7 +73,7 @@ begin
   pos:=(reply#>>'{rows,37,seq}')::bigint;
   reply:=public.sync_writing(a,'dev',jsonb_build_array(
     change||jsonb_build_object('kind','feedback','data','{"feedback":{"helpful":true,"note":"older"}}'::jsonb),
-    change||jsonb_build_object('kind','choice','data',jsonb_build_object('run',target,'edits',0))
+    change||jsonb_build_object('kind','choice','data',jsonb_build_object('run',target,'edits',15))
   ),pos,101);
   assert jsonb_array_length(reply->'rows')=2;
   assert reply->'rows' @> '[{"kind":"feedback"},{"kind":"choice"}]'::jsonb;

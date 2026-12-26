@@ -372,15 +372,15 @@ async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
     let service = Service::default();
     let id = Uuid::now_v7();
     let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
-      "run":{"action":"dictate","outcome":{"status":"completed","output_text":"Hello Kay 1+1=2","delivery":{"paste_outcome":"Confirmed"}}},
+      "run":{"action":"dictate","outcome":{"status":"completed","output_text":" Hello Kay 1+1=2","delivery":{"paste_outcome":"Confirmed"}}},
       "evidence":{"transcript":{"text":"helo K 1+1="},"raw_math":"helo K 1+1=2",
           "dictionary_raw":"helo Kay 1+1=","dictionary_math":"helo Kay 1+1=2","clean_math":"Hello K 1+1=2",
-          "steps":[["Polish","Hello K 1+1="],["Dictionary","Hello Kay 1+1="],["Math","Hello Kay 1+1=2"]]}});
+          "steps":[["Polish","Hello K 1+1="],["Dictionary","Hello Kay 1+1="],["Cursor spacing"," Hello Kay 1+1="],["Math"," Hello Kay 1+1=2"]]}});
     crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
     let local = history::require_run(&writer, id)?;
-    assert_eq!(local.variants.len(), 8);
+    assert_eq!(local.variants.len(), 16);
     assert!(local.variants.iter().all(Option::is_some));
-    for mask in [2, 5, 6] {
+    for mask in [2, 5, 6, 9, 10, 15] {
         history::set_version(&writer, id, Version::Edits(mask))?;
         exchange(&writer, owner, &login(owner), &service).await?;
         exchange(&reader, owner, &login(owner), &service).await?;
