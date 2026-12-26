@@ -3,6 +3,11 @@ use super::SPAN;
 
 pub(super) fn supplied_answer(after: &str) -> bool {
     let tail = after.trim_start();
+    // An answer may wrap once, but a blank line begins a separate paragraph.
+    let gap = &after[..after.len() - tail.len()];
+    if gap.matches('\n').count() > 1 {
+        return false;
+    }
     let first = tail
         .split(|c: char| !c.is_alphabetic())
         .next()
@@ -15,10 +20,31 @@ pub(super) fn supplied_answer(after: &str) -> bool {
         .unwrap_or(tail)
         .trim_start();
     if number.trim_start_matches('.').starts_with(char::is_numeric) {
-        // An unevaluated expression can itself be the writer's answer.
-        return !SPAN
-            .find(number)
-            .is_some_and(|span| span.start() == 0 && span.as_str().contains('='));
+        let Some(span) = SPAN.find(number).filter(|m| m.start() == 0) else {
+            return true;
+        };
+        if span.as_str().contains('=') {
+            return false;
+        }
+        // A numbered list marker or a new line of prose starts a separate
+        // item. Keep bare values, expressions and answers joined by "and".
+        if gap.contains('\n') {
+            let rest = number[span.end()..].lines().next().unwrap_or_default();
+            if rest
+                .strip_prefix('.')
+                .is_some_and(|s| s.starts_with(char::is_whitespace) && !s.trim().is_empty())
+            {
+                return false;
+            }
+            if let Some(word) = rest.split_whitespace().next()
+                && word.starts_with(char::is_alphabetic)
+                && !word.eq_ignore_ascii_case("and")
+                && !word.eq_ignore_ascii_case("or")
+            {
+                return false;
+            }
+        }
+        return true;
     }
     tail.starts_with(['$', '€', '£'])
         || (first == "a"
