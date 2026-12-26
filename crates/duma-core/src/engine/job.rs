@@ -525,9 +525,6 @@ impl<P: Ports> Job<P> {
         if action != Action::SolveMath {
             self.require_sign_in()?;
         }
-        if matches!(action, Action::Dictate | Action::SpellCheck) {
-            self.load_dictionary()?;
-        }
         if matches!(action, Action::SolveMath | Action::SpellCheck) {
             return self.selection(action).await;
         }
@@ -552,6 +549,7 @@ impl<P: Ports> Job<P> {
 
     async fn selection(&mut self, action: Action) -> Result<Ready> {
         self.stage = Stage::Selection;
+        let dictionary = (action == Action::SpellCheck).then(|| self.read_dictionary());
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
@@ -594,6 +592,9 @@ impl<P: Ports> Job<P> {
             });
         }
         self.stage = Stage::SpellCheck;
+        if let Some(book) = dictionary {
+            self.dictionary = book.await??;
+        }
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
         let result = self.polish("spellcheck", &source, &focus, None).await;
@@ -636,6 +637,7 @@ impl<P: Ports> Job<P> {
 
     async fn dictate(&mut self, release: watch::Receiver<Recording>) -> Result<Ready> {
         self.stage = Stage::Microphone;
+        let dictionary = self.read_dictionary();
         // Capture polish context at key-down, even if macOS stalls opening the mic.
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
@@ -679,6 +681,15 @@ impl<P: Ports> Job<P> {
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
+        // Never hold up the microphone for a disk read. Its first frames queue
+        // while the account snapshot and transcription socket become available.
+        self.dictionary = match dictionary.await {
+            Ok(Ok(book)) => book,
+            _ => {
+                stop()?;
+                bail!("Couldn’t read your dictionary. Check the Dictionary page.");
+            }
+        };
         let mut live = self.start_live(rx);
         let released = self.wait_for_stop(release).await?;
         if let Some(at) = released {
@@ -798,10 +809,14 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn load_dictionary(&mut self) -> Result<()> {
-        let _lease = self.snapshot.session.lease(self.snapshot.owner)?;
-        self.dictionary = crate::dictionary::Dictionary::load(&self.snapshot.paths.root)?;
-        Ok(())
+    fn read_dictionary(&self) -> tokio::task::JoinHandle<Result<crate::dictionary::Dictionary>> {
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let owner = self.snapshot.owner;
+        let root = self.snapshot.paths.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = session.lease(owner)?;
+            crate::dictionary::Dictionary::load(&root)
+        })
     }
 
     fn replace_shortcuts(&mut self, text: String) -> String {
@@ -889,7 +904,7 @@ impl<P: Ports> Job<P> {
             self.snapshot.owner.is_some() && self.current(),
             backend::SIGN_IN
         );
-        self.load_dictionary()?;
+        self.dictionary = self.read_dictionary().await??;
         let paths = self.snapshot.paths.clone();
         // A retry can follow Done before the worker has persisted the source row.
         let flushed = self.snapshot.log.flush();

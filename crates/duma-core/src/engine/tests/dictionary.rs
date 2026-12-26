@@ -165,3 +165,22 @@ fn a_cold_launch_reads_the_rare_term_without_sharing_it_with_another_account() {
         0
     );
 }
+
+#[tokio::test]
+async fn sign_out_revokes_dictionary_access_without_sharing_or_erasing_terms() {
+    let rig = Rig::new();
+    let a = rig.client();
+    save(&rig, "Akiflow", None);
+    let hints =
+        |client: &Engine| client.with_profile(|paths| Ok(Dictionary::load(&paths.root)?.hints("")));
+    assert_eq!(hints(&a).unwrap(), ["Akiflow"]);
+    a.sign_out().await.unwrap();
+    assert!(hints(&a).is_err());
+    assert!(hints(&rig.client()).is_err());
+    rig.login(B).await;
+    assert_eq!(hints(&rig.client()).unwrap(), Vec::<String>::new());
+    assert!(hints(&a).is_err());
+    rig.client().sign_out().await.unwrap();
+    rig.login(A).await;
+    assert_eq!(hints(&rig.client()).unwrap(), ["Akiflow"]);
+}

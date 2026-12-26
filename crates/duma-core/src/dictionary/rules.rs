@@ -25,9 +25,12 @@ impl<'a> Rules<'a> {
         // Skip fenced/inline code, addresses, links, dotted identifiers and
         // arithmetic tokens as a unit. Other punctuation delimits a phrase.
         static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r"(?s)\x60{3}.*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60?|[^\s]*[=@/_\\+*^%<>(){}][^\s]*|[\w.-]+\.[\w.-]*\w+|([\pL\pN]+)"
-        ).expect("dictionary token")
+            Regex::new(concat!(
+                r"(?s)\x60{3}.*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60?|",
+                r"\S*[=@/_\\+*^%<>(){}]\S*|[\w.-]+\.[\w.-]*\w+|",
+                r"([\pL\pN]+)"
+            ))
+            .expect("dictionary token")
         });
         if self.entries.is_empty() {
             return (text.to_owned(), vec![]);
