@@ -114,6 +114,27 @@ pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PasteSource {
+    Local,
+    ServerAfterTimeout,
+}
+
+fn paste_source(outcome: &str, stage: &Value, evidence: &Value) -> PasteSource {
+    // A model request may finish after a client timeout. Never resurrect
+    // failed delivery (including secure fields) or an unselected retry.
+    if outcome == "failed"
+        && evidence["source_run_id"].is_null()
+        && matches!(stage.as_str(), Some("polish" | "spell_check"))
+        && evidence["target"]["secure"] != true
+        && evidence["target_at_paste"]["secure"] != true
+    {
+        PasteSource::ServerAfterTimeout
+    } else {
+        PasteSource::Local
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct HistoryItem {
     pub id: Uuid,
@@ -124,6 +145,8 @@ pub struct HistoryItem {
     pub math_ranges: Vec<(usize, usize)>,
     pub raw: bool,
     pub can_choose_retry: bool,
+    #[serde(skip)]
+    paste_source: PasteSource,
     pub source_run_id: Option<Uuid>,
     pub(crate) root: Uuid,
     pub stages: Vec<String>,
@@ -297,6 +320,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     );
     Some(HistoryItem {
         can_choose_retry: evidence["can_choose_retry"] == true,
+        paste_source: paste_source(outcome, &result["stage"], evidence),
         source_run_id,
         root,
         stages,
@@ -332,6 +356,10 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
 
 pub(crate) fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
     Ok(read(paths, 1, Some(id), |_| true)?.pop())
+}
+
+pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
+    Ok(find(paths, id)?.filter(|item| item.paste_source == PasteSource::Local))
 }
 
 pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {

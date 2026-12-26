@@ -23,6 +23,8 @@ On Mac, open Duma from Spotlight, the Dock or Applications. Choose **Settings** 
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 
+In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys immediately. It stays off until you choose **Set shortcut** or **Reset shortcuts to defaults**. Reset restores all shortcuts for your platform and build and keeps your other preferences. If Dictate or Spell Check is missing, use the banner above History or Settings to jump to its control. If Dictate or Spell Check fails to register, choose **Fix** to see the reason and try another combination. Other shortcut errors appear beside the binding. During a run you can choose **Cancel current action** in Duma even if you cleared Cancel.
+
 Start another dictation as soon as you release. Dictations paste in order. You can also press **⌘⌥U** while holding **Fn** or speaking hands-free. Spell check can paste before you stop speaking. Each result goes to the current cursor or selection, even if you switch apps. Keep the selection highlighted to replace it. Both paste shortcuts leave the text on your clipboard. Normal dictation and spell check restore your previous clipboard.
 
 The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
@@ -81,6 +83,10 @@ scripts/check                               # frontend, Rust and backend
 ```
 
 Follow [the contribution guide](../AGENTS.md) for branches and reviews. Run `scripts/check smoke` for an isolated startup check or `scripts/check all` to include startup in a full run. CI checks Mac and the backend before packaging a private Mac build. Windows results are advisory during Mac development and required for combined releases.
+
+Before merging [writing changes](vision.md#writing-checks), require component tests and the [writing replay](../crates/duma-core/src/engine/tests/replay.rs) included in `cargo test --workspace`. With dependencies cached, run `cargo test --locked --offline -p duma-core --lib engine::tests::replay` twice. Each case uses disposable storage, synthetic input, controlled replies and a simulated editor. The negative control corrupts only the destination. Remove its `#[should_panic]` line locally to see the expected and observed text fail the check, then restore it.
+
+Replay checks plain-text layout and clipboard policy. For native changes, verify shortcuts, microphone permissions, focus, selection changes, rich formatting and clipboard restoration in real editors on affected platforms (macOS Accessibility and Pasteboard, Windows UI Automation and Clipboard). For quality changes, run [reviewed writing cases](https://github.com/ElliotDrel/duma/issues/11). Before release, rehearse [clean install and upgrade](https://github.com/ElliotDrel/duma/issues/40) in isolation. Keep personal data, paid evaluations and production installs out of routine CI.
 
 For desktop tests, agree on a hands-off window first. Open test pages in a dedicated tab group or isolated browser and keep their IDs. Before returning control, close only the tabs, windows and processes you opened, eject test images, remove disposable fixtures and verify nothing was left open.
 

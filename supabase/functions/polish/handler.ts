@@ -78,6 +78,7 @@ export async function polish(request: Request, ctx: Context) {
   });
   const parseMs = since(parseStarted);
   const saveStarted = performance.now();
+  // Only a confirmed ownership claim permits sending text to the provider.
   await save(ctx, call, run);
   const initialDbMs = since(saveStarted);
 
@@ -105,20 +106,17 @@ export async function polish(request: Request, ctx: Context) {
     server_timings[`provider_attempt_${index + 1}_ms`] = attempt
       .elapsed_ms as number;
   });
-  const finishStarted = performance.now();
-  // Write a consistent input/result pair even if two attempts finish out of order.
-  // The user already spoke, so a failed record must not cost them the text or
-  // hide the real error.
-  await finish(ctx, call, {
+  ctx.defer(finish(ctx, call, {
     ...run,
     result: output,
     model_name: model,
     error_code: error?.code ?? null,
     stages: { ...timings, polish_ms: providerMs, server_timings },
-  });
-  const finalDbMs = since(finishStarted);
+  }));
   if (error) throw error;
-  server_timings.final_db_ms = finalDbMs;
-  server_timings.total_ms = since(ctx.started);
-  return { text: output, model, server_timings };
+  return {
+    text: output,
+    model,
+    server_timings: { ...server_timings, total_ms: since(ctx.started) },
+  };
 }

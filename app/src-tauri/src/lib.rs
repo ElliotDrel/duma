@@ -30,6 +30,12 @@ fn status(engine: State<'_, Engine>) -> CommandResult<Status> {
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
+fn cancel_active(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<()> {
+    engine.scoped(epoch).cancel_active().map_err(err)
+}
+
+#[tauri::command]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
 fn get_settings(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<Settings> {
     let engine = engine.scoped(epoch);
     engine.settings().map_err(err)
@@ -259,7 +265,7 @@ fn copy_result(
         let item = history::require_run(paths, id)?;
         let valid = match side {
             "final" => item.text == text,
-            "version" => item.variants.iter().flatten().any(|value| value == text),
+            "version" => item.can_copy_version(text),
             "original" => {
                 item.original.as_deref() == Some(text)
                     || (item.action == "spell_check" && item.original.is_none())
@@ -634,6 +640,7 @@ pub fn run() -> tauri::Result<()> {
             test_microphone,
             request_microphone,
             set_shortcut_mode,
+            cancel_active,
         ])
         .build(context)?
         .run(|app, event| {

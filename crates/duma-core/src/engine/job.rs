@@ -74,6 +74,7 @@ fn read_selection(
     desktop: &impl Ports,
     settings: &Settings,
     session: &backend::Session,
+    steps: &mut duma_platform::ClipboardTimings,
 ) -> (Focus, Instant, Option<&'static str>, Result<String>) {
     let focus = capture(desktop, settings);
     let focused = Instant::now();
@@ -102,7 +103,7 @@ fn read_selection(
         && !text::is_terminal(&focus.app)
     {
         let copied = desktop
-            .copy_selection(&focus)
+            .copy_selection(&focus, steps)
             .and_then(|text| text.ok_or_else(|| anyhow!("Select some text first.")));
         (Some("clipboard"), copied)
     } else {
@@ -368,11 +369,10 @@ impl<P: Ports> Job<P> {
             last.result.is_none()
         };
         drop(last);
-        let saved = if restore {
-            history::latest(paths, latest)?
-        } else {
-            None
-        };
+        let saved = restore
+            .then(|| history::latest(paths, latest))
+            .transpose()?
+            .flatten();
         let mut last = shared.lock().await;
         let cache = if raw {
             &mut last.dictation
@@ -404,12 +404,17 @@ impl<P: Ports> Job<P> {
         let remote = if immediate {
             Ok(None)
         } else {
-            self.snapshot
+            self.mark("newest_started");
+            let result = self
+                .snapshot
                 .session
                 .newest(self.ports.backend(), latest)
-                .await
+                .await;
+            self.mark("newest_done");
+            result
         };
         let mut last = shared.lock().await;
+        let paths = &self.snapshot.paths;
         // A cancellation may have reached the log queue during the request.
         if matches!(remote, Ok(Some(_))) {
             self.snapshot.log.flush().recv()?;
@@ -420,10 +425,9 @@ impl<P: Ports> Job<P> {
         if let Ok(Some(run)) = remote.as_ref()
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
-            && history::find(paths, run.id)?.is_none()
+            && history::local_paste(paths, run.id)?.is_none()
         {
-            // Server-only results have no terminal delivery evidence until #38.
-            // Never let one replace a known local outcome for the same ID.
+            // Only use the server for missing rows or a failed model request.
             if let Some(transcript) = &run.transcript {
                 last.dictation = Some((run.id, transcript.clone()));
             }
@@ -435,7 +439,7 @@ impl<P: Ports> Job<P> {
         let (id, text) = if raw { &last.dictation } else { &last.result }
             .as_ref()
             .ok_or_else(|| anyhow!(remote.err().map_or(empty, |error| error.message(empty))))?;
-        let (source, output, side) = if let Some(item) = history::find(paths, *id)? {
+        let (source, output, side) = if let Some(item) = history::local_paste(paths, *id)? {
             ensure!(item.eligible(), empty);
             if raw {
                 (*id, item.original.context(empty)?, "original")
@@ -478,6 +482,7 @@ impl<P: Ports> Job<P> {
         }
         if matches!(action, Action::PasteLast | Action::PasteRaw) {
             self.stage = Stage::LastResult;
+            self.mark("recovery_started");
             let text = self
                 .previous(
                     last,
@@ -487,8 +492,9 @@ impl<P: Ports> Job<P> {
                         Latest::Result
                     },
                 )
-                .await?;
-            return Ok(Ready::Paste(text));
+                .await;
+            self.mark("recovery_done");
+            return Ok(Ready::Paste(text?));
         }
         self.dictate(release).await
     }
@@ -499,9 +505,15 @@ impl<P: Ports> Job<P> {
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
         let session = std::sync::Arc::clone(&self.snapshot.session);
-        let (focus, focused, from, source) =
-            tokio::task::spawn_blocking(move || read_selection(&desktop, &settings, &session))
-                .await?;
+        let ((focus, focused, from, source), steps) = tokio::task::spawn_blocking(move || {
+            let mut steps = duma_platform::ClipboardTimings::new();
+            let selection = read_selection(&desktop, &settings, &session, &mut steps);
+            (selection, steps)
+        })
+        .await?;
+        if !steps.is_empty() {
+            self.evidence.insert("copy_timings".into(), json!(steps));
+        }
         self.timings
             .insert("focus_ready", focused.duration_since(self.at).as_millis());
         self.mark("selection_ready");
@@ -598,10 +610,15 @@ impl<P: Ports> Job<P> {
                 Err(error) => self.audio = Audio::Failed(error.to_string()),
             }
         }
+        self.evidence.insert(
+            "configured_microphone".into(),
+            json!(self.snapshot.settings.microphone.is_some()),
+        );
         self.mark("mic_opening");
         let stop = self
             .ports
             .record(self.snapshot.settings.microphone.take(), chunks)
+            .inspect_err(|_| self.mark("mic_open_failed"))
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
@@ -612,7 +629,7 @@ impl<P: Ports> Job<P> {
                 .insert("key_released", at.duration_since(self.at).as_millis());
         }
         self.mark("mic_stopping");
-        let (samples, stats) = stop()?;
+        let (samples, stats) = stop().inspect_err(|_| self.mark("mic_stop_failed"))?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
@@ -676,14 +693,15 @@ impl<P: Ports> Job<P> {
 
     async fn transcript(&mut self, live: &mut Live) -> Result<String> {
         let failure = "Transcription failed, so try again.";
-        let (socket_started, record) = live
+        let result = live
             .join_next()
             .await
-            .expect("one live transcription was started")
+            .expect("one live transcription was started");
+        self.mark("transcript_done");
+        let (socket_started, record) = result
             .map_err(|_| anyhow!(failure))?
             .map_err(|error| anyhow!(error.message(failure)))?;
         self.timings.insert("socket_started", socket_started);
-        self.mark("transcript_done");
         if let Some(capture) = &self.capture {
             capture.transcript(&record.text);
         }
@@ -909,7 +927,7 @@ impl<P: Ports> Job<P> {
         self.evidence.insert(
             "target".into(),
             json!({
-                "lookup": focus.lookup, "read_error": focus.read_error,
+                "lookup": focus.lookup, "read_error": focus.read_error, "secure": focus.info.is_secure,
                 "app_id": focus.app.app_id, "pid": focus.app.pid,
                 "selection_utf16": focus.state.selection,
                 "selected_text_available": focus.state.selected_text.is_some(),
@@ -922,18 +940,6 @@ impl<P: Ports> Job<P> {
     fn note_focus(&mut self, focus: &Focus) {
         self.note_target(focus);
         self.evidence.insert("app".into(), json!(focus.app));
-        if let Some(text) = &focus.state.text {
-            let (before, selected, after) =
-                text::context_around(text, focus.state.selection, config::LOG_CONTEXT_CHARS);
-            let selected: String = selected.chars().take(config::LOG_CONTEXT_CHARS).collect();
-            self.evidence.insert(
-                "field_context".into(),
-                json!({
-                    "before":before, "selected":selected, "after":after,
-                    "selection_utf16":focus.state.selection,"field_len_utf16":duma_platform::utf16_len(text),
-                }),
-            );
-        }
     }
 
     async fn polish(
@@ -1012,7 +1018,10 @@ impl<P: Ports> Job<P> {
         let session = std::sync::Arc::clone(&self.snapshot.session);
         let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
-            self.ports.clipboard(text)?;
+            self.mark("clipboard_recovery_started");
+            let recovered = self.ports.clipboard(text);
+            self.mark("clipboard_recovery_done");
+            recovered?;
             bail!(
                 "This app runs as administrator, so Duma can't type into it. The text is on your clipboard."
             );
@@ -1023,9 +1032,13 @@ impl<P: Ports> Job<P> {
             duma_platform::ClipboardAfter::Restore
         };
         self.mark("paste_started");
-        let report = self.ports.paste(text, target, after);
+        let mut steps = duma_platform::ClipboardTimings::new();
+        let report = self.ports.paste(text, target, after, &mut steps);
         self.mark("paste_finished");
-        let report = report?;
+        let report = report.inspect_err(|_| {
+            self.evidence
+                .insert("failed_paste_timings".into(), json!(steps));
+        })?;
         let start = self.timings["paste_started"];
         let released = self.timings.get("key_released").copied();
         let sent = start + u128::from(report.paste_sent_ms);
@@ -1035,7 +1048,11 @@ impl<P: Ports> Job<P> {
                 .insert("release_to_paste_ms", sent.saturating_sub(released));
         }
         // An unreadable or reformatted field has no observed insertion timestamp.
-        if let Some(ms) = report.paste_observed_ms {
+        if report.paste_outcome == duma_platform::PasteOutcome::Confirmed
+            && let Some(ms) = report
+                .paste_observed_ms
+                .filter(|ms| *ms >= report.paste_sent_ms)
+        {
             let observed = start + u128::from(ms);
             self.timings.insert("press_to_observed_ms", observed);
             if let Some(released) = released {

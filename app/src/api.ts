@@ -10,7 +10,7 @@ export type Rating = { helpful: boolean; note: string; attachments?: Attachment[
 export type HistoryItem = {
   id: string;
   can_choose_retry: boolean;
-  source_run_id?: string;
+  source_run_id: string | null;
   root: string;
   stages: string[];
   variants: (string | null)[];
@@ -46,6 +46,8 @@ export type Status = {
   accessibility_trusted: boolean;
   listener_running: boolean;
   shortcut_errors: [keyof Settings["hotkeys"], string][];
+  missing_shortcuts: (keyof Settings["hotkeys"])[];
+  default_hotkeys: Settings["hotkeys"];
   busy: boolean;
   data_dir: string;
   logs_dir: string;
@@ -120,6 +122,7 @@ export const api = {
     }
     return status;
   },
+  cancelActive: () => invoke<void>("cancel_active"),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   signIn: () => invoke<void>("sign_in"),
