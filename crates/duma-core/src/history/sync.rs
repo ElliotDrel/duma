@@ -401,11 +401,16 @@ pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
         }),
         "invalid recovery response"
     );
-    receive(paths, &[], &rows, false)?;
+    receive(paths, &[], &rows, Page::Partial)?;
     Ok(())
 }
 
-fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<bool> {
+enum Page {
+    Partial,
+    Complete,
+}
+
+fn receive(paths: &Paths, sent: &[Row], rows: &[Row], page: Page) -> Result<bool> {
     let mut db = open(paths)?;
     let tx = db.transaction()?;
     for r in sent {
@@ -461,7 +466,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<
         )?;
         changed = true;
     }
-    if complete && publish_dictionary(paths, &tx)? {
+    if matches!(page, Page::Complete) && publish_dictionary(paths, &tx)? {
         changed = true;
     }
     if let Some(seq) = rows.iter().map(|r| r.seq).max() {
@@ -591,7 +596,8 @@ async fn exchange(
         let active = Arc::clone(session);
         if tokio::task::spawn_blocking(move || {
             let _lease = active.lease(Some(owner))?;
-            let changed = receive(&root, &batch, &rows, !fetch)?;
+            let page = if fetch { Page::Partial } else { Page::Complete };
+            let changed = receive(&root, &batch, &rows, page)?;
             if expanded {
                 open(&root)?.execute(
                     "INSERT OR REPLACE INTO offsets VALUES('limit',?1)",

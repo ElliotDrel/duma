@@ -22,6 +22,19 @@ fn rules_use_earliest_longest_whole_phrases_and_skip_protected_tokens() {
     assert_eq!(ids.len(), 4);
     assert_eq!(ids[0], ids[1]);
     assert_eq!(book.apply(&result).1, Vec::<Uuid>::new());
+    for (source, expected) in [
+        ("(aky flow)", "(Akiflow)"),
+        ("**aky flow**", "**Akiflow**"),
+        ("- aky flow", "- Akiflow"),
+        ("Hello - aky flow", "Hello - Akiflow"),
+        (
+            "Try (aky flow), then **aky flow**.",
+            "Try (Akiflow), then **Akiflow**.",
+        ),
+        ("Heading\n  * aky flow", "Heading\n  * Akiflow"),
+    ] {
+        assert_eq!(book.apply(source).0, expected);
+    }
     for source in [
         "snaky",
         "aky\u{301}",
@@ -37,6 +50,19 @@ fn rules_use_earliest_longest_whole_phrases_and_skip_protected_tokens() {
         "aky-1",
         "aky()",
         "fn(aky)",
+        "fn(aky flow)",
+        "fn(a, aky flow, b)",
+        "2 * (aky flow)",
+        "x - aky flow",
+        "12 - aky flow",
+        "2**aky flow**3",
+        "aky-name",
+        "foo-aky",
+        "aky flow-bar",
+        "a*aky*b",
+        "<p>aky flow</p>",
+        r#"<a title="use aky flow now">text</a>"#,
+        "[aky flow](https://example.org/aky)",
         "2 * aky = 4",
         "foo.aky",
         "2+2= myemail",
@@ -156,9 +182,9 @@ fn snapshots_are_immutable_and_readable_during_a_write() {
     let writer = WRITER.lock().unwrap();
     let last = profile.snapshot();
     drop(writer);
-    assert!(empty.keywords.is_empty());
+    assert_eq!(empty.keywords.len(), 0);
     assert_eq!(first.keywords, ["Akiflow"]);
-    assert!(last.keywords.is_empty());
+    assert_eq!(last.keywords.len(), 0);
 }
 
 #[test]
@@ -170,7 +196,7 @@ fn usage_and_unconfirmed_corrections_stay_out_of_sync() {
         term: "Supabase".into(),
     };
     Dictionary::change(root, 0, correction()).unwrap();
-    assert!(Dictionary::sync_changes(root).unwrap().is_empty());
+    assert_eq!(Dictionary::sync_changes(root).unwrap().len(), 0);
     let book = Dictionary::change(root, 1, correction()).unwrap();
     book.record(root, "Supabase").unwrap();
     let saved = Dictionary::load(root).unwrap();
@@ -208,6 +234,32 @@ fn learned_phrases_and_punctuated_terms_compete_for_bounded_hints() {
     assert_eq!(latest.hints("")[0], "Duma.Dev");
     latest.record(root, "Just Duma").unwrap();
     assert_eq!(Dictionary::load(root).unwrap().entries[1].uses, 1);
+}
+
+#[test]
+fn old_files_cannot_send_invalid_terms_to_speech_or_polish() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut book = Dictionary::default();
+    for term in [
+        "Akiflow",
+        "",
+        " ",
+        "a\nb",
+        "a\u{2028}b",
+        "<bad>",
+        &"x".repeat(129),
+    ] {
+        book.entries.push(Entry::new(term.to_owned()));
+    }
+    std::fs::write(
+        root.join("dictionary.json"),
+        serde_json::to_vec(&book).unwrap(),
+    )
+    .unwrap();
+    let snapshot = ProfileDictionary::open(root).snapshot();
+    assert_eq!(snapshot.keywords, ["Akiflow"]);
+    assert_eq!(snapshot.hints("bad"), ["Akiflow"]);
 }
 
 #[test]
