@@ -16,7 +16,11 @@ The test build is for invited testers on Apple silicon Macs. It uses production 
 
 1. Open the [Mac builds](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) while signed in to GitHub. Choose the successful run with the build ID you were given. GitHub calls this ID a commit.
 2. Under **Artifacts**, choose `Duma-mac-<commit>`. Downloads expire after seven days. If the build is missing or expired, ask for a fresh link to the approved build.
-3. Unzip the download and open `Duma.dmg`. Drag Duma to **Applications**, eject the disk image, then open Duma from **Applications**. If macOS blocks the app, report the message to the person who provided the build.
+3. Unzip the download and open `Duma.dmg`. Drag Duma to **Applications**, eject the disk image, then open Duma from **Applications**.
+
+If macOS can’t verify the developer or check Duma for malware, confirm the GitHub run and commit match your invitation. Only if you trust the source and the download is unchanged, go to **System Settings → Privacy & Security**. Under **Security**, find Duma, choose [**Open Anyway**](https://support.apple.com/en-us/102445) and confirm.
+
+If macOS reports damage or detects malware, stop. Report that alert, any uncertainty about the build or any remaining error to the person who sent it.
 
 ## First run
 
@@ -29,9 +33,9 @@ Open Duma from Spotlight, the Dock or Applications on Mac, or from the system tr
 ### Try your first edit
 
 1. Open a blank TextEdit document. Hold the dictation shortcut shown in Duma, say “The meeting starts at two” and release. Check that the words appear once at the cursor.
-2. On a new line, type “See you tomorow.” If TextEdit fixes the typo first, paste the misspelled sentence from this guide.
+2. On a new line, type `See you tomorow.` If TextEdit fixes the typo first, paste the misspelled sentence from this guide.
 3. Select just that sentence and press your Spell Check shortcut (**⌘⌥U** by default). If Duma asks about formatting, choose **Replace as plain text** for this example.
-4. Check that the line reads “See you tomorrow.” Open **History** in Duma and find both results.
+4. Check that the line reads `See you tomorrow.` Open **History** in Duma and find both results.
 
 ### If you get stuck
 
