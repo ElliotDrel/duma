@@ -61,10 +61,10 @@ function Overlay() {
   }, [editing, rows, visibleResults, notice, stack.open]);
 
   useEffect(() => {
-    // Standalone messages already have a native timeout. During review the
-    // native window defers to React, independent of result hover and grace.
+    // A later result can cancel the native hide. Expire the message from
+    // its arrival time even when no review was open yet.
     const delay = noticeDelay(event);
-    if (!active.current || delay === null) return;
+    if (delay === null) return;
     const timer = window.setTimeout(() => {
       setEvent(current => current === event ? { type: "idle" } : current);
     }, delay);
