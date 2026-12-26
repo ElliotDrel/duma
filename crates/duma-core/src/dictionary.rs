@@ -470,9 +470,8 @@ impl Dictionary {
         Ok(())
     }
 
-    fn merge_entry(&mut self, id: Uuid, revision: Uuid, data: Value) -> Result<()> {
+    pub(crate) fn decode_entry(id: Uuid, revision: Uuid, data: Value) -> Result<Option<Entry>> {
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Saved {
             term: String,
             alias: Option<String>,
@@ -480,16 +479,6 @@ impl Dictionary {
         }
         let saved: Option<Saved> = serde_json::from_value(data)?;
 
-        let current = self
-            .entries
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| e.revision)
-            .or_else(|| self.removed.get(&id).copied());
-        if current.is_some_and(|v| v >= revision) {
-            return Ok(());
-        }
-        self.entries.retain(|e| e.id != id);
         if let Some(saved) = saved {
             let alias = saved.alias.as_deref().map(checked).transpose()?;
             if let Some(a) = &alias {
@@ -500,7 +489,7 @@ impl Dictionary {
                 alias.is_none() || learned_from.is_none(),
                 "A learned hint cannot force a change."
             );
-            self.entries.push(Entry {
+            Ok(Some(Entry {
                 id,
                 term: checked(&saved.term)?,
                 alias,
@@ -509,7 +498,26 @@ impl Dictionary {
                 uses: 0,
                 last: revision,
                 revision,
-            });
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn merge_entry(&mut self, id: Uuid, revision: Uuid, data: Value) -> Result<()> {
+        let entry = Self::decode_entry(id, revision, data)?;
+        let current = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.revision)
+            .or_else(|| self.removed.get(&id).copied());
+        if current.is_some_and(|v| v >= revision) {
+            return Ok(());
+        }
+        self.entries.retain(|e| e.id != id);
+        if let Some(entry) = entry {
+            self.entries.push(entry);
             self.removed.remove(&id);
         } else {
             self.removed.insert(id, revision);

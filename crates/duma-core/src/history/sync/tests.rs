@@ -356,6 +356,16 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
         });
         receive(&p, &[], &rows, true)?;
         let reopened = profile(&dir, owner);
+        assert!(!history::require_run(&reopened, id)?.eligible());
+        if status == "failed" && stage == "delivery" {
+            let original = tempfile::tempdir()?;
+            let device = profile(&original, owner);
+            crate::log::append(
+                &device.logs().join("duma-2026-12-25.jsonl"),
+                &rows.last().unwrap().data,
+            )?;
+            assert!(history::require_run(&device, id)?.eligible());
+        }
         for latest in [
             crate::backend::Latest::Dictation,
             crate::backend::Latest::Result,
@@ -413,7 +423,8 @@ fn reject_incomplete_attachment_set_without_leaving_an_orphan() -> Result<()> {
         kind: "feedback".into(),
         data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":id,"name":"a.txt"},{"id":missing,"name":"b.txt"}]},"files":{(id.to_string()):"YQ=="}}),
     };
-    assert!(receive(&paths, &[], &[row], true).is_err());
+    assert!(!receive(&paths, &[], &[row], true)?);
+    assert_eq!(pending(&paths)?.0, 1);
     assert!(history::attachment(&paths, run, id).is_err());
     assert!(super::submitted(&paths, run)?.is_none());
     Ok(())
@@ -531,5 +542,124 @@ fn discard_requires_the_same_draft_and_keeps_submitted_attachments() -> Result<(
     assert!(history::attachment(&p, id, drop_id).is_err());
     assert!(history::attachment(&p, id, keep).is_ok());
     assert!(history::require_run(&p, id)?.draft.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let local_id = local(&paths)?;
+    let service = Service::default();
+    let id = Uuid::now_v7();
+    let term = Uuid::now_v7();
+    {
+        let mut store = service.0.lock().unwrap();
+        for (kind, key, data) in [
+            ("choice", id, json!({"run":id,"edits":16})),
+            ("choice", id, json!({"run":"broken","edits":1})),
+            ("dictionary", id, json!({"entry":{"term":false}})),
+            ("setting", id, json!({"enabled":"yes"})),
+            (
+                "run",
+                id,
+                json!({"event":"run_completed","run_id":id,"run":{"action":"dictate","outcome":{"status":"completed","output_text":"hidden"}},"evidence":{"target":{"secure":true}}}),
+            ),
+            (
+                "dictionary",
+                term,
+                json!({"entry":{"term":"Akiflow","future":42}}),
+            ),
+            ("setting", Uuid::from_u128(1), json!({"enabled":true})),
+        ] {
+            store.seq += 1;
+            let seq = store.seq;
+            store.rows.push(json!({"kind":kind,"id":key,"owner":owner,"revision":Uuid::now_v7(),"data":data,"seq":seq}));
+        }
+    }
+    exchange(&paths, owner, &login(owner), &service).await?;
+    let reopened = profile(&dir, owner);
+    let (cursor, batch) = pending(&reopened)?;
+    assert!(batch.is_empty());
+    assert_eq!(cursor, i64::try_from(service.0.lock().unwrap().seq)?);
+    assert!(history::find(&reopened, id)?.is_none());
+    assert!(history::versions::choices(&reopened)?.is_empty());
+    assert!(history::find(&reopened, local_id)?.is_some());
+    assert_eq!(super::Dictionary::sync_changes(&reopened.root)?.len(), 1);
+    let mut config = Settings::default();
+    restore(&reopened, &mut config)?;
+    assert!(config.math_dictation);
+    Ok(())
+}
+
+#[test]
+fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let db = super::open(&paths)?;
+    db.execute(
+        "INSERT INTO writing VALUES('dictionary',?1,?1,?2,2)",
+        [
+            Uuid::now_v7().to_string(),
+            json!({"entry":{"term":""}}).to_string(),
+        ],
+    )?;
+    let row = super::Row {
+        id: Uuid::now_v7(),
+        revision: Uuid::now_v7(),
+        seq: 7,
+        kind: "dictionary".into(),
+        data: json!({"entry":{"term":"Bravo"}}),
+    };
+    assert!(receive(&paths, &[], &[row], true)?);
+    assert_eq!(super::Dictionary::sync_changes(&paths.root)?.len(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM writing WHERE dirty=2", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let id = local(&paths)?;
+    let file = Uuid::now_v7();
+    let rows = [super::Row {
+        id,
+        revision: Uuid::now_v7(),
+        seq: 4,
+        kind: "feedback".into(),
+        data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":file,"name":"a.txt"}]},"files":{(file.to_string()):"YQ=="}}),
+    }];
+    let db = super::open(&paths)?;
+    let (_, batch) = pending(&paths)?;
+    assert!(!batch.is_empty());
+    db.execute_batch("CREATE TRIGGER fail_store BEFORE INSERT ON writing WHEN NEW.kind='feedback' BEGIN SELECT RAISE(ABORT,'blocked'); END;")?;
+    assert!(receive(&paths, &batch, &rows, true).is_err());
+    assert!(history::attachment(&paths, id, file).is_err());
+    let (cursor, retry) = pending(&paths)?;
+    assert_eq!(cursor, 0);
+    assert_eq!(retry.len(), batch.len());
+    db.execute_batch("DROP TRIGGER fail_store;")?;
+    assert!(receive(&paths, &retry, &rows, true)?);
+    assert_eq!(pending(&paths)?.0, 4);
+    assert_eq!(fs::read(history::attachment(&paths, id, file)?)?, b"a");
+    Ok(())
+}
+
+#[test]
+fn untrusted_envelope_stops_progress_but_an_unknown_record_advances() -> Result<()> {
+    let owner = Uuid::now_v7();
+    let page = json!({"owner":owner,"rows":[{"seq":2,"future":true}]});
+    assert_eq!(super::page_rows(&page, 1)?[0].seq, 2);
+    assert!(super::page_rows(&page, 2).is_err());
+    let wrong = json!({"owner":owner,"rows":[{"seq":2,"owner":Uuid::now_v7()}]});
+    assert!(super::page_rows(&wrong, 1).is_err());
+    assert!(!super::files::permitted("NUL.txt", b"x"));
+    assert!(!super::files::permitted("bad?.txt", b"x"));
     Ok(())
 }

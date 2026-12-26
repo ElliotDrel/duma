@@ -393,9 +393,8 @@ pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
 
 /// A late provider answer needs evidence from this device, not a replicated failure.
 pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<Option<Uuid>> {
-    Ok(read(paths, 1, None, |item| {
-        item.paste_source != PasteSource::Synced
-            && (latest != Latest::Dictation || item.action == "dictate")
+    Ok(read_local(paths, 1, None, &|item| {
+        latest != Latest::Dictation || item.action == "dictate"
     })?
     .pop()
     .filter(|item| item.paste_source == PasteSource::ServerAfterTimeout)
@@ -405,18 +404,17 @@ pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<O
 pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
     Ok(read(paths, 1, None, |item| {
         item.eligible()
-            && !(item.paste_source == PasteSource::Synced && item.outcome == "not_pasted")
             && (latest != Latest::Dictation
                 || (item.action == "dictate" && item.original.is_some()))
     })?
     .pop())
 }
 
-fn read(
+fn read_local(
     paths: &Paths,
     limit: usize,
     wanted: Option<Uuid>,
-    include: impl Fn(&HistoryItem) -> bool,
+    include: &impl Fn(&HistoryItem) -> bool,
 ) -> io::Result<Vec<HistoryItem>> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(paths.logs())? {
@@ -430,7 +428,6 @@ fn read(
         }
     }
     logs.sort_unstable();
-    let choices = versions::choices(paths)?;
     let needle = wanted.map(|id| id.to_string());
     let mut history = Vec::new();
     'local: for log in logs.into_iter().rev() {
@@ -442,17 +439,30 @@ fn read(
             {
                 continue;
             }
-            if let Some(mut item) = history_item(paths, line)
+            if let Some(item) = history_item(paths, line)
                 && wanted.is_none_or(|id| id == item.id)
                 && include(&item)
             {
-                item.select(&choices);
                 history.push(item);
                 if history.len() == limit {
                     break 'local;
                 }
             }
         }
+    }
+    Ok(history)
+}
+
+fn read(
+    paths: &Paths,
+    limit: usize,
+    wanted: Option<Uuid>,
+    include: impl Fn(&HistoryItem) -> bool,
+) -> io::Result<Vec<HistoryItem>> {
+    let mut history = read_local(paths, limit, wanted, &include)?;
+    let choices = versions::choices(paths)?;
+    for item in &mut history {
+        item.select(&choices);
     }
     let mut remote = 0;
     sync::remote(paths, wanted, |line| {

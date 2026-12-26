@@ -336,8 +336,55 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
     Ok((cursor, batch))
 }
 
+fn choice(data: &Value) -> Option<(Uuid, u8)> {
+    let run = Uuid::parse_str(data["run"].as_str()?).ok()?;
+    let mask = u8::try_from(data["edits"].as_u64()?).ok()?;
+    (mask < 16).then_some((run, mask))
+}
+
+fn valid_run(row: &Row) -> bool {
+    let data = &row.data;
+    let evidence = &data["evidence"];
+    let outcome = &data["run"]["outcome"];
+    let known = match outcome["status"].as_str() {
+        Some("completed" | "retried") => outcome["output_text"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        Some("failed" | "interrupted" | "cancelled") => true,
+        _ => outcome == "unchanged",
+    };
+    known
+        && data["run"]["audio"].is_null()
+        && evidence["partial_audio_ms"].is_null()
+        && data["run_id"] == row.id.to_string()
+        && data["event"] == "run_completed"
+        && matches!(
+            data["run"]["action"].as_str(),
+            Some("dictate" | "spell_check" | "solve_math")
+        )
+        && evidence["target"]["secure"] != true
+        && evidence["target_at_paste"]["secure"] != true
+        && evidence["field"]["is_secure"] != true
+        && evidence["excluded"] != true
+        && (data["run"]["action"] == "dictate" || data["run"]["outcome"]["status"] != "cancelled")
+}
+
+fn valid_term(id: Uuid, revision: Uuid, data: &Value) -> bool {
+    data.get("entry")
+        .is_some_and(|entry| Dictionary::decode_entry(id, revision, entry.clone()).is_ok())
+}
+
 pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
     let rows: Vec<Row> = serde_json::from_value(Value::Array(records))?;
+    // A partial latest response must never substitute the default version.
+    ensure!(
+        rows.iter().all(|row| match row.kind.as_str() {
+            "choice" => choice(&row.data).is_some(),
+            "run" => valid_run(row),
+            _ => false,
+        }),
+        "invalid recovery response"
+    );
     receive(paths, &[], &rows, false)?;
     Ok(())
 }
@@ -368,22 +415,18 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<
         }
         let mut data = row.data.clone();
         match row.kind.as_str() {
-            "run" => ensure!(
-                data["run_id"] == id && data["event"] == "run_completed",
-                "invalid record"
-            ),
+            "run" if valid_run(row) => {}
             "choice" => {
-                let run: Uuid = serde_json::from_value(data["run"].clone())?;
-                let mask: u8 = serde_json::from_value(data["edits"].clone())?;
+                let Some((run, mask)) = choice(&data) else {
+                    continue;
+                };
                 tx.execute("INSERT INTO choices VALUES(?1,?2,?3,?4)
                     ON CONFLICT(root) DO UPDATE SET run=excluded.run,edits=excluded.edits,revision=excluded.revision
                     WHERE excluded.revision>choices.revision",params![id,run.to_string(),mask,revision])?;
             }
-            "feedback" => files::unpack(paths, row.id, &mut data, &mut incoming)?,
-            "setting" => ensure!(data["enabled"].is_boolean(), "invalid preference"),
-            "dictionary" => {
-                ensure!(data.get("entry").is_some(), "missing term");
-            }
+            "feedback" if files::unpack(paths, row.id, &mut data, &mut incoming)? => {}
+            "setting" if data["enabled"].is_boolean() => {}
+            "dictionary" if valid_term(row.id, row.revision, &data) => {}
             _ => continue,
         }
         tx.execute(
@@ -411,22 +454,59 @@ fn publish_dictionary(paths: &Paths, db: &Connection) -> Result<bool> {
     let mut rows = q.query([])?;
     let mut terms = vec![];
     while let Some(row) = rows.next()? {
-        let data: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        terms.push((
-            Uuid::parse_str(&row.get::<_, String>(0)?)?,
-            Uuid::parse_str(&row.get::<_, String>(1)?)?,
-            data["entry"].clone(),
-        ));
+        let (Ok(id), Ok(revision)) = (
+            Uuid::parse_str(&row.get::<_, String>(0)?),
+            Uuid::parse_str(&row.get::<_, String>(1)?),
+        ) else {
+            continue;
+        };
+        // Older clients could persist unvalidated entries between pages.
+        if let Some(raw) = row.get::<_, Option<String>>(2)?
+            && let Ok(data) = serde_json::from_str::<Value>(&raw)
+            && valid_term(id, revision, &data)
+        {
+            terms.push((id, revision, data["entry"].clone()));
+        }
     }
-    if terms.is_empty() {
-        return Ok(false);
-    }
+    let changed = !terms.is_empty();
     Dictionary::apply_sync(&paths.root, terms)?;
     db.execute(
         "UPDATE writing SET dirty=0 WHERE kind='dictionary' AND dirty=2",
         [],
     )?;
-    Ok(true)
+    Ok(changed)
+}
+
+// Sequence numbers belong to the RPC envelope. Only advance over an invalid
+// record if the server supplied a trustworthy, strictly increasing position.
+fn page_rows(response: &Value, mut since: i64) -> Result<Vec<Row>> {
+    let raw = response["rows"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing sync page"))?;
+    let mut rows = Vec::with_capacity(raw.len());
+    for value in raw {
+        ensure!(
+            value
+                .get("owner")
+                .is_none_or(|owner| owner == &response["owner"]),
+            "wrong owner"
+        );
+        let seq = value["seq"]
+            .as_i64()
+            .filter(|seq| *seq > since)
+            .ok_or_else(|| anyhow::anyhow!("invalid sync cursor"))?;
+        since = seq;
+        rows.push(
+            serde_json::from_value(value.clone()).unwrap_or_else(|_| Row {
+                kind: String::new(),
+                id: Uuid::nil(),
+                revision: Uuid::nil(),
+                data: Value::Null,
+                seq,
+            }),
+        );
+    }
+    Ok(rows)
 }
 
 const RPC: &str = "/rest/v1/rpc/sync_writing";
@@ -474,7 +554,7 @@ async fn exchange(
             .await
             .map_err(|_| anyhow::anyhow!("sync unavailable"))?;
         ensure!(response["owner"] == owner.to_string(), "wrong owner");
-        let rows: Vec<Row> = serde_json::from_value(response["rows"].clone())?;
+        let rows = page_rows(&response, page.unwrap_or(cursor))?;
         fetch = response["more"].as_bool().unwrap_or(!rows.is_empty());
         let expanded = page.is_some() && !fetch;
         if page.is_some() {

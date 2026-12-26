@@ -69,7 +69,7 @@ After **Needs work**, type a correction or explanation, or hold your displayed d
 
 ### Sync across computers
 
-Open History to check for new results. Duma queues completed writing, failures, retries, version choices, ratings and both Math mode preferences under the account that created them. Sync runs in the background. Until sync finishes, another device may show an older result. Settings shows a warning after repeated failures. Duma retries on its own, including after restarting. Offline, local results remain available.
+Open History to check for new results. Duma queues completed writing, failures, retries, version choices, ratings and both Math mode preferences under the account that created them. Sync runs in the background. Until sync finishes, another device may show an older result. Duma skips individual records it cannot read so other changes still arrive. A prepared result that failed to paste can be recovered on its original computer outside password fields. Repeated sync failures show a warning on all pages. Duma retries on its own, including after restarting. Offline, local results remain available.
 
 Only submitted notes and supported attachments travel with feedback. Duma checks PNG screenshots and UTF-8 text or Markdown files, up to 8 MiB combined per submission. Unsupported files and files beyond this limit stay on the computer where you attached them. Drafts, recordings, microphone choices and shortcut overrides stay local. Sync never calls a model or pastes a result.
 
