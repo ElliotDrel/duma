@@ -21,7 +21,10 @@ const orphans = new Map<string, Rating>();
 
 // One listener for the whole History list. A save in the other window can
 // update a displayed rating, but must never replace a note being written.
-const receive = new Map<string, (feedback: Rating) => void>();
+const receive = new Map<string, (feedback: Rating | null, discarded?: boolean) => void>();
+void listen<{ epoch: string; id: string; feedback: Rating | null }>("duma://draft-discarded", ({ payload }) => {
+  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback, true);
+});
 void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-saved", ({ payload }) => {
   if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback);
 });
@@ -121,7 +124,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     if (!current || uploading.current) return;
     await writes.current;
     try {
-      await api.feedback(id, current, "discard");
+      await api.feedback(id, current, "discard", local.current ?? null);
       if (draft.current !== current) return;
       local.current = null;
       saved.current = committed.current;
@@ -182,7 +185,20 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   }, [initial]);
 
   useEffect(() => {
-    receive.set(id, next => {
+    receive.set(id, (next, discarded) => {
+      if (discarded) {
+        const previous = local.current;
+        const matchesBackup = previous && draft.current && previous.helpful === draft.current.helpful &&
+          previous.note === draft.current.note && previous.attachments === draft.current.attachments;
+        const untouched = !writes.current && !uploading.current && (draft.current === saved.current || matchesBackup);
+        local.current = null;
+        committed.current = next;
+        if (untouched) {
+          saved.current = next;
+          close();
+          return;
+        }
+      }
       if (pending.has(id)) return;
       draft.current = committed.current = saved.current = next;
       setRating(next);

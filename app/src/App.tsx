@@ -112,11 +112,15 @@ export function App() {
 
   // Keep blur and click saves in order even when the first write is still pending.
   function save(next: Settings) {
+    const mathChanges: [boolean, boolean] = [
+      !!settings?.math_dictation !== !!next.math_dictation,
+      !!settings?.math_spell_check !== !!next.math_spell_check,
+    ];
     setValue(next);
     const pending = writes.current.then(async () => {
       try {
-        await api.saveSettings(next);
-        if (writes.current === pending) saved();
+        await api.saveSettings(next, mathChanges);
+        if (writes.current === pending) { saved(); await reload(); }
         void refresh();
       } catch (error) {
         clearTimeout(timeout.current);

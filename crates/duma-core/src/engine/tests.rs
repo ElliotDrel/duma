@@ -3746,3 +3746,21 @@ fn missing_terminal_response_never_replaces_a_safe_result() {
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
 }
+
+#[test]
+fn changing_a_device_setting_keeps_math_edits_from_a_newer_profile() {
+    let rig = Rig::new();
+    let mut stale = rig.engine.settings().unwrap();
+    let mut current = stale.clone();
+    current.math_dictation = !current.math_dictation;
+    current.math_spell_check = !current.math_spell_check;
+    rig.engine.set_settings(current.clone()).unwrap();
+    stale.show_menu_bar_icon = !stale.show_menu_bar_icon;
+    rig.engine
+        .edit_settings(stale.clone(), [false, false])
+        .unwrap();
+    let saved = rig.engine.settings().unwrap();
+    assert_eq!(saved.math_dictation, current.math_dictation);
+    assert_eq!(saved.math_spell_check, current.math_spell_check);
+    assert_eq!(saved.show_menu_bar_icon, stale.show_menu_bar_icon);
+}

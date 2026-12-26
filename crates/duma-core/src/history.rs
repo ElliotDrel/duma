@@ -475,8 +475,12 @@ fn read(
     Ok(history)
 }
 
-pub fn discard_draft(paths: &Paths, id: Uuid) -> io::Result<()> {
-    sync::discard(paths, id).map_err(io::Error::other)
+pub fn discard_draft(
+    paths: &Paths,
+    id: Uuid,
+    expected: Option<&Feedback>,
+) -> io::Result<Option<Feedback>> {
+    sync::discard(paths, id, expected).map_err(io::Error::other)
 }
 
 pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {

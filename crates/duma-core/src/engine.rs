@@ -201,7 +201,7 @@ enum Event {
         Vec<uuid::Uuid>,
         oneshot::Sender<Result<HashMap<String, String>>>,
     ),
-    Configure(Settings, mpsc::Sender<Result<()>>),
+    Configure(Settings, [bool; 2], mpsc::Sender<Result<()>>),
     Account(Option<(String, String)>, oneshot::Sender<Result<()>>),
     SettingsBlurred,
     ReserveRestart(Duration, mpsc::Sender<Option<OwnedRwLockWriteGuard<()>>>),
@@ -643,8 +643,12 @@ impl Engine {
 
     /// Saves and applies preferences.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
+        self.edit_settings(settings, [true, true])
+    }
+    /// Preserve shared preferences the form did not edit, even when a sync just arrived.
+    pub fn edit_settings(&self, settings: Settings, math_changes: [bool; 2]) -> Result<()> {
         let _activity = self.settings_activity()?;
-        self.request(|reply| Event::Configure(settings, reply))?
+        self.request(|reply| Event::Configure(settings, math_changes, reply))?
     }
     /// The verifier and one-time code stay in Rust.
     pub async fn sign_in(
@@ -801,18 +805,26 @@ impl State {
         })
     }
 
-    fn save_settings(&self, settings: &Settings) -> Result<()> {
+    fn save_settings(
+        &self,
+        settings: &mut Settings,
+        [dictation, spell_check]: [bool; 2],
+    ) -> Result<()> {
+        if !dictation {
+            settings.math_dictation = self.settings.math_dictation;
+        }
+        if !spell_check {
+            settings.math_spell_check = self.settings.math_spell_check;
+        }
         let save = || settings.save_profile(&self.device, &self.paths);
-        if self.owner.is_none()
-            || (self.settings.math_dictation == settings.math_dictation
-                && self.settings.math_spell_check == settings.math_spell_check)
-        {
+        if self.owner.is_none() {
             return save();
         }
-        crate::history::sync::settings(&self.paths, &self.settings, settings, save, || {
+        if crate::history::sync::settings(&self.paths, &self.settings, settings, save, || {
             self.settings.save_profile(&self.device, &self.paths)
-        })?;
-        self.session.sync.wake.notify_one();
+        })? {
+            self.session.sync.wake.notify_one();
+        }
         Ok(())
     }
 
@@ -888,8 +900,8 @@ impl State {
                     version: crate::APP_VERSION,
                 });
             }
-            Event::Configure(settings, reply) => {
-                let result = self.save_settings(&settings).map(|()| {
+            Event::Configure(mut settings, math_changes, reply) => {
+                let result = self.save_settings(&mut settings, math_changes).map(|()| {
                     #[cfg(target_os = "macos")]
                     if settings.hotkeys != self.settings.hotkeys {
                         self.checked_wispr = None;

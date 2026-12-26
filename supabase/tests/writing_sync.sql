@@ -51,6 +51,26 @@ begin
     assert public.latest_writing('dev',false,'00000000-0000-7000-8000-000000000003')#>>'{0,id}'='00000000-0000-7000-8000-000000000003';
     assert public.latest_writing('dev',false,'00000000-0000-7000-8000-000000000003')#>>'{0,output}'='late';
   end loop;
+  -- Omit transcripts on the newest dictations. Neither shortcut may select them.
+  insert into public.writing_state(owner,channel,kind,id,revision,data)
+    select a,'dev','run',('00000000-0000-7000-8000-'||lpad(i::text,12,'0'))::uuid,target,
+      '{"run":{"action":"dictate","outcome":{"status":"completed","output_text":"missing input"}}}'::jsonb
+      from generate_series(10,111) i;
+  assert public.latest_writing('dev',false)#>>'{0,id}'=target::text;
+  assert public.latest_writing('dev',true)#>>'{0,id}'=target::text;
+  -- The original run is now outside the 101-row History window.
+  reply:=public.sync_writing(a,'dev','[]',0,101);
+  assert jsonb_array_length(reply->'rows')=64 and (reply->>'more')::boolean;
+  pos:=(reply#>>'{rows,63,seq}')::bigint;
+  reply:=public.sync_writing(a,'dev','[]',pos,101);
+  assert jsonb_array_length(reply->'rows')=38 and not (reply->>'more')::boolean;
+  pos:=(reply#>>'{rows,37,seq}')::bigint;
+  reply:=public.sync_writing(a,'dev',jsonb_build_array(
+    change||jsonb_build_object('kind','feedback','data','{"feedback":{"helpful":true,"note":"older"}}'::jsonb),
+    change||jsonb_build_object('kind','choice','data',jsonb_build_object('run',target,'edits',0))
+  ),pos,101);
+  assert jsonb_array_length(reply->'rows')=2;
+  assert reply->'rows' @> '[{"kind":"feedback"},{"kind":"choice"}]'::jsonb;
   perform set_config('request.jwt.claim.sub',b::text,true);
   assert public.sync_writing(b,'dev','[]',0)->'rows'='[]'::jsonb;
   assert public.latest_writing('dev',false)='[]'::jsonb;
@@ -59,6 +79,8 @@ begin
     raise exception 'cross-owner write permitted';
   exception when insufficient_privilege then null;
   end;
+  delete from auth.users where id=a;
+  assert not exists(select 1 from public.writing_state where owner=a);
 end;
 $$;
 rollback;

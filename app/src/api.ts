@@ -109,7 +109,7 @@ export const api = {
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
-  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard") => invoke<void>("save_feedback", { id, feedback, purpose }),
+  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard", expected?: Rating | null) => invoke<void>("save_feedback", { id, feedback, purpose, expected }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
@@ -126,7 +126,7 @@ export const api = {
   },
   cancelActive: () => invoke<void>("cancel_active"),
   settings: () => invoke<Settings>("get_settings"),
-  saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  saveSettings: (settings: Settings, mathChanges: [boolean, boolean]) => invoke<void>("save_settings", { settings, mathChanges }),
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
   setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),

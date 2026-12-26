@@ -458,3 +458,35 @@ fn interrupted_dictionary_pages_never_enable_partial_rules() -> Result<()> {
     assert_eq!(Dictionary::sync_changes(&reopened.root)?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn discard_requires_the_same_draft_and_keeps_submitted_attachments() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let p = profile(&root, Uuid::now_v7());
+    let id = local(&p)?;
+    let keep = history::attach(&p, id, "saved.txt", b"saved")?;
+    let drop_id = history::attach(&p, id, "draft.txt", b"draft")?;
+    let saved = Feedback {
+        helpful: true,
+        note: "submitted".into(),
+        attachments: vec![Attachment {
+            id: keep,
+            name: "saved.txt".into(),
+        }],
+    };
+    history::submit_feedback(&p, id, &saved, history::Submission::Note)?;
+    let mut draft = saved.clone();
+    draft.attachments.push(Attachment {
+        id: drop_id,
+        name: "draft.txt".into(),
+    });
+    history::backup_feedback(&p, id, &draft)?;
+    assert!(history::discard_draft(&p, id, Some(&saved)).is_err());
+    assert!(history::attachment(&p, id, drop_id).is_ok());
+    assert_eq!(history::require_run(&p, id)?.draft.as_ref(), Some(&draft));
+    assert_eq!(history::discard_draft(&p, id, Some(&draft))?, Some(saved));
+    assert!(history::attachment(&p, id, drop_id).is_err());
+    assert!(history::attachment(&p, id, keep).is_ok());
+    assert!(history::require_run(&p, id)?.draft.is_none());
+    Ok(())
+}

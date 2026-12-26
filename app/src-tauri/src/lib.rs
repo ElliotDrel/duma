@@ -49,10 +49,11 @@ fn save_settings(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     settings: Settings,
+    math_changes: [bool; 2],
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
     let visible = settings.show_menu_bar_icon;
-    engine.set_settings(settings).map_err(err)?;
+    engine.edit_settings(settings, math_changes).map_err(err)?;
     if cfg!(target_os = "macos") {
         if let Some(tray) = app.tray_by_id("duma") {
             tray.set_visible(visible).map_err(err)?;
@@ -143,13 +144,32 @@ async fn save_feedback(
     id: uuid::Uuid,
     feedback: history::Feedback,
     purpose: String,
+    expected: Option<history::Feedback>,
 ) -> CommandResult<()> {
+    // Serialize attachment checks and discard cleanup across the two webviews.
+    static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let engine = engine.scoped(epoch);
     engine.flush_log();
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
     if purpose == "discard" {
-        return engine
-            .with_profile(|paths| history::discard_draft(paths, id).map_err(Into::into))
-            .map_err(err);
+        let committed = engine
+            .with_profile(|paths| {
+                history::discard_draft(paths, id, expected.as_ref()).map_err(Into::into)
+            })
+            .map_err(err)?;
+        let other = if window.label() == "overlay" {
+            "main"
+        } else {
+            "overlay"
+        };
+        let _ = window.emit_to(
+            other,
+            "duma://draft-discarded",
+            serde_json::json!({"epoch":epoch,"id":id,"feedback":committed}),
+        );
+        return Ok(());
     }
     if purpose == "draft" {
         return engine

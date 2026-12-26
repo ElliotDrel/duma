@@ -68,7 +68,10 @@ fn stage(db: &Connection, kind: &str, id: Uuid, revision: Uuid, data: &Value) ->
 }
 
 pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
-    let db = open(paths)?;
+    submitted_in(&open(paths)?, id)
+}
+
+fn submitted_in(db: &Connection, id: Uuid) -> Result<Option<Feedback>> {
     let previous: Option<String> = db
         .query_row(
             "SELECT json_extract(data,'$.feedback') FROM writing WHERE kind='feedback' AND id=?1",
@@ -81,9 +84,53 @@ pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
         .transpose()?)
 }
 
-pub(super) fn discard(paths: &Paths, id: Uuid) -> Result<()> {
-    open(paths)?.execute("DELETE FROM drafts WHERE id=?1", [id.to_string()])?;
-    Ok(())
+pub(super) fn discard(
+    paths: &Paths,
+    id: Uuid,
+    expected: Option<&Feedback>,
+) -> Result<Option<Feedback>> {
+    let mut db = open(paths)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let stored: Option<String> = tx
+        .query_row(
+            "SELECT data FROM drafts WHERE id=?1 AND submitted=0",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let draft: Option<Feedback> = stored.map(|s| serde_json::from_str(&s)).transpose()?;
+    ensure!(
+        draft.as_ref() == expected,
+        "The draft changed in another window. Reopen History."
+    );
+    let legacy = super::prior_feedback(paths, id);
+    let committed = submitted_in(&tx, id)?;
+    if draft.is_some() {
+        tx.execute(
+            "DELETE FROM drafts WHERE id=?1 AND submitted=0",
+            [id.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    if let Some(draft) = draft {
+        for file in draft.attachments {
+            if committed
+                .iter()
+                .chain(legacy.iter())
+                .any(|f| f.attachments.iter().any(|saved| saved.id == file.id))
+            {
+                continue;
+            }
+            // Remove only the exact file owned by this discarded local backup.
+            if let Ok(path) = super::attachment(paths, id, file.id)
+                && path.file_name().and_then(|n| n.to_str()) == Some(file.name.as_str())
+                && fs::remove_file(path).is_ok()
+            {
+                let _ = fs::remove_dir(super::attachment_dir(paths, id, file.id));
+            }
+        }
+    }
+    Ok(committed.or(legacy))
 }
 
 pub(super) fn backup(paths: &Paths, id: Uuid, feedback: &Feedback) -> Result<()> {
@@ -134,13 +181,18 @@ pub(crate) fn settings(
     new: &Settings,
     save: impl FnOnce() -> Result<()>,
     rollback: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let mut db = open(paths)?;
-    let tx = db.transaction()?;
-    for (id, before, after) in [
+) -> Result<bool> {
+    let fields = [
         (1, old.math_dictation, new.math_dictation),
         (2, old.math_spell_check, new.math_spell_check),
-    ] {
+    ];
+    if fields.iter().all(|(_, before, after)| before == after) {
+        save()?;
+        return Ok(false);
+    }
+    let mut db = open(paths)?;
+    let tx = db.transaction()?;
+    for (id, before, after) in fields {
         if before != after {
             stage(
                 &tx,
@@ -156,7 +208,7 @@ pub(crate) fn settings(
         rollback()?;
         return Err(error.into());
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn restore(paths: &Paths, current: &mut Settings) -> Result<()> {
