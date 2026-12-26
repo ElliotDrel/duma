@@ -15,8 +15,18 @@ fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
 }
 
 pub(super) fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
+    capture_with_permission(desktop, settings, |_| {})
+}
+
+pub(super) fn capture_with_permission(
+    desktop: &impl Ports,
+    settings: &Settings,
+    notify: impl FnOnce(bool),
+) -> Focus {
     let mut focus = desktop.focus();
-    if !redact_if_excluded(&mut focus, settings) && !focus.info.is_secure {
+    let permitted = !redact_if_excluded(&mut focus, settings) && !focus.info.is_secure;
+    notify(permitted);
+    if permitted {
         desktop.read(&mut focus);
     }
     focus

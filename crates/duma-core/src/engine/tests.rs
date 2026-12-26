@@ -72,6 +72,8 @@ struct World {
     change: TargetChange,
     /// Holds Copy on its own thread until the test releases it.
     held_copy: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    held_focus: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    pasted: Option<mpsc::Sender<()>>,
     app: String,
     secure: bool,
     switch_to: Option<String>,
@@ -79,6 +81,7 @@ struct World {
     requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
+    stop_error: Option<&'static str>,
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
@@ -236,11 +239,7 @@ impl Backend for Fake {
 }
 
 impl Ports for Fake {
-    fn record(
-        &self,
-        _device: Option<String>,
-        chunks: UnboundedSender<Vec<i16>>,
-    ) -> Result<ports::Stop> {
+    fn record(&self, _device: Option<String>, chunks: recording::Chunks) -> Result<ports::Stop> {
         self.world().recordings += 1;
         if let Some(error) = self.world().microphone_error.clone() {
             anyhow::bail!(error);
@@ -250,8 +249,12 @@ impl Ports for Fake {
             .samples
             .take()
             .unwrap_or_else(|| vec![0.2, 0.4]);
+        let stop_error = self.world().stop_error;
         Ok(Box::new(move || {
-            let _ = chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
+            chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
+            if let Some(error) = stop_error {
+                anyhow::bail!(error);
+            }
             Ok((samples, json!({"device_name":"fake"})))
         }))
     }
@@ -318,7 +321,7 @@ impl Ports for Fake {
         )
     }
     fn focus(&self) -> Focus {
-        let w = self.world();
+        let mut w = self.world();
         let mut focus = Focus::default();
         focus.app.pid = Some(1);
         // Simulate losing the original handle between preflight and dispatch.
@@ -328,6 +331,12 @@ impl Ports for Fake {
         focus.app.app_name = Some(w.app.clone());
         focus.app.window_title = Some("sensitive-title".into());
         focus.info.is_secure = w.secure || (w.change == TargetChange::Secure && w.reads > 0);
+        let held = w.held_focus.take();
+        drop(w);
+        if let Some((started, release)) = held {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(8)).unwrap();
+        }
         focus
     }
     fn read(&self, focus: &mut Focus) {
@@ -411,6 +420,9 @@ impl Ports for Fake {
         }
         let saved = std::mem::replace(&mut w.clipboard, text.into());
         w.pastes.push((app, text.into()));
+        if let Some(pasted) = w.pasted.take() {
+            pasted.send(()).unwrap();
+        }
         let inserted = w
             .inserted_override
             .take()
@@ -1542,7 +1554,14 @@ fn secret_prefetched_once_and_replaced_near_expiry() {
 async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
     let rig = Rig::new();
     rig.dictate();
+    let paths = rig.client().protected_paths().unwrap();
+    let id = history_of(&rig)[0].id;
+    let original = history::audio(&paths, &id.to_string()).unwrap();
     rig.engine.sign_out().await.unwrap();
+    assert_eq!(
+        std::fs::read(paths.audio().join(format!("{id}.wav"))).unwrap(),
+        original
+    );
     assert!(rig.fake.world().keychain.is_none());
     assert!(!rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_none());
@@ -2265,6 +2284,7 @@ fn a7_excluded_dictation_and_paste_last_never_read_or_log_the_field() {
     rig.fake.world().app = "Bitwarden".into();
     rig.fake.world().before = "private-value".into();
     rig.dictate();
+    assert!(!history_of(&rig)[0].has_audio);
     rig.press(Action::PasteLast);
     rig.finish();
     let w = rig.fake.world();
@@ -2372,6 +2392,58 @@ fn a8_save_while_recording_keeps_cancel_and_cancel_saves_wav() {
     );
 }
 
+#[test]
+fn late_focus_after_cancel_preserves_only_permitted_audio_without_delaying_paste() {
+    for (app, secure, allowed) in [
+        ("Editor", false, true),
+        ("Editor", true, false),
+        ("Bitwarden", false, false),
+    ] {
+        let rig = Rig::new();
+        rig.assert_pasted(&rig.dictate(), "Hello, world!");
+        let paths = rig.client().protected_paths().unwrap();
+        let (entered, started) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let (paste, pasted) = mpsc::channel();
+        {
+            let mut w = rig.fake.world();
+            w.samples = Some(vec![0.2; 1200]);
+            w.held_focus = Some((entered, held));
+            w.pasted = Some(paste);
+            w.app = app.into();
+            w.secure = secure;
+        }
+        rig.press(Action::Dictate);
+        assert!(matches!(rig.next(), UiEvent::Listening));
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        rig.fake.world().app = "Editor".into();
+        rig.fake.world().secure = false;
+        rig.press(Action::Cancel);
+        rig.press(Action::PasteLast);
+        pasted.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Hold the original focus reply beyond the old post-stop cutoff.
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 1);
+        release.send(()).unwrap();
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        let cancelled = history_of(&rig)
+            .into_iter()
+            .find(|item| item.outcome == "cancelled")
+            .unwrap();
+        assert_eq!(cancelled.has_audio, allowed);
+        assert_eq!(rig.fake.world().pastes.len(), 2);
+        assert_eq!(
+            std::fs::read_dir(paths.audio()).unwrap().count(),
+            if allowed { 2 } else { 1 }
+        );
+        if allowed {
+            let audio = history::audio(&paths, &cancelled.id.to_string()).unwrap();
+            let wav = hound::WavReader::new(audio.as_slice()).unwrap();
+            assert_eq!(wav.duration(), 1200);
+        }
+    }
+}
+
 fn blocked(stage: Block, action: Action) -> Rig {
     let rig = Rig::new();
     let (tx, rx) = mpsc::channel();
@@ -2393,7 +2465,169 @@ fn a8_cancel_live_transcription() {
 }
 #[test]
 fn a8_cancel_polishing() {
-    cancel(&blocked(Block::Model, Action::Dictate));
+    let rig = blocked(Block::Model, Action::Dictate);
+    cancel(&rig);
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.outcome, "cancelled");
+    assert!(item.has_audio && item.original.is_some());
+    rig.fake.world().newest = Some(Ok(cloud_dictation(item.id, "cancelled", "cancelled")));
+    rig.fake.world().newest_dictation = Some(item.id);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn unreadable_log_cannot_replace_the_last_eligible_paste() {
+    let rig = Rig::new();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.runs();
+    let logs = rig.profile().join("logs");
+    std::fs::rename(&logs, rig.profile().join("unavailable")).unwrap();
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "unknown", "unknown")));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+}
+
+#[test]
+fn failed_terminal_write_blocks_only_that_remote_result_after_log_recovery() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.capture.save_audio = false;
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().live.text = " hello world ".into();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    let paths = rig.client().protected_paths().unwrap();
+    let previous = history_of(&rig)[0].id;
+    assert!(!job::pending_result(&paths, previous).exists());
+    history::set_version(&paths, previous, Version::Raw).unwrap();
+
+    let (entered, started) = mpsc::channel();
+    rig.fake.world().blocked = Some((Block::Model, entered));
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let marker = std::fs::read_dir(&paths.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "pending"))
+        .unwrap();
+    assert_eq!(marker.metadata().unwrap().len(), 0);
+    let cancelled = Uuid::parse_str(marker.file_stem().unwrap().to_str().unwrap()).unwrap();
+    assert!(!recording::marker(&paths, cancelled).exists());
+    let paused = rig.profile().join("paused");
+    std::fs::rename(paths.logs(), &paused).unwrap();
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    let other = Uuid::now_v7();
+    rig.client()
+        .log_event("shortcut_pressed", json!({"run_id":other}));
+    rig.engine.log.flush().recv().unwrap();
+    std::fs::rename(paused, paths.logs()).unwrap();
+    assert!(history::find(&paths, cancelled).unwrap().is_none());
+    assert!(marker.exists());
+    rig.fake.world().newest = Some(Ok(cloud_dictation(cancelled, "late result", "late result")));
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        rig.assert_pasted(&rig.finish(), " hello world ");
+    }
+
+    drop(rig.engine);
+    let rig = Rig::start(rig.dir);
+    rig.fake.world().newest = Some(Ok(cloud_dictation(cancelled, "late result", "late result")));
+    rig.fake.world().newest_dictation = Some(cancelled);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.fake.world().newest = Some(Ok(cloud_dictation(other, "cloud", "cloud")));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "cloud");
+}
+
+#[test]
+fn failed_interrupted_write_blocks_remote_paste_until_recovery_succeeds() {
+    let rig = Rig::new();
+    let paths = rig.client().protected_paths().unwrap();
+    let id = Uuid::now_v7();
+    let checkpoint = recording::marker(&paths, id);
+    std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
+    std::fs::write(&checkpoint, crate::log::now_rfc3339()).unwrap();
+    let path = paths.audio().join(format!("{id}.wav"));
+    let mut wav = hound::WavWriter::create(path, job::wav_spec()).unwrap();
+    wav.write_sample(1_i16).unwrap();
+    wav.finalize().unwrap();
+    // A directory at today's log path permits History reads but refuses append.
+    rig.engine.log.flush().recv().unwrap();
+    let paused = paths.root.join("paused");
+    std::fs::rename(paths.logs(), &paused).unwrap();
+    let date = crate::log::now_rfc3339();
+    std::fs::create_dir_all(paths.logs().join(format!("duma-{}.jsonl", &date[..10]))).unwrap();
+    assert!(recording::recover(&paths).is_err());
+    assert!(checkpoint.is_file());
+    std::fs::rename(paths.logs(), paths.root.join("blocked")).unwrap();
+    std::fs::rename(paused, paths.logs()).unwrap();
+    assert!(history::find(&paths, id).unwrap().is_none());
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, "late result", "late result")));
+    rig.fake.world().newest_dictation = Some(id);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    recording::recover(&paths).unwrap();
+    assert!(!checkpoint.exists());
+    assert_eq!(
+        history::find(&paths, id).unwrap().unwrap().outcome,
+        "interrupted"
+    );
+}
+
+#[test]
+fn cancelled_cloud_result_does_not_hide_an_earlier_dictation() {
+    let rig = Rig::new();
+    rig.fake.world().live.text = " hello world ".into();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    let (entered, started) = mpsc::channel();
+    rig.fake.world().blocked = Some((Block::Model, entered));
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.outcome, "cancelled");
+    rig.fake.world().newest = Some(Ok(cloud_dictation(item.id, "unconfirmed", "unconfirmed")));
+    rig.fake.world().newest_dictation = Some(item.id);
+    for (action, expected) in [
+        (Action::PasteLast, "Hello, world!"),
+        (Action::PasteRaw, " hello world "),
+    ] {
+        rig.press(action);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 3);
+}
+
+#[test]
+fn unplugged_mic_keeps_available_samples_without_delivery() {
+    let rig = Rig::new();
+    rig.fake.world().stop_error = Some("microphone disconnected");
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    let item = &history_of(&rig)[0];
+    assert!(item.has_audio && item.failure.is_some());
+    rig.fake.world().newest = Some(Ok(cloud_dictation(item.id, "late", "late")));
+    rig.fake.world().newest_dictation = Some(item.id);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 #[test]
 fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
@@ -2409,6 +2643,19 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     );
     cancel(&rig);
     assert_unlisted(&rig);
+    let id = serde_json::from_value(rig.runs()[0]["run_id"].clone()).unwrap();
+    let paths = rig.client().protected_paths().unwrap();
+    let stopped = history::find(&paths, id).unwrap().unwrap();
+    assert_eq!(stopped.action, "spell_check");
+    assert_eq!(stopped.outcome, "cancelled");
+    assert_eq!(stopped.original, None);
+    rig.fake.world().blocked = None;
+    rig.fake.world().newest = Some(Ok(
+        json!({"id":id, "mode":"spellcheck", "input":"late spelling", "output":"late spelling"}),
+    ));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
@@ -2494,7 +2741,7 @@ fn a11_headless_build_only_disables_the_native_microphone() {
         client: Http::new("http://127.0.0.1", "fake").unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
-    assert!(native.record(None, tx).is_err());
+    assert!(native.record(None, recording::Chunks::live(tx)).is_err());
     assert!(matches!(Rig::new().dictate(), UiEvent::Done { .. }));
 }
 
@@ -3657,6 +3904,13 @@ async fn sign_out_saves_a_second_recording_behind_a_stalled_first_job() {
     rig.engine.sign_out().await.unwrap();
     assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 2);
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.login(A).await;
+    let rows = history::recent(&paths).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(matches!(row.outcome.as_str(), "cancelled" | "interrupted"));
+        assert!(history::audio(&paths, &row.id.to_string()).is_ok());
+    }
 }
 
 #[tokio::test]
@@ -3674,6 +3928,65 @@ async fn sign_out_stops_capture_and_preserves_the_original_recording() {
             .count(),
         0
     );
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.engine.sign_out().await.unwrap();
+    rig.login(A).await;
+    let rows = history::recent(&paths).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].has_audio);
+    assert_eq!(rows[0].outcome, "cancelled");
+    assert!(history::audio(&paths, &rows[0].id.to_string()).is_ok());
+}
+
+#[tokio::test]
+async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result() {
+    let rig = Rig::new();
+    let paths = rig.client().protected_paths().unwrap();
+    let id = Uuid::now_v7();
+    let (allow, permission) = mpsc::channel();
+    allow.send(Some(true)).unwrap();
+    let mut chunks = recording::Chunks::live(tokio::sync::mpsc::unbounded_channel().0);
+    let capture = recording::Capture::start(
+        paths.clone(),
+        id,
+        crate::log::now_rfc3339(),
+        Arc::new(|_| {}),
+        (allow, permission),
+        &mut chunks,
+    )
+    .unwrap();
+    chunks.send(vec![123; 12_500]);
+    drop(chunks);
+    capture.transcript("partial speech");
+    let wav = capture.finish().await.unwrap().unwrap();
+    let bytes = std::fs::read(&wav).unwrap();
+
+    rig.engine.sign_out().await.unwrap();
+    rig.login(B).await;
+    assert!(recording::marker(&paths, id).exists());
+    assert!(history::require_run(&rig.client().protected_paths().unwrap(), id).is_err());
+    rig.engine.sign_out().await.unwrap();
+    rig.login(A).await;
+    assert!(!recording::marker(&paths, id).exists());
+    let row = history::require_run(&paths, id).unwrap();
+    assert_eq!(row.outcome, "interrupted");
+    assert_eq!(row.original.as_deref(), Some("partial speech"));
+    assert_eq!(history::audio(&paths, &id.to_string()).unwrap(), bytes);
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, "unconfirmed", "unconfirmed")));
+    rig.fake.world().newest_dictation = Some(id);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    let alternative = rig
+        .client()
+        .retry_recording(id, RetryMode::Full)
+        .await
+        .unwrap();
+    assert_ne!(alternative, id);
+    assert_eq!(std::fs::read(wav).unwrap(), bytes);
     assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
@@ -3701,7 +4014,6 @@ async fn switching_accounts_cancels_a_detached_history_retry() {
         panic!("missing dictation")
     };
     let a = rig.client();
-    a.flush_log();
     let paths = a.protected_paths().unwrap();
     let (entered, started) = mpsc::channel();
     let (fail, failure) = oneshot::channel();

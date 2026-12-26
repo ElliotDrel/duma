@@ -3,6 +3,7 @@ mod choice;
 mod job;
 mod ports;
 mod protected;
+mod recording;
 mod selection;
 pub use choice::{FormattingChoice, answer_formatting};
 #[cfg(test)]
@@ -710,14 +711,24 @@ impl State {
         self.settings = settings;
         self.settings_warning =
             warning.map(|error| format!("Writing paused. Review and save your settings. {error}"));
+        if self.owner.is_some() {
+            let _ = self.log.flush().recv();
+            if recording::recover(&self.paths).is_err() {
+                (self.ui)(UiEvent::message(
+                    Level::Warning,
+                    "Could not recover a recording. Check disk space and restart Duma.",
+                ));
+            }
+        }
     }
 
     async fn switch_profile(&mut self, ports: &impl Ports, queue: &mut Queue) {
         self.epoch = uuid::Uuid::now_v7();
         self.owner = self.session.account().owner;
         self.paths = self.device.scoped(self.owner);
-        self.load_profile();
+        // Drain the previous recorder before looking for interrupted work.
         queue.reset().await;
+        self.load_profile();
         self.shortcut_mode = ShortcutMode::Global;
         self.bind(ports, Mode::Idle);
         (self.ui)(UiEvent::AccountChanged);
@@ -1088,8 +1099,13 @@ impl State {
             // A newer job drops the previous sender. Only an explicit stop cancels.
             Ok(_) = cancel.wait_for(|r| *r == Recording::Stopped(None)) => None,
         };
-        // The microphone and local save have finished, even if an older paste is still pending.
+        // On revocation, finish the old owner's writer before signalling
+        // recorder completion. Never wait for an older job to paste.
+        let revoked = job.stop_if_revoked(action).await;
         drop(capture);
+        if revoked {
+            return UiEvent::Idle;
+        }
         job.mark("prepared");
         if let Some(wait) = prior {
             job.mark("order_wait_started");
@@ -1097,7 +1113,7 @@ impl State {
             job.mark("order_wait_done");
         }
         job.mark("delivery_queued");
-        tokio::task::spawn_blocking(move || {
+        let delivered = tokio::task::spawn_blocking(move || {
             job.mark("delivery_lock_started");
             let mut last = last.blocking_lock();
             // Escape while waiting for the clipboard must still cancel delivery.
@@ -1109,17 +1125,20 @@ impl State {
             if !repeat {
                 last.started = Some(last.started.map_or(id, |previous| previous.max(id)));
             }
-            let shown = job.finish(action, result, &mut last);
+            let outcome = job.deliver(action, result, &mut last);
             drop(last);
             if let Some(send) = send {
                 let _ = send.send(());
             }
-            shown
+            (job, outcome)
         })
-        .await
-        .unwrap_or_else(|_| {
-            UiEvent::message(Level::Error, "Couldn’t finish this result. Check History.")
-        })
+        .await;
+        // A cancelled recording can still be waiting for the key-down privacy
+        // check. Keep that wait in the owning queue, outside both paste locks.
+        match delivered {
+            Ok((job, outcome)) => job.finish(action, outcome).await,
+            Err(_) => UiEvent::message(Level::Error, "Couldn’t finish this result. Check History."),
+        }
     }
 
     fn reserve_when_idle(
