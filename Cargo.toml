@@ -22,7 +22,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [profile.release]
-lto = "thin"
+# The app waits on the network, not the CPU, so optimize for download size.
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
