@@ -10,7 +10,9 @@ pub enum Version {
     Edits(usize),
 }
 
-type Choices = HashMap<String, (String, usize)>;
+// Keep unreadable choices distinct from no preference. A damaged row must
+// neither hide the rest of History nor silently change what gets pasted.
+type Choices = HashMap<String, (String, Option<usize>)>;
 
 pub(super) fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
     let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
@@ -33,7 +35,7 @@ pub(super) fn choices(paths: &Paths) -> io::Result<Choices> {
         q.query_map([], |row| {
             Ok((
                 row.get(0)?,
-                (row.get(1)?, usize::from(row.get::<_, u8>(2)?)),
+                (row.get(1)?, row.get::<_, u8>(2).ok().map(usize::from)),
             ))
         })?
         .collect()
@@ -52,7 +54,10 @@ impl HistoryItem {
 
     pub(super) fn select(&mut self, choices: &Choices) {
         self.selected = match choices.get(&self.root.to_string()) {
-            Some((run, mask)) => (run == &self.id.to_string()).then_some(*mask),
+            Some((run, mask)) if run == &self.id.to_string() => {
+                mask.filter(|&i| self.variant(i).is_some_and(|text| !text.trim().is_empty()))
+            }
+            Some(_) => None,
             None => self
                 .eligible()
                 .then(|| self.variants.len().saturating_sub(1)),
@@ -115,7 +120,13 @@ pub(crate) fn preferred(paths: &Paths, item: &HistoryItem) -> io::Result<(Uuid, 
         let (run, _) = choices
             .get(&item.id.to_string())
             .ok_or_else(|| io::Error::other("Choice missing"))?;
-        chosen = require_run(paths, Uuid::parse_str(run).map_err(io::Error::other)?)?;
+        let id = Uuid::parse_str(run).map_err(io::Error::other)?;
+        if id == item.id {
+            return Err(io::Error::other(
+                "Choose a version in History before pasting.",
+            ));
+        }
+        chosen = require_run(paths, id)?;
         if chosen.root != item.id || chosen.outcome != "retried" {
             return Err(io::Error::other("Invalid retry"));
         }
@@ -257,6 +268,31 @@ mod tests {
             variants[6].as_deref(),
             Some(" teh writer42@example.org total 2+2=4")
         );
+    }
+
+    #[test]
+    fn unavailable_choices_stay_repairable_without_pasting_another_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: temp.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        let row = json!({"event":"run_completed","run_id":id,"started_at":"2026-12-25T00:00:00Z",
+            "run":{"action":"spell_check","outcome":{"status":"completed","output_text":"Hello"}},
+            "evidence":{"spell_input":"helo"}});
+        std::fs::write(paths.logs().join("duma-2026-12-25.jsonl"), row.to_string()).unwrap();
+        set_version(&paths, id, Version::Polished).unwrap();
+        let db = preferences(&paths).unwrap();
+        for mask in [2, -1, 256] {
+            db.execute("UPDATE choices SET edits=?1", [mask]).unwrap();
+            let item = require_run(&paths, id).unwrap();
+            assert_eq!(item.selected, None);
+            assert!(preferred(&paths, &item).is_err());
+        }
+        set_version(&paths, id, Version::Polished).unwrap();
+        let item = require_run(&paths, id).unwrap();
+        assert_eq!(preferred(&paths, &item).unwrap(), (id, "Hello".into()));
     }
 
     #[test]

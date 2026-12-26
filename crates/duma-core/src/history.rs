@@ -282,6 +282,24 @@ fn polish_label(row: &Value) -> Option<&'static str> {
     }
 }
 
+fn recording_info(paths: &Paths, row: &Value, id: Uuid) -> (Uuid, bool) {
+    let run = &row["run"];
+    // Each attempt has a separate run ID, but all retries share one WAV.
+    let reused = linked_run(&run["audio"], "reused");
+    let recording_id = reused.unwrap_or(id);
+    // Never use a path supplied by a log entry or the webview.
+    let has_audio = run["action"] == "dictate"
+        && (run["audio"]["saved"].is_string()
+            || reused.is_some()
+            || row["evidence"]["partial_audio_ms"].is_number())
+        && paths
+            .audio()
+            .join(format!("{recording_id}.wav"))
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file());
+    (recording_id, has_audio)
+}
+
 // Both the command and its button use the same input policy. A failed
 // transcription can include incomplete speech, unlike a failed cleanup.
 fn text_retry(
@@ -373,21 +391,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let (outcome, text) = output(action, result, evidence, original)?;
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
     let failure = failure_message(action, outcome, result);
-    // Each attempt has a separate run ID, but all retries share one WAV.
-    let reused = run["audio"]["reused"]
-        .as_str()
-        .and_then(|s| Uuid::parse_str(s).ok());
-    let recording_id = reused.unwrap_or(id);
-    // Never use a path supplied by a log entry or the webview.
-    let has_audio = action == "dictate"
-        && (run["audio"]["saved"].is_string()
-            || reused.is_some()
-            || evidence["partial_audio_ms"].is_number())
-        && paths
-            .audio()
-            .join(format!("{recording_id}.wav"))
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file());
+    let (recording_id, has_audio) = recording_info(paths, &row, id);
     let source_run_id = linked_run(evidence, "source_run_id");
     let root = linked_run(evidence, "root_run_id")
         .or(source_run_id)
