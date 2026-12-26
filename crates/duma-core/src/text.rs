@@ -371,11 +371,22 @@ fn schedule(words: &[String]) -> Option<(&[String], &[String])> {
 
 // Only drop an interruption of an ongoing verb phrase. "I like going",
 // "looks like" and "you know the password" all have substantive meanings.
-fn interruption(previous: Option<&String>, source: &[String]) -> Option<usize> {
-    let previous = previous?.as_str();
+fn interruption(before: &[String], source: &[String]) -> Option<usize> {
+    let previous = before.last()?.as_str();
     let ongoing = matches!(previous, "am" | "is" | "are" | "was" | "were");
     match source {
-        [like, verb, ..] if like == "like" && ongoing && verb.ends_with("ing") => Some(1),
+        // A suffix cannot distinguish an interruption from a comparison
+        // ("like nothing"). Keep only first-person plans and movement.
+        [like, going, to, _, ..]
+            if like == "like"
+                && going == "going"
+                && to == "to"
+                && matches!(before,[..,subject,verb] if
+                (subject=="i" && matches!(verb.as_str(),"am"|"was"))
+                || (subject=="we" && matches!(verb.as_str(),"are"|"were"))) =>
+        {
+            Some(1)
+        }
         [you, know, verb, ..]
             if you == "you"
                 && know == "know"
@@ -401,7 +412,7 @@ fn natural_cleanup(input: &[String], mut target: &[String], output: &str) -> boo
             // Bound the lookback and only remove an exact adjacent repetition.
             source = &source[n..];
             continue;
-        } else if let Some(n) = interruption(before.last(), source) {
+        } else if let Some(n) = interruption(before, source) {
             source = &source[n..];
             continue;
         } else if word == "new"
@@ -636,6 +647,13 @@ mod tests {
             assert_eq!(dictation_guard(spoken, result), Ok(()), "{spoken}");
         }
         for (spoken, result) in [
+            (
+                "this is like nothing I have seen",
+                "This is nothing I have seen.",
+            ),
+            ("it is like spring", "It is spring."),
+            ("this is like going to school", "This is going to school."),
+            ("I was like swimming", "I was swimming."),
             ("I like going", "I am going."),
             ("I like going", "I going."),
             ("it looks like rain", "It looks rain."),
