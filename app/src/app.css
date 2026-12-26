@@ -79,6 +79,24 @@ label { display: block; }
 .step select { min-width: 100px; }
 .step .row .error { width: 100%; }
 .shortcut { min-width: 122px; font-size: 13px; }
+.binding .shortcut:last-child { margin-right: 38px; }
+.binding > span { margin-right: auto; }
+.binding { justify-content: flex-end; flex-wrap: wrap; }
+.unbind { font-size: 18px; line-height: 18px; width: 30px; padding: 5px; color: var(--muted); }
+.shortcut-heading { margin: 16px 0 8px; }
+.shortcut-heading h2 { margin: 0; }
+.shortcut-heading button, .shortcut-warning button { font-size: 13px; }
+.workspace { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.workspace > main { flex: 1; }
+.shortcut-warning, .run-controls {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.shortcut-warning { background: color-mix(in srgb, var(--accent) 10%, var(--bg)); }
+.shortcut-warning strong { color: var(--accent); margin-right: auto; }
+@media (max-width: 720px) {
+  .shortcut-warning strong { width: 100%; }
+}
 .error { font-size: 13px; color: #b8402e; overflow-wrap: anywhere; }
 footer { margin-top: 12px; }
 footer small { margin-left: auto; }
