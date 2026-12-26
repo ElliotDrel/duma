@@ -29,7 +29,7 @@ Keep the [evaluation set](https://github.com/ElliotDrel/duma/issues/11) current 
 
 ## Personal dictionary
 
-Use one dictionary for transcription, polish and spell check, including manually typed text. Rank hints by context, frequency and recency without dropping rare terms. Learn reversible preferences automatically from repeated, reliable corrections. Only the writer can make a replacement unconditional. Apply explicit aliases and expansions locally, even when polish times out.
+Milestone 1 includes the [personal dictionary](https://github.com/ElliotDrel/duma/issues/3). Use one dictionary for transcription, polish and spell check, including manually typed text. Rank hints by context, frequency and recency without dropping rare terms. Learn reversible preferences automatically from repeated, reliable corrections. Only the writer can make a replacement unconditional. Apply explicit aliases and expansions locally, even when polish times out.
 
 ## Following a passage
 
@@ -41,7 +41,7 @@ Adding “PM” may reveal a preference. Changing Tuesday to Wednesday may refle
 
 ## Sync priorities
 
-Use one background sync path. Queue dictionary and preference edits immediately and the latest result immediately after insertion. Batch permitted History, diagnostics, feedback and evaluation data. Exclude audio from every sync path. Fetch on demand. Preserve pending work through interruptions without repeating model calls. Add live connections only if measured delays justify them.
+Use one background sync path. Queue dictionary and preference edits immediately and the latest result immediately after insertion. Batch permitted History, diagnostics, feedback and evaluation data. In Milestone 1, sync saved ratings, notes, corrections, submitted screenshots and permitted non-audio attachments privately by account, run and version. Verify interrupted uploads and retrieval on another device. Keep abandoned drafts, unsubmitted files and additional raw field context out of sync. Exclude audio from every sync path. Fetch on demand. Preserve pending work through interruptions without repeating model calls. Add live connections only if measured delays justify them.
 
 ## Who comes first
 
@@ -56,6 +56,12 @@ Elliot is willing to fund current users up to his existing provider limits. Defe
 Dictation and explicit Paste last commands use the current cursor when ready. Spell check, selection math and directed voice edits may change only the original, unchanged target. When that target is uncertain, leave it alone and offer manual recovery where permitted. Never steal focus or retry an uncertain paste automatically. A dispatched paste is distinct from verified insertion.
 
 These are product decisions. The [current implementation](architecture.md) can still paste a correction into a different app.
+
+Preserve the document’s formatting in Milestone 1. Follow the [Mac editor test plan](formatting-plan.md) built from Universal Spell Check’s field experience. If only formatting is at risk, offer a plain replacement or cancel. A changed or uncertain selection always prevents automatic replacement.
+
+## Surrounding context
+
+[Milestone 2 · #79](https://github.com/ElliotDrel/duma/issues/79) explores using the active editor or screen to improve polish while preserving intent. A deliberately submitted screenshot is feedback. Reading a screen for context requires a separate decision before capture.
 
 ## The writing flow
 
@@ -88,7 +94,7 @@ Keep one writing record from input through each transformation. Distinguish what
 
 **Paste last** uses the chosen version of the latest eligible completed result. Prioritize manual recovery immediately after a failed insertion where permitted. **Paste last raw dictation** skips later spelling checks. Cancelled runs are ineligible. Retries are linked alternatives until chosen. Preserve these rules across restarts and synced devices.
 
-Copying a version uses it once. Only **Use this version** changes the preference for that result. Keep both versions comparable even when raw is preferred. Browsing, playback and retries never silently change the choice.
+Copying a version uses it once. The planned **Use this version** action would set the preference for that result. Today the [History controls](guide.md#history-and-recovery) are **Remove AI Polish** and **Add AI Polish**. Keep both versions comparable even when raw is preferred. Browsing, playback and retries never silently change the choice.
 
 ## Writing checks
 
