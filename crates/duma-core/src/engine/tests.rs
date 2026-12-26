@@ -2418,13 +2418,11 @@ async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
         let id = history_of(&rig)[0].id;
         for mode in [RetryMode::Polish, RetryMode::Full] {
             rig.engine.retry_recording(id, mode).await.unwrap();
-            let items = history_of(&rig);
-            assert_eq!(items[0].original.as_deref(), Some(source));
-            if mode == RetryMode::Polish {
-                assert!(items[0].failure.is_some());
-            } else {
-                assert_eq!(items[0].text, fallback);
-            }
+            let retry = history_of(&rig).remove(0);
+            assert_eq!(retry.original.as_deref(), Some(source));
+            assert!(retry.failure.unwrap().contains("changed too much"));
+            assert_eq!(retry.text, "");
+            assert_eq!(retry.text_retry, Some(RetryMode::Polish));
             assert_eq!(rig.fake.world().pastes.len(), 1);
         }
         let restarted = Rig::new();
@@ -3461,6 +3459,58 @@ async fn history_retries_an_existing_wav_without_recording_or_pasting() {
     assert_eq!(w.pastes.len(), 0);
     assert_eq!(w.requests.len(), 2);
     assert_eq!(w.requests[0]["context"], json!({}));
+}
+
+#[tokio::test]
+async fn audio_retry_polish_timeout_keeps_the_transcript_without_resending_audio() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.samples = Some(vec![0.25; 12_500]);
+        w.live.error = Some("disconnected".into());
+    });
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    let source = history_of(&rig)[0].id;
+    {
+        let mut w = rig.fake.world();
+        w.live.error = None;
+        w.live.item_id = Some("recovered".into());
+        w.live.text = "  recovered speech  ".into();
+        w.model_error = Some(Error::Timeout);
+    }
+    let failed = rig
+        .engine
+        .retry_recording(source, RetryMode::Full)
+        .await
+        .unwrap();
+    let row = history_of(&rig).remove(0);
+    assert_eq!(row.id, failed);
+    assert_eq!(row.outcome, "failed");
+    assert!(row.failure.unwrap().contains("may have been charged"));
+    assert_eq!(row.original.as_deref(), Some("  recovered speech  "));
+    assert_eq!(row.text_retry, Some(RetryMode::Polish));
+    assert_eq!(row.recording_id, source);
+    let run = &rig.runs()[1];
+    assert_eq!(run["run"]["outcome"]["stage"], "polish");
+    assert_eq!(run["evidence"]["transcript"]["item_id"], "recovered");
+    {
+        let mut w = rig.fake.world();
+        assert_eq!(w.requests.len(), 1);
+        w.model_error = None;
+        w.answer = "Recovered speech.".into();
+    }
+    rig.engine
+        .retry_recording(failed, RetryMode::Polish)
+        .await
+        .unwrap();
+    let recovered = history_of(&rig).remove(0);
+    assert_eq!(recovered.text, "Recovered speech.");
+    assert_eq!(recovered.source_run_id, Some(failed));
+    assert_eq!(recovered.root, source);
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 2);
+    assert!(w.requests.iter().all(|r| r["text"] == "recovered speech"));
+    assert_eq!(w.keywords.len(), 2); // One microphone stream and one audio retry.
+    assert_eq!(w.recordings, 1);
+    assert_eq!(w.pastes.len(), 0);
 }
 
 #[tokio::test]

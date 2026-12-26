@@ -73,11 +73,11 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 - **Retry polish** uses a complete transcript, including after failed polish. Older interrupted attempts and cancelled attempts synced from another computer may contain only part of what you said. You can still copy that text or retry the recording on the original computer.
 - **Retry spell check** checks the saved selection again. Duma leaves the current field alone.
-- **Retry from audio** transcribes and polishes the original recording on this device. Only this option sends the recording.
+- **Retry from audio** transcribes and polishes the original recording on this device. Only this option sends the recording. If transcription succeeds but polish fails, choose **Retry polish** on the failed entry to reuse the new transcript without sending the recording again.
 
 Each retry uses paid AI, your current dictionary and the matching Math Mode setting. It saves a separate History entry without pasting or changing your preference. After a failed or cancelled original, copy the new text instead. If the original was excluded from History sync, its retries stay out of sync too. Duma never retries automatically when you reconnect. If only insertion failed, copy the prepared result for free.
 
-Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. A late answer never triggers a second paste.
+Duma requests AI polish for every valid, uncancelled live dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. A late answer never triggers a second paste.
 
 Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, Dictionary, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
 
