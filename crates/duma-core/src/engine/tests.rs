@@ -983,14 +983,16 @@ fn spell_check_leaves_new_selection_or_caret_untouched() {
 }
 
 #[test]
-fn short_complete_dictation_survives_stalled_cleanup() {
+fn provider_timeout_is_distinct_from_a_failed_or_rejected_edit() {
     let rig = Rig::new();
-    let (tx, _rx) = mpsc::channel();
-    rig.fake.world().blocked = Some((Block::Model, tx));
+    rig.fake.world().model_error = Some(Error::Timeout);
     rig.fake.world().live.text = "The blue elephant is yellow.".into();
     rig.assert_pasted(&rig.dictate(), "The blue elephant is yellow.");
     let run = &rig.runs()[0];
     assert!(run["timings"]["polish_timeout"].is_number());
+    assert!(run["timings"]["polish_done"].is_null());
+    assert_eq!(history_of(&rig)[0].polish, Some("timeout"));
+    assert_eq!(rig.fake.world().requests.len(), 1);
     assert!(run["timings"]["release_to_paste_ms"].is_number());
     assert_eq!(rig.fake.world().pastes.len(), 1);
 }
@@ -1015,17 +1017,18 @@ fn second_dictation_starts_while_first_is_polishing_and_pastes_in_order() {
     let rig = Rig::new();
     let (tx, rx) = mpsc::channel();
     rig.fake.world().live.text = "Hello, world!".into();
-    rig.fake.world().blocked = Some((Block::Model, tx));
+    let (fail, result) = oneshot::channel();
+    rig.fake.world().held_polish = Some((tx, result));
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
     rig.release();
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    rig.fake.world().blocked = None;
     rig.fake.world().live.text = "Another sentence.".into();
     rig.fake.world().answer = "Another sentence.".into();
     rig.press(Action::Dictate);
     assert!(matches!(rig.finish(), UiEvent::Listening));
     rig.release();
+    fail.send(Error::Timeout).unwrap();
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let w = rig.fake.world();
     assert_eq!(w.recordings, 2);
@@ -2020,6 +2023,7 @@ fn only_local_math_can_supply_an_answer() {
         rig.fake.world().live.text = "one hundred and twenty plus three equals".into();
         rig.fake.world().answer = model.into();
         rig.assert_pasted(&rig.dictate(), expected);
+        assert_eq!(rig.fake.world().requests.len(), 1);
         assert_eq!(
             rig.runs()[0]["evidence"]["guard_rejected"].is_string(),
             rejected
@@ -2054,6 +2058,8 @@ fn failed_polish_still_delivers_the_spoken_words() {
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     let pasted = rig.fake.world().pastes[0].1.clone();
     assert_eq!(pasted.trim(), crate::text::rules_cleanup(&spoken));
+    assert_eq!(history_of(&rig)[0].polish, Some("failed"));
+    assert_eq!(rig.fake.world().requests.len(), 1);
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.fake.world().pastes[1].1, pasted);

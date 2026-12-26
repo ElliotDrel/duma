@@ -144,8 +144,8 @@ impl<P: Ports> Job<P> {
                         .state
                         .text
                         .as_deref()
-                        .map(|value| text::context_around(value, target.state.selection, 1).0);
-                    text = text::join_with_before(before.as_deref(), &text);
+                        .map(|value| text::before_cursor(value, target.state.selection, 1));
+                    text = text::join_with_before(before, &text);
                     text = self.finish_dictation(text);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
@@ -495,8 +495,14 @@ impl<P: Ports> Job<P> {
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
-        let focus =
-            tokio::task::spawn_blocking(move || (capture(&desktop, &settings), Instant::now()));
+        let focus = tokio::task::spawn_blocking(move || {
+            let focus = capture(&desktop, &settings);
+            let before = focus.state.text.as_deref().map(|value| {
+                text::before_cursor(value, focus.state.selection, config::MODEL_CONTEXT_CHARS)
+                    .to_owned()
+            });
+            (focus, before, Instant::now())
+        });
         let (tx, rx) = mpsc::unbounded_channel();
         self.evidence.insert(
             "configured_microphone".into(),
@@ -540,14 +546,10 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Transcription;
         self.working("Transcribing");
         let spoken = self.transcript(&mut live).await?;
-        let (focus, focused) = focus.await?;
+        let (focus, before_cursor, focused) = focus.await?;
         self.timings
             .insert("focus_ready", focused.duration_since(self.at).as_millis());
         self.note_focus(&focus);
-        let before_cursor =
-            focus.state.text.as_deref().map(|t| {
-                text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
-            });
         self.stage = Stage::Polish;
         self.working("Cleaning up");
         let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
@@ -615,37 +617,20 @@ impl<P: Ports> Job<P> {
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
-        // Short, punctuated speech is already usable. Don't let optional cleanup
-        // hold it for several seconds. Longer passages keep the full cleanup window.
-        let spoken_equation = self.snapshot.settings.math_dictation
-            && (spoken.contains('=')
-                || spoken.split(|c: char| !c.is_alphabetic()).any(|word| {
-                    word.eq_ignore_ascii_case("equals") || word.eq_ignore_ascii_case("equal")
-                }));
+        // Match the live transcript's three-second completion budget. Waiting
+        // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
-        let polished = if !spoken_equation
-            && spoken.ends_with(['.', '?', '!'])
-            && spoken.split_whitespace().count() <= 20
-        {
-            tokio::time::timeout(Duration::from_millis(1200), polish)
-                .await
-                .inspect_err(|_| self.mark("polish_timeout"))
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            polish.await.ok()
-        };
-        // The user already spoke. A failed or rejected polish still delivers their words.
-        match polished {
-            Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
-                Ok(()) => cleaned,
+        match tokio::time::timeout(Duration::from_secs(3), polish).await {
+            Ok(Ok(cleaned)) => match text::dictation_guard(spoken, &cleaned) {
+                Ok(()) => return cleaned,
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
-                    text::rules_cleanup(spoken)
                 }
             },
-            None => text::rules_cleanup(spoken),
+            Err(_) => self.mark("polish_timeout"),
+            Ok(Err(_)) => {}
         }
+        text::rules_cleanup(spoken)
     }
 
     /// A retry has no live destination. Never capture the current field or paste.
@@ -817,7 +802,11 @@ impl<P: Ports> Job<P> {
                     .insert("http_started", self.at.elapsed().as_millis());
             })
             .await;
-        self.mark("polish_done");
+        self.mark(if matches!(result, Err(backend::Error::Timeout)) {
+            "polish_timeout"
+        } else {
+            "polish_done"
+        });
         let failure = "Spell check failed, so try again.";
         let polished = result.map_err(|error| {
             self.evidence
@@ -829,7 +818,10 @@ impl<P: Ports> Job<P> {
         }
         self.evidence.insert("model".into(), json!(polished.model));
         let output = text::strip_wrapping(&polished.text);
-        ensure!(!output.trim().is_empty(), failure);
+        if output.trim().is_empty() {
+            self.evidence.insert("polish_error".into(), json!("Empty"));
+            bail!(failure);
+        }
         Ok(output)
     }
 

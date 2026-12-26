@@ -16,6 +16,9 @@ Pushing desktop changes to `main` does not deploy these functions.
 with `store: true`. Only a confirmed save permits the provider call. A refusal,
 timeout or database outage stops the request. The [claim migration](migrations/20261226000000_claim_openai_call.sql)
 keeps a late initial write from replacing a completed run or its attempts.
+A polish request makes at most one provider call. A timeout, network failure
+or error response cannot prove that the request was never processed. Only
+an explicit retry can initiate another call.
 The final write records the run summary and every attempt
 in `openai_calls`, including timing, status, request and response IDs and the complete successful
 response with usage. Errors keep structured codes instead of messages that can
