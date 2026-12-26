@@ -1793,24 +1793,62 @@ fn meaning_guard_protects_spell_check_and_cloud_recovery() {
     }
 }
 
+#[test]
+fn spelling_preserves_symbolic_operators_on_delivery_and_recovery() {
+    for (source, changed) in [
+        ("n-1", "n+1"),
+        ("x+y", "x-y"),
+        ("a/b", "a*b"),
+        ("2-x", "2+x"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().selection = source.into();
+        rig.fake.world().answer = changed.into();
+        rig.press(Action::SpellCheck);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        assert_eq!(rig.fake.world().selection, source);
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+
+        let restarted = Rig::new();
+        restarted.fake.world().newest = Some(Ok(json!({
+            "id": Uuid::now_v7(), "mode": "spellcheck", "input": source, "output": changed
+        })));
+        restarted.press(Action::PasteLast);
+        restarted.assert_pasted(&restarted.finish(), source);
+    }
+}
+
 #[tokio::test]
 async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
-    let rig = Rig::new();
-    rig.fake.world().samples = Some(vec![0.25; 12_500]);
-    rig.fake.world().live.text = "do not approve".into();
-    rig.fake.world().answer = "Approve.".into();
-    rig.assert_pasted(&rig.dictate(), "Do not approve");
-    let id = history_of(&rig)[0].id;
-    for mode in [RetryMode::Polish, RetryMode::Full] {
-        rig.engine.retry_recording(id, mode).await.unwrap();
-        let items = history_of(&rig);
-        assert_eq!(items[0].original.as_deref(), Some("do not approve"));
-        if mode == RetryMode::Polish {
-            assert!(items[0].failure.is_some());
-        } else {
-            assert_eq!(items[0].text, "Do not approve");
+    for (source, output, fallback) in [
+        ("do not approve", "Approve.", "Do not approve"),
+        (
+            "please approve the plan",
+            "Please reject the plan now.",
+            "Please approve the plan",
+        ),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().samples = Some(vec![0.25; 12_500]);
+        rig.fake.world().live.text = source.into();
+        rig.fake.world().answer = output.into();
+        rig.assert_pasted(&rig.dictate(), fallback);
+        let id = history_of(&rig)[0].id;
+        for mode in [RetryMode::Polish, RetryMode::Full] {
+            rig.engine.retry_recording(id, mode).await.unwrap();
+            let items = history_of(&rig);
+            assert_eq!(items[0].original.as_deref(), Some(source));
+            if mode == RetryMode::Polish {
+                assert!(items[0].failure.is_some());
+            } else {
+                assert_eq!(items[0].text, fallback);
+            }
+            assert_eq!(rig.fake.world().pastes.len(), 1);
         }
-        assert_eq!(rig.fake.world().pastes.len(), 1);
+        let restarted = Rig::new();
+        restarted.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), source, output)));
+        restarted.press(Action::PasteLast);
+        restarted.assert_pasted(&restarted.finish(), fallback);
     }
 }
 
