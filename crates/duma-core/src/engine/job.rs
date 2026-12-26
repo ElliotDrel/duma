@@ -1437,6 +1437,7 @@ impl<P: Ports> Job<P> {
     }
 
     fn paste(&mut self, text: &str, target: &Focus, action: Action) -> Result<InsertReport> {
+        const SECURE_FIELD: &str = "Duma won’t paste into a password field.";
         self.stage = Stage::Delivery;
         if self
             .snapshot
@@ -1492,13 +1493,18 @@ impl<P: Ports> Job<P> {
                     "matched"
                 })),
             );
-            let report = result.context("Couldn't safely replace. Use Paste last.")?;
+            let report = result.with_context(|| {
+                if target.info.is_secure {
+                    SECURE_FIELD
+                } else if self.snapshot.owner.is_none() {
+                    "Reselect the calculation and try again."
+                } else {
+                    "Couldn't replace. Copy from History or use Paste last if set."
+                }
+            })?;
             return Ok(self.record_delivery(report));
         }
-        ensure!(
-            !target.info.is_secure,
-            "Duma won’t paste into a password field."
-        );
+        ensure!(!target.info.is_secure, SECURE_FIELD);
         if target.app.is_elevated {
             self.mark("clipboard_recovery_started");
             let recovered = self.ports.clipboard(text);

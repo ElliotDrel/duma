@@ -112,6 +112,23 @@ fn unreadable_field_never_claims_confirmation() {
 }
 
 #[test]
+fn blocked_selection_points_to_history_even_if_paste_last_was_unbound_during_polish() {
+    let rig = editor();
+    let pending = hold_action(&rig, Action::SpellCheck, "helo world");
+    let mut settings = rig.engine.settings().unwrap();
+    settings.hotkeys.paste_last.clear();
+    rig.engine.set_settings(settings).unwrap();
+    rig.fake.world().backup_failure = true;
+    pending.reply("Hello, world!");
+    assert!(matches!(rig.finish(), UiEvent::Message { text, .. }
+        if text.contains("Copy from History")));
+    check_editor(&rig, "Notes:\nhelo world", 0, CLIPBOARD);
+    let item = history_of(&rig).remove(0);
+    assert_eq!(item.outcome, "not_pasted");
+    assert_eq!(item.text, "Hello, world!");
+}
+
+#[test]
 fn changed_selection_blocks_replacement_and_preserves_recovery() {
     let rig = editor();
     rig.fake.world().selection = "helo world".into();
