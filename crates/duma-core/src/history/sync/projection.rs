@@ -59,12 +59,9 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
         "total_ms":row["total_ms"],"timings":numeric(&row["timings"]),
         "run":{"action":action,"outcome":outcome},
         "evidence":{"server_timings":numeric(&evidence["server_timings"]),"recording":{"duration_ms":evidence["recording"]["duration_ms"]}}});
-    let private = evidence["target"]["secure"] == true
-        || evidence["target_at_paste"]["secure"] == true
+    if crate::history::private_source(evidence)
         || (action != "dictate" && out["status"] == "cancelled")
-        || evidence["field"]["is_secure"] == true
-        || evidence["excluded"] == true;
-    if private {
+    {
         return Some((id, "event", data));
     }
     {

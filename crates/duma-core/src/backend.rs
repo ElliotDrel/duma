@@ -657,10 +657,17 @@ impl Session {
         let outcome = &source["run"]["outcome"];
         if source["event"] != "run_completed"
             || source["run_id"] != rows[0]["id"]
+            || source["run"]["action"] != rows[0]["mode"]
             || source["evidence"]["target"]["secure"] == true
+            || source["evidence"]["field"]["is_secure"] == true
+            || source["evidence"]["excluded"] == true
             || source["evidence"]["target_at_paste"]["secure"] == true
             || !source["evidence"]["source_run_id"].is_null()
         {
+            return Ok(None);
+        }
+        let (text, transcript) = recovered_text(source, output, exact)?;
+        if latest == Latest::Dictation && transcript.is_none() {
             return Ok(None);
         }
         if exact {
@@ -674,7 +681,8 @@ impl Session {
             tokio::task::spawn_blocking(move || {
                 let _lease = active.lease(Some(owner))?;
                 // A cancelled or lost terminal must not become a durable success on restart.
-                if !log.terminal_readable(id)
+                if log.flush().recv().is_err()
+                    || crate::engine::unresolved(&paths, id)
                     || crate::history::find(&paths, id)?.is_some_and(|item| !item.eligible())
                 {
                     anyhow::bail!("conflicting terminal");
@@ -690,25 +698,52 @@ impl Session {
         {
             return Ok(None);
         }
-        let mut text = if exact {
-            output.to_owned()
-        } else {
-            crate::text::strip_wrapping(output)
-        };
-        let mut transcript = None;
-        // The server saves model output before the originating client validates it.
-        if rows[0]["mode"] == "dictate" {
-            let spoken = rows[0]["input"].as_str().ok_or(Error::Other)?;
-            transcript = Some(spoken.to_owned()).filter(|s| !s.trim().is_empty());
-            if !exact && crate::text::dictation_guard(spoken, &text).is_err() {
-                text = crate::text::rules_cleanup(spoken);
-            }
-        }
         Ok((!text.trim().is_empty()).then_some(SavedRun {
             id,
             text,
             transcript,
         }))
+    }
+}
+
+// Completed rows already include approved local edits. Only late provider
+// responses need the same meaning checks as a live model reply.
+fn recovered_text(
+    source: &Value,
+    output: &str,
+    exact: bool,
+) -> Result<(String, Option<String>), Error> {
+    let input = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::Other)
+    };
+    let evidence = &source["evidence"];
+    let mut text = if exact {
+        output.to_owned()
+    } else {
+        crate::text::strip_wrapping(output)
+    };
+    match source["run"]["action"].as_str() {
+        Some("dictate") => {
+            let spoken = input(&evidence["transcript"]["text"])?;
+            if !exact && crate::text::dictation_guard(&spoken, &text).is_err() {
+                text = crate::text::rules_cleanup(&spoken);
+            }
+            Ok((text, Some(spoken)))
+        }
+        Some("spell_check") => {
+            if !exact {
+                let original = input(&evidence["spell_input"])?;
+                if crate::text::spell_guard(&original, &text).is_err() {
+                    text = original;
+                }
+            }
+            Ok((text, None))
+        }
+        Some("solve_math") if exact => Ok((text, None)),
+        _ => Err(Error::Other),
     }
 }
 

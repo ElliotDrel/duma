@@ -16,6 +16,10 @@ export function completed(event: UiEvent): Result | undefined {
     return { id: event.run_id, label: event.label + " · Final" };
 }
 
+export function canExpire(stack: Stack, formatting: boolean) {
+  return stack.results.length > 0 && !stack.open && !stack.hover && !formatting;
+}
+
 // Keep a hovered target under the pointer. A note or diff owns its row until
 // closed. History retains everything beyond the two most recent results.
 export function changeStack(stack: Stack, change: Change): Stack {

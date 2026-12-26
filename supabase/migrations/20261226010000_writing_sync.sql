@@ -58,4 +58,3 @@ begin
 end $$;
 revoke all on function public.sync_writing(uuid,text,jsonb,bigint,integer) from public,anon;
 grant execute on function public.sync_writing(uuid,text,jsonb,bigint,integer) to authenticated;
-

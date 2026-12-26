@@ -257,6 +257,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     });
     const outside = (event: MouseEvent) => {
       if (root.current?.contains(event.target as Node)) return;
+      if (compact && event.target instanceof Element && event.target.closest(".pill.formatting")) return;
       leave();
     };
     window.addEventListener("blur", leave);

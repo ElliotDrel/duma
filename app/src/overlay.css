@@ -1,3 +1,5 @@
+@import "./dev.css";
+
 .stage {
   height: 100vh;
   display: flex;
@@ -22,6 +24,10 @@
   font: 600 11px/14px system-ui, sans-serif;
   white-space: nowrap;
 }
+
+[data-channel=dev] .pill { background: #632ab0; color: var(--ink); border-color: var(--accent); }
+[data-channel=dev] .feedback-note textarea::placeholder { color: var(--muted); opacity: 1; }
+[data-channel=dev] .wave .bar:nth-child(odd) { background: var(--accent); }
 
 .secondary {
   pointer-events: none;
@@ -76,6 +82,8 @@
 }
 .reviewing .pill[hidden] { display: none; }
 .reviewing .done { justify-content: space-between; }
+/* Keep buttons under the pointer when a wider formatting prompt opens above. */
+.reviewing .done:not(:has(.feedback-note, .result-comparison)) { max-width: 256px; }
 .reviewing .live-status { overflow: hidden; padding: 0 8px; pointer-events: none; }
 .reviewing .live-status .message { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 button.result, .result-comparison button {
@@ -93,7 +101,8 @@ button.result:hover, .result-comparison button:hover { background: #ffffff1a; }
 .reviewing .pill:has(.feedback-note, .result-comparison) {
   display: block;
   position: relative;
-  height: 100%;
+  min-height: 0;
+  flex: 1;
   padding: 10px;
   background: #19191c;
   overflow: auto;
@@ -105,3 +114,21 @@ button.result:hover, .result-comparison button:hover { background: #ffffff1a; }
 .result-comparison del { color: #ffaba2; }
 .result-comparison ins { color: #83ebba; }
 .result-comparison del + ins { margin-inline-start: .25em; }
+
+.pill.formatting {
+  width: 100%;
+  flex: 0 0 42px;
+  gap: 8px;
+  font-size: 12px;
+}
+.formatting button {
+  border: 1px solid #ffffff45;
+  border-radius: 8px;
+  padding: 5px 9px;
+  color: inherit;
+  background: #29292d;
+  font: inherit;
+  cursor: pointer;
+}
+.formatting button:hover { background: #404047; }
+.formatting button:focus-visible { outline: 2px solid #f4bd69; }

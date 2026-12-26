@@ -2,6 +2,7 @@
 //! a non-activating `NSPanel` on macOS, a `WS_EX_NOACTIVATE` window shown with `SW_SHOWNOACTIVATE` on Windows.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use duma_core::engine::UiEvent;
@@ -13,7 +14,10 @@ const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
 const RESULT: (f64, f64) = (256.0, 28.0);
 const EDITOR: (f64, f64) = (364.0, 248.0);
-static REVIEWING: AtomicBool = AtomicBool::new(false);
+const CHOICE: (f64, f64) = (430.0, 42.0);
+const GAP: f64 = 4.0;
+static CHOICES: AtomicU64 = AtomicU64::new(0);
+static REVIEW: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 // Closing a note during a recording must restore the live, click-through pill.
 static BUSY: AtomicBool = AtomicBool::new(false);
 const BOTTOM_MARGIN: f64 = 72.0;
@@ -116,9 +120,8 @@ pub(super) fn feedback_editor(
             } else if rows > 0 {
                 // At most two rated results and a live status. Keep the native
                 // hit area tight and never focus a window just for a result.
-                REVIEWING.store(true, Ordering::SeqCst);
-                let height = (RESULT.1 + 4.0) * f64::from(rows.min(3)) - 4.0;
-                show(window.app_handle(), Some((RESULT.0, height)));
+                let height = (RESULT.1 + GAP) * f64::from(rows.min(3)) - GAP;
+                show_review(window.app_handle(), (RESULT.0, height));
             } else {
                 close(window.app_handle());
             }
@@ -127,18 +130,51 @@ pub(super) fn feedback_editor(
     }
 }
 
+fn review() -> MutexGuard<'static, Option<(f64, f64)>> {
+    REVIEW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn show_review(app: &AppHandle, size: (f64, f64)) {
+    *review() = Some(size);
+    show(app, Some(size));
+}
+
 pub(super) fn show_editor(app: &AppHandle) {
-    REVIEWING.store(true, Ordering::SeqCst);
-    show(app, Some(EDITOR));
+    show_review(app, EDITOR);
 }
 
 pub(super) fn close(app: &AppHandle) {
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    REVIEWING.store(false, Ordering::SeqCst);
-    if BUSY.load(Ordering::SeqCst) {
-        show(app, None);
+    *review() = None;
+    restore(app);
+}
+
+fn restore(app: &AppHandle) {
+    let panel = *review();
+    let pending = CHOICES.load(Ordering::SeqCst) > 0;
+    if panel == Some(EDITOR) {
+        // Never resign key focus or steal it back if the user switched apps.
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let size = if pending { with_choice(EDITOR) } else { EDITOR };
+            resize(app, &window, size);
+        }
+    } else if panel.is_some() || pending || BUSY.load(Ordering::SeqCst) {
+        show(app, panel);
     } else {
         hide_after(app, Duration::ZERO);
+    }
+}
+
+fn with_choice((width, height): (f64, f64)) -> (f64, f64) {
+    (width.max(CHOICE.0), height + GAP + CHOICE.1)
+}
+
+fn resize(app: &AppHandle, window: &tauri::WebviewWindow, (width, height): (f64, f64)) {
+    let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    if let Some((x, y)) = position(app, (width, height)) {
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
     }
 }
 
@@ -152,14 +188,16 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
         let Some(window) = handle.get_webview_window(LABEL) else {
             return;
         };
-        let (width, height) = interactive.unwrap_or((WIDTH, HEIGHT));
-        let _ = window.set_ignore_cursor_events(interactive.is_none());
+        let pending = CHOICES.load(Ordering::SeqCst) > 0;
+        let size = if pending {
+            interactive.map_or(CHOICE, with_choice)
+        } else {
+            interactive.unwrap_or((WIDTH, HEIGHT))
+        };
+        let _ = window.set_ignore_cursor_events(!pending && interactive.is_none());
         #[cfg(windows)]
         let _ = window.set_focusable(interactive == Some(EDITOR));
-        let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        if let Some((x, y)) = position(&handle, (width, height)) {
-            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
-        }
+        resize(&handle, &window, size);
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             use windows::Win32::Foundation::HWND;
@@ -236,8 +274,34 @@ fn hide_after(app: &AppHandle, delay: Duration) {
     }
 }
 
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects the calling window"
+)]
+pub(super) fn formatting_choice(
+    window: tauri::WebviewWindow,
+    run_id: uuid::Uuid,
+    choice: duma_core::engine::FormattingChoice,
+) {
+    if window.label() == LABEL {
+        duma_core::engine::answer_formatting(run_id, choice);
+    }
+}
+
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
+    if let UiEvent::Formatting { open, .. } = event {
+        let changed = if *open {
+            CHOICES.fetch_add(1, Ordering::SeqCst) == 0
+        } else {
+            CHOICES.fetch_sub(1, Ordering::SeqCst) == 1
+        };
+        if changed {
+            restore(app);
+        }
+        return;
+    }
     // The webview combines secondary results with live status without taking focus.
     if matches!(event, UiEvent::Secondary { .. }) {
         return;
@@ -250,7 +314,7 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         Ordering::SeqCst,
     );
     // React owns the lifetime of the interactive stack, including hover and drafts.
-    if REVIEWING.load(Ordering::SeqCst) {
+    if review().is_some() || CHOICES.load(Ordering::SeqCst) > 0 {
         return;
     }
     match event {
@@ -258,7 +322,8 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         | UiEvent::AccountChanged
         | UiEvent::ShowSettings
         | UiEvent::Level { .. }
-        | UiEvent::Secondary { .. } => (),
+        | UiEvent::Secondary { .. }
+        | UiEvent::Formatting { .. } => (),
         UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app, None),
         UiEvent::Done { run_id, .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.

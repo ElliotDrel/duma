@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changeStack, completed, forVersion, reviewTarget, viewedVersion } from "../src/review.ts";
+import { canExpire, changeStack, completed, forVersion, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -26,6 +26,17 @@ test("hover pauses expiry and the pointer stays over the same result", () => {
   assert.equal(changeStack(stack, { type: "expire" }), stack);
   stack = changeStack(stack, { type: "leave" });
   assert.deepEqual(changeStack(stack, { type: "expire" }), { results: [] });
+});
+
+test("formatting choices pause expiry without replacing a result or its editor", () => {
+  const result = add({ results: [] }, dictation);
+  assert.equal(canExpire(result, false), true);
+  assert.equal(canExpire(result, true), false);
+  assert.equal(completed({ type: "formatting", run_id: "choice", open: true }), undefined);
+  const note = changeStack(result, { type: "open", id: "d" });
+  assert.equal(canExpire(note, true), false);
+  assert.equal(canExpire(note, false), false);
+  assert.equal(add(note, spelling).open, "d");
 });
 
 test("later completions cannot retarget a draft or diff", () => {
