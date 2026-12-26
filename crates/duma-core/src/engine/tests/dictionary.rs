@@ -239,3 +239,32 @@ async fn capture_keeps_its_snapshot_and_retry_uses_the_next_saved_edits() {
     assert_eq!(world.recordings, 1);
     assert_eq!(world.pastes.len(), 1);
 }
+
+#[tokio::test]
+async fn spelling_retry_uses_new_shortcuts_even_if_the_provider_times_out() {
+    let rig = Rig::new();
+    rig.fake.world().model_error = Some(Error::Timeout);
+    rig.fake.world().selection = "send to myemail".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    let source = history_of(&rig)[0].id;
+    save(&rig, "writer@example.org", Some("myemail"));
+    rig.fake.world().selection = "unrelated text".into();
+    let reads = rig.fake.world().reads;
+    let id = rig
+        .client()
+        .retry_recording(source, RetryMode::SpellCheck)
+        .await
+        .unwrap();
+    let rows = history_of(&rig);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].source_run_id, Some(source));
+    assert_eq!(rows[0].text, "send to writer@example.org");
+    assert_eq!(rows[0].stages, ["Dictionary"]);
+    assert!(!rows[0].can_choose_retry);
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 2);
+    assert_eq!(w.requests[1]["text"], "send to myemail");
+    assert_eq!(w.reads, reads);
+    assert_eq!(w.pastes.len(), 0);
+}

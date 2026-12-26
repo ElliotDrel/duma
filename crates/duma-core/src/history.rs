@@ -7,6 +7,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::backend::Latest;
+use crate::engine::RetryMode;
 use crate::paths::Paths;
 
 const LIMIT: usize = 100;
@@ -150,6 +151,7 @@ pub struct HistoryItem {
     pub math_ranges: Vec<(usize, usize)>,
     pub raw: bool,
     pub can_choose_retry: bool,
+    pub text_retry: Option<RetryMode>,
     #[serde(skip)]
     paste_source: PasteSource,
     pub source_run_id: Option<Uuid>,
@@ -251,24 +253,38 @@ fn prior_feedback(paths: &Paths, id: Uuid) -> Option<Feedback> {
     serde_json::from_slice(&fs::read(feedback_path(paths, id)).ok()?).ok()
 }
 
-fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
-    // A partial final line while the logger is writing must not hide older runs.
-    let row: Value = serde_json::from_slice(line).ok()?;
-    if row["event"] != "run_completed" {
+// Both the command and its button use the same input policy. A failed
+// transcription can include incomplete speech, unlike a failed cleanup.
+fn text_retry(
+    action: &str,
+    input: Option<&str>,
+    result: &Value,
+    evidence: &Value,
+) -> Option<RetryMode> {
+    if input.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 20_000) {
         return None;
     }
-    let run = &row["run"];
-    let action = run["action"].as_str()?;
-    let evidence = &row["evidence"];
-    // Field context can include unrelated text and is not the selected input.
-    let original = match action {
-        "dictate" => evidence["transcript"]["text"].as_str(),
-        "solve_math" => evidence["selection"].as_str(),
-        "spell_check" => evidence["spell_input"].as_str(),
-        _ => return None,
-    };
-    let result = &run["outcome"];
-    let (outcome, text) = if action != "dictate" && result == "unchanged" {
+    match action {
+        "dictate"
+            if input.is_some()
+                && result["stage"] != "transcription"
+                && evidence["transcript"]["error"].is_null() =>
+        {
+            Some(RetryMode::Polish)
+        }
+        // The signed-in service may hold the exact selection for older checks.
+        "spell_check" if result["status"] != "cancelled" => Some(RetryMode::SpellCheck),
+        _ => None,
+    }
+}
+
+fn output<'a>(
+    action: &str,
+    result: &'a Value,
+    evidence: &'a Value,
+    original: Option<&'a str>,
+) -> Option<(&'static str, &'a str)> {
+    Some(if action != "dictate" && result == "unchanged" {
         ("unchanged", original.unwrap_or_default())
     } else if result["status"] == "failed"
         && result["stage"] == "delivery"
@@ -286,8 +302,13 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         ("cancelled", "")
     } else if action == "dictate" && result["status"] == "interrupted" {
         ("interrupted", "")
-    } else if action == "dictate" && result["status"] == "retried" {
-        ("retried", result["output_text"].as_str()?.trim())
+    } else if matches!(action, "dictate" | "spell_check") && result["status"] == "retried" {
+        (
+            "retried",
+            result["output_text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?,
+        )
     } else if result["status"] == "completed" {
         let status = if result["delivery"]["paste_outcome"] == "Confirmed" {
             "confirmed"
@@ -300,7 +321,27 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         )
     } else {
         return None;
+    })
+}
+
+fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
+    // A partial final line while the logger is writing must not hide older runs.
+    let row: Value = serde_json::from_slice(line).ok()?;
+    if row["event"] != "run_completed" {
+        return None;
+    }
+    let run = &row["run"];
+    let action = run["action"].as_str()?;
+    let evidence = &row["evidence"];
+    // Field context can include unrelated text and is not the selected input.
+    let original = match action {
+        "dictate" => evidence["transcript"]["text"].as_str(),
+        "solve_math" => evidence["selection"].as_str(),
+        "spell_check" => evidence["spell_input"].as_str(),
+        _ => return None,
     };
+    let result = &run["outcome"];
+    let (outcome, text) = output(action, result, evidence, original)?;
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
     let failure = failure_message(action, outcome, result);
     // Each attempt has a separate run ID, but all retries share one WAV.
@@ -325,6 +366,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let (stages, variants) = versions::variants(original, text, evidence);
     Some(HistoryItem {
         can_choose_retry: evidence["can_choose_retry"] == true,
+        text_retry: text_retry(action, original, result, evidence),
         paste_source: paste_source(outcome, &result["stage"], evidence),
         source_run_id,
         root,

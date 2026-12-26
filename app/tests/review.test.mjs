@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changeStack, completed, forVersion, viewedVersion } from "../src/review.ts";
+import { changeStack, completed, forVersion, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -37,6 +37,13 @@ test("later completions cannot retarget a draft or diff", () => {
   assert.deepEqual(stack.results.map(r => r.id), ["s", "19"]);
   assert.deepEqual(changeStack(stack, { type: "back" }), { results: stack.results });
   assert.deepEqual(changeStack(stack, { type: "close", id: "s" }).results.map(r => r.id), ["19"]);
+});
+
+test("reviewing copy-only retry feedback never opens the preference editor", () => {
+  const item = { outcome: "retried", can_choose_retry: false };
+  assert.deepEqual(reviewTarget(item, 0), { preview: undefined, view: "original" });
+  assert.deepEqual(reviewTarget(item, 1), { preview: undefined, view: "final" });
+  assert.deepEqual(reviewTarget({ ...item, can_choose_retry: true }, 0), { preview: 0, view: "final" });
 });
 
 test("the active preview, original, and delivered version have separate identities", () => {

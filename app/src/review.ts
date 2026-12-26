@@ -39,6 +39,14 @@ export function changeStack(stack: Stack, change: Change): Stack {
   }
 }
 
+// Copy-only retries still expose their original and prepared text, but
+// opening feedback must not reveal the "Use this version" preference control.
+export function reviewTarget(item: Pick<HistoryItem, "outcome" | "can_choose_retry">, version: number) {
+  if (item.outcome === "retried" && !item.can_choose_retry)
+    return { preview: undefined, view: version === 0 ? "original" : "final" };
+  return { preview: version, view: "final" };
+}
+
 export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: number, original: boolean) {
   if (!item.variants.length) return undefined;
   return original ? 0 : chosen;

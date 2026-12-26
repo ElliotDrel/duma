@@ -164,6 +164,7 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     );
     assert_eq!(remote.text, " 2+2=4 ");
     assert!(!remote.has_audio && remote.draft.is_none());
+    assert_eq!(remote.text_retry, Some(crate::engine::RetryMode::Polish));
     let rating = remote.feedback.unwrap();
     assert!(!rating.helpful && rating.note.is_empty() && rating.attachments.is_empty());
     assert_eq!(rating.version, Some(1));
@@ -725,5 +726,82 @@ fn untrusted_envelope_stops_progress_but_an_unknown_record_advances() -> Result<
     assert!(super::page_rows(&wrong, 1).is_err());
     assert!(!super::files::permitted("NUL.txt", b"x"));
     assert!(!super::files::permitted("bad?.txt", b"x"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn synced_spell_retry_keeps_its_source_and_waits_for_explicit_selection() -> Result<()> {
+    let service = Service::default();
+    let owner = Uuid::now_v7();
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let writer = profile(&first, owner);
+    let reader = profile(&second, owner);
+    let root = Uuid::now_v7();
+    let retry = Uuid::now_v7();
+    let input = "  teh original\r\n";
+    let edited = "  The original.\r\n";
+    let file = writer.logs().join("duma-2026-01-01.jsonl");
+    for (id, status, output) in [
+        (root, "completed", "the original"),
+        (retry, "retried", edited),
+    ] {
+        let mut row = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"spell_check","outcome":{"status":status,"output_text":output}},
+            "evidence":{"spell_input":input}});
+        if id == retry {
+            row["evidence"]["source_run_id"] = json!(root);
+            row["evidence"]["root_run_id"] = json!(root);
+            row["evidence"]["can_choose_retry"] = json!(true);
+        }
+        crate::log::append(&file, &row)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    let draft = Feedback {
+        version: Some(1),
+        helpful: false,
+        note: "LOCAL_ONLY".into(),
+        attachments: vec![],
+    };
+    history::backup_feedback(&writer, root, &draft)?;
+    let alternative = history::require_run(&reader, retry)?;
+    assert_eq!(alternative.source_run_id, Some(root));
+    assert_eq!(alternative.original.as_deref(), Some(input));
+    assert_eq!(
+        alternative.text_retry,
+        Some(crate::engine::RetryMode::SpellCheck)
+    );
+    assert!(alternative.can_choose_retry && !alternative.has_audio);
+    assert_eq!(alternative.selected, None);
+    let latest = history::latest(&reader, crate::backend::Latest::Result)?.unwrap();
+    assert_eq!(latest.id, root);
+    assert_eq!(history::preferred(&reader, &latest)?.0, root);
+
+    // A vote on the retry's original selection stays there when its final
+    // text becomes preferred. The source draft stays on the first device.
+    let vote = Feedback {
+        version: Some(0),
+        helpful: true,
+        note: String::new(),
+        attachments: vec![],
+    };
+    history::submit_feedback(&reader, retry, &vote, history::Submission::Rating, None)?;
+    history::set_version(&reader, retry, Version::Polished)?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    exchange(&writer, owner, &login(owner), &service).await?;
+    let original = history::require_run(&writer, root)?;
+    assert_eq!(
+        history::preferred(&writer, &original)?,
+        (retry, edited.to_owned())
+    );
+    assert_eq!(original.text, "the original");
+    assert_eq!(original.draft, Some(draft));
+    assert!(original.feedback.is_none());
+    let chosen = history::require_run(&writer, retry)?;
+    assert_eq!(chosen.feedback, Some(vote));
+    assert_eq!(chosen.selected, Some(1));
+    assert!(chosen.draft.is_none());
+    assert!(history::require_run(&reader, root)?.draft.is_none());
     Ok(())
 }

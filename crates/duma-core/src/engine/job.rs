@@ -606,29 +606,40 @@ impl<P: Ports> Job<P> {
             self.original = Some((focus, source));
             return Ok(Ready::Paste(output));
         }
-        self.stage = Stage::SpellCheck;
-        // Preserve the actual selection on success or error, but not when
-        // the user cancels the request while it is still running.
-        self.evidence
-            .insert("input_equals".into(), json!(source.matches('=').count()));
-        let result = self.polish("spellcheck", &source, &focus, None).await;
-        self.evidence.insert("spell_input".into(), json!(source));
-        let mut output = match result {
-            Err(_) if self.current() && !self.dictionary.apply(&source).1.is_empty() => {
-                source.clone()
-            }
-            other => other?,
-        };
-        self.step("Spelling", &source, &output);
-        output = self.replace_shortcuts(output);
-        if self.snapshot.settings.math_spell_check {
-            output = self.solve_math(&output);
-        }
+        let output = self.check_spelling(&source, &focus).await?;
         if output == source {
             return Ok(Ready::Unchanged);
         }
         self.original = Some((focus, source));
         Ok(Ready::Paste(output))
+    }
+
+    async fn check_spelling(&mut self, source: &str, focus: &Focus) -> Result<String> {
+        self.stage = Stage::SpellCheck;
+        // Preserve the actual selection on success or error, but not when
+        // the user cancels the request while it is still running.
+        self.evidence
+            .insert("input_equals".into(), json!(source.matches('=').count()));
+        let result = self.polish("spellcheck", source, focus, None).await;
+        self.evidence.insert("spell_input".into(), json!(source));
+        let mut output = match result {
+            Ok(text) => {
+                self.step("Spelling", source, &text);
+                self.replace_shortcuts(text)
+            }
+            Err(error) if self.current() => {
+                let fallback = self.replace_shortcuts(source.to_owned());
+                if fallback == source {
+                    return Err(error);
+                }
+                fallback
+            }
+            Err(error) => return Err(error),
+        };
+        if self.snapshot.settings.math_spell_check {
+            output = self.solve_math(&output);
+        }
+        Ok(output)
     }
 
     async fn wait_for_stop(
@@ -920,11 +931,12 @@ impl<P: Ports> Job<P> {
         let flushed = self.snapshot.log.flush();
         let (item, samples) = tokio::task::spawn_blocking(move || {
             flushed.recv()?;
-            if mode == super::RetryMode::Polish {
-                // A failed transcription can carry partial text. Never treat it as final.
-                let item = history::find(&paths, id)?
-                    .filter(|item| item.action == "dictate" && item.failure.is_none())
-                    .context("No completed dictation available.")?;
+            if mode != super::RetryMode::Full {
+                let item = history::require_run(&paths, id)?;
+                ensure!(
+                    item.text_retry == Some(mode),
+                    "No usable saved input for this retry."
+                );
                 return Ok((item, None));
             }
             let (item, bytes) = history::recording(&paths, id)?;
@@ -948,6 +960,8 @@ impl<P: Ports> Job<P> {
         if item.has_audio {
             self.audio = Audio::Reused(item.recording_id);
         }
+        // Track explicit retries separately from fresh writing in timing reports.
+        self.mark("history_retry");
         self.evidence.insert("retry_mode".into(), json!(mode));
         self.evidence.insert("root_run_id".into(), json!(item.root));
         self.evidence.insert(
@@ -961,47 +975,87 @@ impl<P: Ports> Job<P> {
         let mut focus = Focus::default();
         focus.app.app_name = item.app;
         self.evidence.insert("app".into(), app_metadata(&focus));
-        let outcome = if let Some(samples) = samples {
-            self.retry_audio(&focus, &samples).await
+        let (action, outcome) = if mode == super::RetryMode::SpellCheck {
+            let outcome = self.retry_spelling(&focus, id, item.original).await?;
+            (Action::SpellCheck, outcome)
         } else {
-            let raw = item
-                .original
-                .filter(|s| !s.trim().is_empty())
-                .context("No original transcript available.")?;
-            self.evidence
-                .insert("transcript".into(), json!({"text": raw}));
-            // A manual retry should report failure rather than silently use local cleanup.
-            let spoken = raw.trim();
-            match self.polish("dictate", spoken, &focus, None).await {
-                Ok(output_text) => match self.guard(spoken, &output_text) {
-                    Ok(()) => Outcome::Retried { output_text },
-                    Err(reason) => {
-                        self.evidence.insert("guard_rejected".into(), json!(reason));
-                        Outcome::Failed {
-                            stage: Stage::Polish,
-                            error: "AI polish changed too much of the transcript.".into(),
-                        }
+            let outcome = if let Some(samples) = samples {
+                self.retry_audio(&focus, &samples).await
+            } else {
+                self.retry_polish(
+                    &focus,
+                    item.original.context("No original transcript available.")?,
+                )
+                .await
+            };
+            let outcome = match outcome {
+                Outcome::Retried { output_text } => {
+                    self.note_cleanup(output_text.trim());
+                    let output_text = self.replace_shortcuts(output_text.trim().to_owned());
+                    Outcome::Retried {
+                        output_text: self.finish_dictation(output_text),
                     }
-                },
-                Err(_) => Outcome::Failed {
-                    stage: Stage::Polish,
-                    error: "AI polish failed. The original transcript is unchanged.".into(),
-                },
-            }
-        };
-        let outcome = match outcome {
-            Outcome::Retried { output_text } => {
-                self.note_cleanup(output_text.trim());
-                let output_text = self.replace_shortcuts(output_text.trim().to_owned());
-                Outcome::Retried {
-                    output_text: self.finish_dictation(output_text),
                 }
-            }
-            other => other,
+                other => other,
+            };
+            (Action::Dictate, outcome)
         };
         ensure!(self.current(), backend::SIGN_IN);
-        self.log(Action::Dictate, &outcome);
+        self.log(action, &outcome);
         Ok(self.id)
+    }
+
+    async fn retry_spelling(
+        &mut self,
+        focus: &Focus,
+        id: Uuid,
+        original: Option<String>,
+    ) -> Result<Outcome> {
+        let source = match original {
+            Some(text) => text,
+            None => self
+                .snapshot
+                .session
+                .spell_inputs(self.ports.backend(), &[id])
+                .await
+                .map_err(|e| anyhow!(e.message("Couldn’t load the saved selection.")))?
+                .remove(&id.to_string())
+                .context("The original selection is unavailable.")?,
+        };
+        ensure!(
+            !source.trim().is_empty() && source.chars().count() <= 20_000,
+            "The saved selection is empty or too long."
+        );
+        Ok(match self.check_spelling(&source, focus).await {
+            Ok(output_text) => Outcome::Retried { output_text },
+            Err(error) => Outcome::Failed {
+                stage: Stage::SpellCheck,
+                error: error.to_string(),
+            },
+        })
+    }
+
+    async fn retry_polish(&mut self, focus: &Focus, raw: String) -> Outcome {
+        self.evidence
+            .insert("transcript".into(), json!({"text": raw}));
+        // A manual retry should report failure rather than silently use local cleanup.
+        let spoken = raw.trim();
+        match self.polish("dictate", spoken, focus, None).await {
+            Ok(output_text) => match self.guard(spoken, &output_text) {
+                Ok(()) => Outcome::Retried { output_text },
+                Err(reason) => {
+                    self.evidence.insert("guard_rejected".into(), json!(reason));
+                    Outcome::Failed {
+                        stage: Stage::Polish,
+                        error: "AI polish changed too much of the transcript.".into(),
+                    }
+                }
+            },
+            Err(error) => Outcome::Failed {
+                stage: Stage::Polish,
+                error: format!("AI polish failed. {error}"),
+            },
+        }
     }
 
     async fn retry_audio(&mut self, focus: &Focus, samples: &[i16]) -> Outcome {
@@ -1103,10 +1157,17 @@ impl<P: Ports> Job<P> {
             })
             .await;
         self.mark("polish_done");
-        let failure = "Spell check failed, so try again.";
+        let failure = if mode == "spellcheck" {
+            "Spell check failed, so try again."
+        } else {
+            "The original transcript is unchanged."
+        };
         let polished = result.map_err(|error| {
             self.evidence
                 .insert("polish_error".into(), json!(format!("{error:?}")));
+            if error == backend::Error::Timeout && self.evidence.contains_key("retry_mode") {
+                return anyhow!("No answer arrived. This retry may have been charged.");
+            }
             anyhow!(error.message(failure))
         })?;
         if let Some(timings) = polished.server_timings {

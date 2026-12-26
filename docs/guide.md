@@ -57,7 +57,13 @@ With **Keep the audio of every dictation** enabled, Duma saves original recordin
 
 After a crash, open **History** and filter by **Interrupted** to find partial recordings. **Cancelled** shows attempts you stopped. Play a recording, copy available text or explicitly retry. Recovery does not send audio or paste. Playback and audio retry require the original computer.
 
-**Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** transcribes and cleans up a saved recording again. When a usable transcript is available, **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry. Both can link to the original recording if available. Only **Retry from audio** sends it for transcription. Copy the new result when ready. Duma never pastes a retry into the current window.
+**Not checked** shows a failed spell check with its saved selection. **Dictation failed** keeps unsuccessful dictations visible. Failed attempts show available retries immediately. On other results choose **Retry…**.
+
+- **Retry polish** uses the saved transcript, including after failed polish. A partial transcription cannot be polished.
+- **Retry spell check** checks the saved selection again. Duma leaves the current field alone.
+- **Retry from audio** transcribes and polishes the original recording on this device. Only this option sends the recording.
+
+Each retry uses paid AI, your current dictionary and the matching Math Mode setting. It saves a separate History entry without pasting or changing your preference. After a failed or cancelled original, copy the new text instead. Duma never retries automatically when you reconnect. If only insertion failed, copy the prepared result for free.
 
 Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
 
