@@ -46,6 +46,7 @@ struct World {
     secrets: usize,
     prefetched: Option<mpsc::Sender<()>>,
     recordings: usize,
+    mic_starts: Vec<Instant>,
     credential_reads: usize,
     refresh_error: Option<Error>,
     refresh_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
@@ -74,6 +75,7 @@ struct World {
     secure: bool,
     switch_to: Option<String>,
     reselect: Option<String>,
+    model_started: usize,
     requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
@@ -233,6 +235,7 @@ impl Ports for Fake {
         _device: Option<String>,
         chunks: UnboundedSender<Vec<i16>>,
     ) -> Result<ports::Stop> {
+        self.world().mic_starts.push(Instant::now());
         self.world().recordings += 1;
         if let Some(error) = self.world().microphone_error.clone() {
             anyhow::bail!(error);
@@ -621,6 +624,7 @@ fn hands_free_latches_a_hold_and_stops_once_even_with_a_trailing_space() {
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     rig.pulse("latch", Instant::now());
     rig.pulse("hands_free", start);
+    rig.pulse("hands_free", start + Duration::from_millis(1));
     assert!(!rig.engine.status().unwrap().busy);
     assert_eq!(rig.fake.world().recordings, 1);
     assert_eq!(rig.fake.world().pastes.len(), 1);
@@ -1026,7 +1030,22 @@ fn second_dictation_starts_while_first_is_polishing_and_pastes_in_order() {
     rig.press(Action::Dictate);
     assert!(matches!(rig.finish(), UiEvent::Listening));
     rig.release();
-    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let UiEvent::Secondary {
+        run_id: Some(first),
+        working: false,
+        ..
+    } = rig.finish()
+    else {
+        panic!("missing first result");
+    };
+    let UiEvent::Done {
+        run_id: Some(second),
+        ..
+    } = rig.finish()
+    else {
+        panic!("missing second result");
+    };
+    assert_ne!(first, second);
     let w = rig.fake.world();
     assert_eq!(w.recordings, 2);
     assert_eq!(
@@ -1889,7 +1908,7 @@ fn restart_defers_to_settings_even_when_no_job_is_running() {
 }
 
 #[test]
-fn press_made_before_the_previous_run_finished_is_dropped() {
+fn stale_press_predating_the_last_shortcut_is_dropped() {
     let rig = Rig::new();
     let during_run = Instant::now();
     rig.dictate();
@@ -2158,6 +2177,7 @@ impl Fake {
         if path != "/functions/v1/polish" {
             return Ok(None);
         }
+        self.world().model_started += 1;
         self.pause(Block::Model).await;
         let release = self.world().release_polish.take();
         if let Some((entered, resume)) = release {
@@ -3470,12 +3490,17 @@ fn refresh_cannot_reassign_a_profile() {
 async fn reset_drives_the_recorder_past_an_already_completed_delivery() {
     let mut queue = Queue::new();
     let (control, mut release) = watch::channel(Recording::Held);
-    queue.control = Some((Instant::now(), control));
+    queue.active.push(Active {
+        id: B,
+        at: Instant::now(),
+        action: Action::Dictate,
+        control,
+    });
     let (finished, stopped) = oneshot::channel();
     queue.capture = Some(stopped);
     let (saved, receipt) = oneshot::channel();
-    queue.jobs.push_back(Box::pin(async { UiEvent::Idle }));
-    queue.jobs.push_back(Box::pin(async move {
+    queue.jobs.push(Box::pin(async { (A, UiEvent::Idle) }));
+    queue.jobs.push(Box::pin(async move {
         release
             .wait_for(|r| *r == Recording::Stopped(None))
             .await

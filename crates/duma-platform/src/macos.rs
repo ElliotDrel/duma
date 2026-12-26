@@ -293,6 +293,17 @@ impl FieldHandle {
         })
     }
 
+    /// Compare the captured elements, even when focus has since moved.
+    pub fn same_field(&self, other: &Self) -> Result<bool> {
+        let (a, b) = (self.0.id, other.0.id);
+        on_ax_worker(self.0.jobs, move |worker| {
+            let left = worker.elements.get(&a).context("missing captured field")?;
+            let right = worker.elements.get(&b).context("missing captured field")?;
+            // SAFETY: The worker owns both live AX elements throughout the comparison.
+            Ok(unsafe { CFEqual(left.0.cast(), right.0.cast()) } != 0)
+        })
+    }
+
     /// Opaque and local to this process. Never log an AX description or pointer.
     pub fn capture_id(&self) -> u64 {
         self.0.id

@@ -80,3 +80,21 @@ test('even an exact confirmation cannot precede dispatch', async () => {
   assert.equal(g.stages_ms.verified, undefined);
   assert.equal(g.stages_ms.dispatch_to_verified, undefined);
 });
+
+test('microphone readiness splits by known backlog and excludes retries and failed opens', async () => {
+  const rows = [0, 1, 3, null, 0, 0].map((pending, i) => {
+    const row = run('dictate', 500);
+    row.evidence.pending_at_start = pending;
+    row.timings.mic_started = 10 + i;
+    return row;
+  });
+  rows[4].evidence.source_run_id = 'retry';
+  delete rows[5].timings.mic_started;
+  Object.assign(rows[1].timings, { polish_queued: 850, polish_admitted: 900 });
+  const report = await summarize(rows);
+  const s = report.dictate.stages_ms;
+  assert.deepEqual(s.press_to_mic_idle, { n: 1, median: 10, p95: 10 });
+  assert.deepEqual(s.press_to_mic_overlap, { n: 2, median: 11.5, p95: 12 });
+  assert.equal(report.history_retry.stages_ms.press_to_mic_idle, undefined);
+  assert.deepEqual(s.polish_wait, { n: 1, median: 50, p95: 50 });
+});

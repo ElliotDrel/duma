@@ -67,6 +67,7 @@ type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 pub(super) enum Ready {
     Paste(String),
     Unchanged,
+    Duplicate(Uuid),
 }
 
 #[derive(Default)]
@@ -86,6 +87,7 @@ pub(super) struct Job<P> {
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
     audio: Audio,
+    claim: Option<std::sync::Arc<selection::Claim>>,
     original: Option<(Focus, String)>,
     evidence: serde_json::Map<String, Value>,
 }
@@ -102,8 +104,14 @@ impl<P: Ports> Job<P> {
             stage: Stage::SignIn,
             audio: Audio::Skipped,
             original: None,
+            claim: None,
             evidence: serde_json::Map::new(),
         }
+    }
+
+    pub(super) fn admitted(&mut self, pending: usize) {
+        self.evidence
+            .insert("pending_at_start".into(), json!(pending));
     }
 
     pub(super) fn mark(&mut self, name: &'static str) {
@@ -175,6 +183,7 @@ impl<P: Ports> Job<P> {
                     delivery,
                 })
             }
+            Some(Ok(Ready::Duplicate(id))) => return self.duplicate(action, id),
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
             None => Ok(Outcome::Cancelled),
@@ -221,6 +230,21 @@ impl<P: Ports> Job<P> {
                 run_id: matches!(action, Action::Dictate | Action::SpellCheck).then_some(self.id),
                 paste_outcome: delivery.paste_outcome,
             },
+        }
+    }
+
+    fn duplicate(&self, action: Action, id: Uuid) -> UiEvent {
+        self.snapshot.log.event(
+            "selection_duplicate",
+            json!({
+                "run_id":self.id, "duplicate_of":id, "action":action
+            }),
+        );
+        UiEvent::Secondary {
+            working: true,
+            label: format!("{} already running", action.label()),
+            level: Level::Info,
+            run_id: None,
         }
     }
 
@@ -396,7 +420,10 @@ impl<P: Ports> Job<P> {
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
         let session = std::sync::Arc::clone(&self.snapshot.session);
+        let claims = std::sync::Arc::clone(&self.snapshot.claims);
+        let id = self.id;
         let (
+            claim,
             selection::Capture {
                 focus,
                 focused,
@@ -407,9 +434,19 @@ impl<P: Ports> Job<P> {
         ) = tokio::task::spawn_blocking(move || {
             let mut steps = duma_platform::ClipboardTimings::new();
             let selection = selection::read(&desktop, &settings, &session, &mut steps);
-            (selection, steps)
+            let claim = selection
+                .source
+                .as_deref()
+                .ok()
+                .filter(|source| !source.trim().is_empty() && source.chars().count() <= 20_000)
+                .map(|source| claims.reserve(id, action, &selection.focus, source));
+            (claim, selection, steps)
         })
         .await?;
+        self.claim = match claim.transpose() {
+            Ok(claim) => claim,
+            Err(id) => return Ok(Ready::Duplicate(id)),
+        };
         if !steps.is_empty() {
             self.evidence.insert("copy_timings".into(), json!(steps));
         }
@@ -445,7 +482,10 @@ impl<P: Ports> Job<P> {
         // the user cancels the request while it is still running.
         self.evidence
             .insert("input_equals".into(), json!(source.matches('=').count()));
-        let result = self.polish("spellcheck", &source, &focus, None).await;
+        let result = {
+            let _permit = self.polish_slot().await;
+            self.polish("spellcheck", &source, &focus, None).await
+        };
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
         let solve = self.snapshot.settings.math_spell_check;
@@ -614,6 +654,18 @@ impl<P: Ports> Job<P> {
         )
     }
 
+    // Budget provider time separately. Waiting for a slot must never consume
+    // the short-input deadline and silently skip the polish request.
+    async fn polish_slot(&mut self) -> tokio::sync::OwnedSemaphorePermit {
+        self.mark("polish_queued");
+        let permit = std::sync::Arc::clone(&self.snapshot.polish_slots)
+            .acquire_owned()
+            .await
+            .expect("the polish queue is never closed");
+        self.mark("polish_admitted");
+        permit
+    }
+
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
         // Short, punctuated speech is already usable. Don't let optional cleanup
         // hold it for several seconds. Longer passages keep the full cleanup window.
@@ -622,6 +674,7 @@ impl<P: Ports> Job<P> {
                 || spoken.split(|c: char| !c.is_alphabetic()).any(|word| {
                     word.eq_ignore_ascii_case("equals") || word.eq_ignore_ascii_case("equal")
                 }));
+        let _permit = self.polish_slot().await;
         let polish = self.polish("dictate", spoken, focus, before_cursor);
         let polished = if !spoken_equation
             && spoken.ends_with(['.', '?', '!'])
@@ -703,6 +756,7 @@ impl<P: Ports> Job<P> {
                 .insert("transcript".into(), json!({"text": raw}));
             // A manual retry should report failure rather than silently use local cleanup.
             let spoken = raw.trim();
+            let _permit = self.polish_slot().await;
             match self.polish("dictate", spoken, &focus, None).await {
                 Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
                     Ok(()) => Outcome::Retried { output_text },

@@ -126,6 +126,15 @@ pub fn focus() -> Focus {
 }
 
 impl FieldHandle {
+    /// Compare the captured elements, even when focus has since moved.
+    pub fn same_field(&self, other: &Self) -> Result<bool> {
+        let automation = self.automation.resolve()?;
+        let left = self.element.resolve()?;
+        let right = other.element.resolve()?;
+        // SAFETY: All three interfaces were resolved in this apartment.
+        Ok(unsafe { automation.CompareElements(&left, &right) }?.as_bool())
+    }
+
     /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         LocalField(self.element.resolve()?).read()

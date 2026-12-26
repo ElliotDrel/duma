@@ -180,25 +180,31 @@ struct Pending {
 }
 
 fn hold(rig: &Rig, transcript: &str) -> Pending {
+    hold_action(rig, Action::Dictate, transcript)
+}
+
+fn hold_action(rig: &Rig, action: Action, input: &str) -> Pending {
     let (started, ready) = mpsc::channel();
     let (send, answer) = oneshot::channel();
     let (received, ack) = mpsc::channel();
     {
         let mut w = rig.fake.world();
-        w.live.text = transcript.into();
+        if action == Action::Dictate {
+            w.live.text = input.into();
+        } else {
+            w.selection = input.into();
+        }
         w.polish_gate = Some(Gate {
             started,
             answer,
             received,
         });
     }
-    rig.pulse(DICTATE, Instant::now());
-    let event = rig.finish();
-    assert!(
-        matches!(event, UiEvent::Listening),
-        "expected Listening, observed {event:?}"
-    );
-    rig.release();
+    rig.press(action);
+    if action == Action::Dictate {
+        rig.until(|event| matches!(event, UiEvent::Listening));
+        rig.release();
+    }
     ready
         .recv_timeout(Duration::from_secs(3))
         .expect("polish never started");
@@ -262,7 +268,14 @@ fn overlapping_dictations_paste_once_each_in_speech_order() {
             first.reply("First sentence.");
             second.reply("Second sentence.");
         }
-        completed(&rig);
+        let events = rig.until(|event| matches!(event, UiEvent::Done { .. }));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::Secondary {
+                run_id: Some(_),
+                ..
+            }
+        )));
         check_editor(
             &rig,
             "Notes:\nFirst sentence. Second sentence.",
@@ -275,4 +288,266 @@ fn overlapping_dictations_paste_once_each_in_speech_order() {
             "overlap History entries, reverse={reverse}"
         );
     }
+}
+
+// Keep the first dictation pending while checks finish in reverse order.
+// One has lost its range. The later result must still be rateable by its own ID.
+fn mixed_checks(rig: &Rig) {
+    let older = hold_action(rig, Action::SpellCheck, "helo world");
+    rig.press(Action::SpellCheck);
+    rig.until(|e| secondary(e) == Some("Spell check already running"));
+    let later = hold_action(rig, Action::SpellCheck, "helo there");
+    later.reply("Hello there.");
+    let shown = rig.until(secondary_result);
+    let Some(UiEvent::Secondary {
+        run_id: Some(id), ..
+    }) = shown.last()
+    else {
+        panic!("no secondary rating ID: {shown:?}");
+    };
+    assert_eq!(history_of(rig)[0].id, *id);
+    let feedback = history::Feedback {
+        helpful: true,
+        note: "Correct second selection".into(),
+        attachments: Vec::new(),
+    };
+    history::save_feedback(
+        &Paths {
+            root: rig.profile(),
+        },
+        *id,
+        &feedback,
+    )
+    .unwrap();
+    older.reply("Hello world.");
+    let stale = rig.until(secondary_result);
+    assert!(matches!(
+        stale.last(),
+        Some(UiEvent::Secondary {
+            level: Level::Error,
+            ..
+        })
+    ));
+    let items = history_of(rig);
+    assert_eq!(items.len(), 2);
+    let rated = items.iter().find(|row| row.id == *id).unwrap();
+    assert_eq!(rated.text, "Hello there.");
+    assert_eq!(rated.feedback.as_ref(), Some(&feedback));
+    let blocked = items.iter().find(|row| row.id != *id).unwrap();
+    assert_eq!(blocked.outcome, "not_pasted");
+    assert!(blocked.feedback.is_none());
+    check_editor(rig, "Notes:\nHello there.", 1, CLIPBOARD);
+}
+
+fn mic_p95_us(values: &mut [u128]) -> u128 {
+    values.sort_unstable();
+    values[(values.len() * 95).div_ceil(100) - 1]
+}
+
+#[test]
+fn twenty_rapid_dictations_keep_order_across_distinct_and_repeated_checks() {
+    let idle = editor();
+    let mut baseline = vec![];
+    for _ in 0..20 {
+        let at = Instant::now();
+        assert!(matches!(idle.dictate(), UiEvent::Done { .. }));
+        baseline.push(
+            idle.fake
+                .world()
+                .mic_starts
+                .last()
+                .unwrap()
+                .duration_since(at)
+                .as_micros(),
+        );
+    }
+    assert_eq!(idle.runs().len(), 20);
+    let rig = editor();
+    let mut times = Vec::new();
+    let mut capture = |input: &str| {
+        let at = Instant::now();
+        let pending = hold(&rig, input);
+        times.push(
+            rig.fake
+                .world()
+                .mic_starts
+                .last()
+                .unwrap()
+                .duration_since(at)
+                .as_micros(),
+        );
+        pending
+    };
+    let first = capture("sentence 1");
+    mixed_checks(&rig);
+    // The oldest delivery stays blocked as the next nineteen all finish polish.
+    for number in 2..=20 {
+        capture(&format!("sentence {number}")).reply(&format!("Sentence {number}."));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    // A separate cancellation behind those twenty must not cancel their
+    // delivery chain, save a result, or accept the late provider response.
+    let abandoned = hold(&rig, "discard this one");
+    rig.press(Action::Cancel);
+    assert!(rig.engine.status().unwrap().busy);
+    assert!(abandoned.answer.send("Late answer".into()).is_err());
+    first.reply("Sentence 1.");
+    let events = rig.until(|e| matches!(e, UiEvent::Idle));
+    let ids: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::Secondary { run_id, .. } | UiEvent::Done { run_id, .. } => *run_id,
+            _ => None,
+        })
+        .collect();
+    let runs = rig.runs();
+    let dictations: Vec<_> = runs
+        .iter()
+        .filter(|row| row["run"]["action"] == "dictate")
+        .collect();
+    assert_eq!(dictations.len(), 21);
+    assert_eq!(dictations[20]["run"]["outcome"]["status"], "cancelled");
+    assert_eq!(ids.len(), 20);
+    for (index, (id, row)) in ids.iter().zip(dictations).enumerate() {
+        assert_eq!(row["run_id"], json!(id));
+        assert_eq!(row["evidence"]["pending_at_start"], index);
+        assert_eq!(row["run"]["outcome"]["status"], "completed");
+        assert!(row["timings"]["polish_admitted"].is_number());
+    }
+    assert_eq!(runs.len(), 23);
+    assert_eq!(rig.fake.world().model_started, 23);
+    assert_eq!(rig.fake.world().requests.len(), 22);
+    assert_eq!(rig.fake.world().recordings, 21);
+    let sentences = (1..=20)
+        .map(|n| format!("Sentence {n}."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    check_editor(
+        &rig,
+        &format!("Notes:\nHello there. {sentences}"),
+        21,
+        CLIPBOARD,
+    );
+    eprintln!(
+        "synthetic mic open p95 (20 each): idle {} us, overlap {} us. 20 ordered dictations, 23 model requests, 21 unique deliveries, 1 stale target blocked, 1 cancelled",
+        mic_p95_us(&mut baseline),
+        mic_p95_us(&mut times)
+    );
+}
+
+#[test]
+fn escape_cancels_only_the_latest_check() {
+    let rig = editor();
+    let first = hold_action(&rig, Action::SpellCheck, "helo there");
+    let second = hold_action(&rig, Action::SpellCheck, "helo world");
+    rig.press(Action::Cancel);
+    rig.until(|e| secondary(e) == Some("Spelling cancelled"));
+    assert!(second.answer.send("late".into()).is_err());
+    rig.fake.world().selection = "helo there".into();
+    first.reply("Hello there.");
+    completed(&rig);
+    check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
+    assert_eq!(rig.runs().len(), 2);
+    assert_eq!(rig.fake.world().requests.len(), 1);
+}
+
+#[test]
+fn math_shares_a_live_microphone_without_opening_a_second_one() {
+    let rig = editor();
+    rig.press(Action::Dictate);
+    rig.until(|event| matches!(event, UiEvent::Listening));
+    rig.press(Action::Dictate);
+    rig.fake.world().selection = "2+2=".into();
+    rig.press(Action::SolveMath);
+    rig.until(|event| secondary(event) == Some("Math pasted"));
+    check_editor(&rig, "Notes:\n2+2=4", 1, CLIPBOARD);
+    assert_eq!(rig.fake.world().recordings, 1);
+    rig.release();
+    completed(&rig);
+    assert_eq!(rig.fake.world().requests.len(), 1);
+    assert_eq!(rig.runs().len(), 2);
+}
+
+#[test]
+fn full_queue_rejects_before_starting_capture_and_all_accepted_jobs_drain() {
+    let rig = editor();
+    let first = hold(&rig, "sentence 1");
+    for number in 2..=MAX_PENDING {
+        hold(&rig, &format!("sentence {number}")).reply(&format!("Sentence {number}."));
+    }
+    rig.press(Action::Dictate);
+    let events = rig.until(|event| {
+        matches!(
+            event,
+            UiEvent::Secondary {
+                level: Level::Warning,
+                ..
+            }
+        )
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, UiEvent::Listening))
+    );
+    assert_eq!(rig.fake.world().recordings, MAX_PENDING);
+    first.reply("Sentence 1.");
+    rig.until(|e| matches!(e, UiEvent::Done { .. }));
+    assert_eq!(rig.runs().len(), MAX_PENDING);
+    assert_eq!(rig.fake.world().pastes.len(), MAX_PENDING);
+}
+
+#[test]
+fn each_polish_slot_returns_on_cancellation() {
+    let rig = editor();
+    let mut gates = Vec::new();
+    for n in 1..=MAX_POLISH {
+        gates.push(hold_action(&rig, Action::SpellCheck, &format!("helo {n}")));
+    }
+    // A fifth call must wait without delaying a new capture. The status
+    // reply is a barrier after the engine reached the polish queue.
+    rig.press(Action::Dictate);
+    rig.until(|e| matches!(e, UiEvent::Listening));
+    rig.release();
+    rig.until(|e| {
+        matches!(
+            e,
+            UiEvent::Working {
+                label: "Cleaning up"
+            }
+        )
+    });
+    assert!(rig.engine.status().unwrap().busy);
+    assert_eq!(rig.fake.world().model_started, MAX_POLISH);
+    rig.press(Action::Cancel);
+    rig.until(|e| secondary(e) == Some("Dictation cancelled"));
+    assert_eq!(rig.fake.world().model_started, MAX_POLISH);
+    // Standalone math never needs a slot.
+    rig.fake.world().selection = "4+5=".into();
+    rig.press(Action::SolveMath);
+    rig.until(|e| secondary(e) == Some("Math pasted"));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    for _ in 0..MAX_POLISH {
+        rig.press(Action::Cancel);
+    }
+    rig.until(|e| matches!(e, UiEvent::Idle));
+    for gate in gates {
+        assert!(gate.answer.send("late".into()).is_err());
+    }
+    assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(rig.runs().len(), MAX_POLISH + 3);
+}
+
+#[test]
+fn a_press_during_delivery_survives_the_transition_to_idle() {
+    let rig = editor();
+    let first = hold(&rig, "hello world");
+    let during = Instant::now();
+    first.reply("Hello, world!");
+    completed(&rig);
+    rig.pulse(PASTE_LAST, during);
+    completed(&rig);
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    assert_eq!(rig.fake.world().model_started, 1);
+    assert_eq!(rig.runs().len(), 2);
 }

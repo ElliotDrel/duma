@@ -3,7 +3,65 @@ use crate::{settings::Settings, text};
 use anyhow::{Result, anyhow};
 use duma_platform::{CopyTrace, Focus};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+use uuid::Uuid;
+
+/// Only the active job holds a strong reference. Cancellation, failures and
+/// delivery all release the claim without another message to the engine.
+#[derive(Default)]
+pub(super) struct Claims(Mutex<Vec<Weak<Claim>>>);
+
+pub(super) struct Claim {
+    id: Uuid,
+    action: super::Action,
+    pid: Option<i32>,
+    field: Option<duma_platform::FieldHandle>,
+    range: Option<(usize, usize)>,
+    source: String,
+}
+
+impl Claims {
+    /// Runs on the blocking capture worker. Native identity comparisons never
+    /// hold the clipboard lock or keep the engine from starting the microphone.
+    pub(super) fn reserve(
+        &self,
+        id: Uuid,
+        action: super::Action,
+        focus: &Focus,
+        source: &str,
+    ) -> Result<Arc<Claim>, Uuid> {
+        let mut live = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(|entry| entry.strong_count() > 0);
+        for prior in live.iter().filter_map(Weak::upgrade) {
+            if prior.action == action
+                && prior.pid == focus.app.pid
+                && prior.range == focus.state.selection
+                && prior.source == source
+                && match (&prior.field, &focus.field) {
+                    (Some(a), Some(b)) => a.same_field(b).unwrap_or(true),
+                    // No way to distinguish identical opaque selections.
+                    _ => true,
+                }
+            {
+                return Err(prior.id);
+            }
+        }
+        let claim = Arc::new(Claim {
+            id,
+            action,
+            pid: focus.app.pid,
+            field: focus.field.clone(),
+            range: focus.state.selection,
+            source: source.to_owned(),
+        });
+        live.push(Arc::downgrade(&claim));
+        Ok(claim)
+    }
+}
 
 fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
     let app = &mut focus.app;
