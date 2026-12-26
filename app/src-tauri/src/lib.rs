@@ -86,7 +86,7 @@ async fn recent_history(
     limit: usize,
 ) -> CommandResult<Vec<history::HistoryItem>> {
     let engine = engine.scoped(epoch);
-    engine.request_sync();
+    engine.request_history(limit);
     engine.flush_log();
     engine
         .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
@@ -133,9 +133,19 @@ async fn save_feedback(
     if !matches!(purpose.as_str(), "rating" | "submit") {
         return Err("Unknown feedback action".into());
     }
-    engine
+    let feedback = engine
         .with_profile(|paths| {
-            history::submit_feedback(paths, id, &feedback, purpose == "rating").map_err(Into::into)
+            history::submit_feedback(
+                paths,
+                id,
+                &feedback,
+                if purpose == "rating" {
+                    history::Submission::Rating
+                } else {
+                    history::Submission::Note
+                },
+            )?;
+            Ok(history::require_run(paths, id)?.feedback)
         })
         .inspect_err(|error| {
             engine.log_event(
@@ -299,6 +309,7 @@ fn copy_result(
             "source_run_id": id, "side": side, "success": result.is_ok()
         }),
     );
+    engine.request_sync();
     result.map_err(err)
 }
 
@@ -472,6 +483,10 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
+            if matches!(event, UiEvent::Synced) {
+                let _ = ui_handle.emit_to("main", "duma://synced", ());
+                return;
+            }
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
                     pending_for(label).store(false, std::sync::atomic::Ordering::SeqCst);

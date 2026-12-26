@@ -163,6 +163,7 @@ pub struct HistoryItem {
     pub(crate) recording_id: Uuid,
     pub failure: Option<String>,
     pub feedback: Option<Feedback>,
+    pub draft: Option<Feedback>,
 }
 
 // Several pipeline stages overlap. Only compare timestamps within the same stage.
@@ -240,6 +241,10 @@ fn failure_message(action: &str, outcome: &str, result: &Value) -> Option<String
 
 fn linked_run(evidence: &Value, key: &str) -> Option<Uuid> {
     Uuid::parse_str(evidence[key].as_str()?).ok()
+}
+
+fn prior_feedback(paths: &Paths, id: Uuid) -> Option<Feedback> {
+    serde_json::from_slice(&fs::read(feedback_path(paths, id)).ok()?).ok()
 }
 
 fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
@@ -344,9 +349,8 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         has_audio,
         recording_id,
         failure,
-        feedback: fs::read(feedback_path(paths, id))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        draft: None,
+        feedback: prior_feedback(paths, id),
     })
 }
 
@@ -421,19 +425,21 @@ fn read(
             }
         }
     }
-    let mut remote = false;
-    for line in sync::remote(paths, wanted, limit).map_err(io::Error::other)? {
-        if let Some(mut item) = history_item(paths, &line)
+    let mut remote = 0;
+    sync::remote(paths, wanted, |line| {
+        if let Some(mut item) = history_item(paths, line)
             && wanted.is_none_or(|id| id == item.id)
             && !history.iter().any(|local| local.id == item.id)
             && include(&item)
         {
             item.select(&choices);
             history.push(item);
-            remote = true;
+            remote += 1;
         }
-    }
-    if remote {
+        remote < limit
+    })
+    .map_err(io::Error::other)?;
+    if remote > 0 {
         history.sort_by_key(|item| std::cmp::Reverse(item.id));
         history.truncate(limit);
     }
@@ -443,29 +449,49 @@ fn read(
 
 pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
     require_run(paths, id)?;
-    let dir = paths.root.join("drafts");
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!("{}.tmp", Uuid::now_v7()));
-    fs::write(&tmp, serde_json::to_vec(feedback)?)?;
-    fs::rename(tmp, dir.join(format!("{id}.json")))
+    sync::backup(paths, id, feedback).map_err(io::Error::other)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Submission {
+    Rating,
+    Note,
 }
 
 pub fn submit_feedback(
     paths: &Paths,
     id: Uuid,
     feedback: &Feedback,
-    rating_only: bool,
+    purpose: Submission,
 ) -> io::Result<()> {
     let item = require_run(paths, id)?;
-    let mut prior = item.feedback.unwrap_or(Feedback {
-        helpful: feedback.helpful,
-        note: String::new(),
-        attachments: vec![],
-    });
+    let mut prior = sync::submitted(paths, id)
+        .map_err(io::Error::other)?
+        .unwrap_or(Feedback {
+            helpful: feedback.helpful,
+            note: String::new(),
+            attachments: vec![],
+        });
     prior.helpful = feedback.helpful;
-    let submitted = if rating_only { &prior } else { feedback };
-    save_feedback(paths, id, submitted)?;
-    sync::submit(paths, id, submitted, item.selected)
+    let submitted = if matches!(purpose, Submission::Rating) {
+        &prior
+    } else {
+        feedback
+    };
+    for file in &submitted.attachments {
+        let path = attachment(paths, id, file.id)?;
+        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
+            return Err(io::Error::other("Invalid attachment"));
+        }
+    }
+    sync::submit(
+        paths,
+        id,
+        submitted,
+        item.selected.or_else(|| item.variants.len().checked_sub(1)),
+        purpose,
+    )
+    .map_err(io::Error::other)
 }
 
 /// Allow playback only for a recording exposed by the history list.

@@ -8,15 +8,19 @@ const MAX: usize = 8 * 1024 * 1024;
 
 // Check the container, not just a suffix or the PNG signature. Reject trailing
 // streams, arbitrary private chunks, text payloads and animation.
-fn permitted(name: &str, bytes: &[u8]) -> bool {
+pub(super) fn permitted(name: &str, bytes: &[u8]) -> bool {
     if name.contains(['/', '\\', ':', '\0'])
         || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name)
         || bytes.len() > MAX
     {
         return false;
     }
-    let name = name.to_ascii_lowercase();
-    if name.ends_with(".txt") || name.ends_with(".md") {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(extension.as_str(), "txt" | "md") {
         return std::str::from_utf8(bytes)
             .is_ok_and(|s| s.chars().all(|c| !c.is_control() || c.is_whitespace()))
             && !bytes.starts_with(b"RIFF")
@@ -24,7 +28,7 @@ fn permitted(name: &str, bytes: &[u8]) -> bool {
             && !bytes.starts_with(b"OggS")
             && !bytes.starts_with(b"fLaC");
     }
-    if !name.ends_with(".png") || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if extension != "png" || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return false;
     }
     let mut rest = &bytes[8..];

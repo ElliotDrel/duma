@@ -320,6 +320,7 @@ impl<P: Ports> Job<P> {
         let mut data = json!({
             "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
             "started_at": self.started_at, "timings": self.timings,
+            "writing_preferences":{"dictation":self.snapshot.settings.math_dictation,"spelling":self.snapshot.settings.math_spell_check},
             "run": {"action": action, "outcome": outcome}, "evidence": self.evidence,
         });
         if !self.steps.is_empty()
@@ -347,6 +348,7 @@ impl<P: Ports> Job<P> {
         self.snapshot
             .log
             .event_with_checkpoint("run_completed", data, checkpoint);
+        self.snapshot.session.sync.wake.notify_one();
     }
 
     fn restore_previous(
@@ -373,7 +375,7 @@ impl<P: Ports> Job<P> {
             ));
         }
         if raw {
-            last.dictation.is_some()
+            last.pending && last.dictation.is_some()
         } else {
             last.pending
                 || saved.is_some_and(|i| {
@@ -415,11 +417,19 @@ impl<P: Ports> Job<P> {
             Ok(None)
         } else {
             self.mark("newest_started");
-            let result = self
-                .snapshot
-                .session
-                .newest(self.ports.backend(), latest)
-                .await;
+            let budget = if restore && saved.is_none() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(125)
+            };
+            let result = tokio::time::timeout(
+                budget,
+                self.snapshot
+                    .session
+                    .newest(self.ports.backend(), latest, &self.snapshot.paths),
+            )
+            .await
+            .unwrap_or(Err(backend::Error::Timeout));
             self.mark("newest_done");
             result
         };
@@ -435,7 +445,7 @@ impl<P: Ports> Job<P> {
         if let Ok(Some(run)) = remote.as_ref()
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
-            && history::local_paste(paths, run.id)?.is_none()
+            && history::local_paste(paths, run.id)?.is_none_or(|item| item.eligible())
         {
             // Only use the server for missing rows or a failed model request.
             if let Some(transcript) = &run.transcript {
@@ -934,6 +944,13 @@ impl<P: Ports> Job<P> {
     }
 
     fn note_target(&mut self, focus: &Focus) {
+        if self
+            .snapshot
+            .settings
+            .is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref())
+        {
+            self.evidence.insert("excluded".into(), json!(true));
+        }
         self.evidence.insert(
             "target".into(),
             json!({
@@ -1012,6 +1029,13 @@ impl<P: Ports> Job<P> {
 
     fn paste(&mut self, text: &str, target: &Focus, action: Action) -> Result<InsertReport> {
         self.stage = Stage::Delivery;
+        if self
+            .snapshot
+            .settings
+            .is_excluded(target.app.app_name.as_deref(), target.app.app_id.as_deref())
+        {
+            self.evidence.insert("excluded".into(), json!(true));
+        }
         self.evidence.insert(
             "target_at_paste".into(),
             json!({

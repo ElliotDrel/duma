@@ -54,6 +54,7 @@ export function App() {
   const writes = useRef(Promise.resolve());
 
   useEffect(() => {
+    const synced = listen("duma://synced", () => { void writes.current.then(reload); });
     const pages = listen<Page>("duma://page", e => setPage(e.payload));
     const preferences = (e: KeyboardEvent) => {
       if (mac && e.metaKey && e.key === ",") {
@@ -63,6 +64,7 @@ export function App() {
     };
     window.addEventListener("keydown", preferences);
     return () => {
+      void synced.then(stop => stop());
       void pages.then(stop => stop());
       window.removeEventListener("keydown", preferences);
     };
@@ -208,6 +210,7 @@ export function App() {
         <small className={notice && notice !== "Saved" ? "error" : ""} role="status">{notice}</small>
       </header>
       {retry}
+      {status.sync_pending && <p role="status">Sync delayed. Duma will retry automatically.</p>}
       {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
       <section className="guide" role="status">
         <strong>{activity || (setup ? "Get ready to dictate" : hotkeys.dictate ? "Ready to dictate" : "Dictate shortcut off")}</strong>

@@ -23,9 +23,9 @@ const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const LOGOUT: &str = "/auth/v1/logout?scope=local";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
+#[cfg(test)]
 const NEWEST: &str =
     "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
-const NEWEST_DICTATION: &str = "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Latest {
@@ -201,6 +201,9 @@ impl From<reqwest::Error> for Error {
 }
 
 pub(crate) trait Backend: Clone + Send + Sync + 'static {
+    fn sync_enabled(&self) -> bool {
+        true
+    }
     fn load(&self) -> Result<Option<String>, Error>;
     fn save(&self, token: Option<&str>) -> Result<(), Error>;
     fn send(
@@ -356,7 +359,7 @@ impl Session {
                 revoked: false,
                 email: None,
             }),
-            sync: Default::default(),
+            sync: crate::history::sync::Signal::default(),
             cache: Mutex::new(Cache {
                 refresh,
                 ..Cache::default()
@@ -623,25 +626,42 @@ impl Session {
         self: &Arc<Self>,
         backend: &impl Backend,
         latest: Latest,
+        paths: &crate::paths::Paths,
     ) -> Result<Option<SavedRun>, Error> {
-        let path = if latest == Latest::Dictation {
-            NEWEST_DICTATION
-        } else {
-            NEWEST
-        };
-        let rows = self.request(backend, path, None, || {}).await?;
+        let owner = self.account().owner.ok_or(Error::SignedOut)?;
+        let body = json!({"scope":crate::paths::Channel::current(),"dictation": latest==Latest::Dictation});
+        let rows = self
+            .request(backend, "/rest/v1/rpc/latest_writing", Some(body), || {})
+            .await?;
+        if let Some(records) = rows[0]["records"].as_array() {
+            let active = Arc::clone(self);
+            let records = records.clone();
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lease = active.lease(Some(owner))?;
+                crate::history::sync::cache_latest(&paths, records)
+            })
+            .await
+            .map_err(|_| Error::Other)?
+            .map_err(|_| Error::Other)?;
+        }
         let Some(output) = rows[0]["output"].as_str() else {
             return Ok(None);
         };
         let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
             .map_err(|_| Error::Other)?;
-        let mut text = crate::text::strip_wrapping(output);
+        let exact = rows[0]["exact"] == true;
+        let mut text = if exact {
+            output.to_owned()
+        } else {
+            crate::text::strip_wrapping(output)
+        };
         let mut transcript = None;
         // The server saves model output before the originating client validates it.
         if rows[0]["mode"] == "dictate" {
             let spoken = rows[0]["input"].as_str().ok_or(Error::Other)?;
             transcript = Some(spoken.to_owned()).filter(|s| !s.trim().is_empty());
-            if crate::text::dictation_guard(spoken, &text).is_err() {
+            if !exact && crate::text::dictation_guard(spoken, &text).is_err() {
                 text = crate::text::rules_cleanup(spoken);
             }
         }

@@ -16,6 +16,7 @@ export type HistoryItem = {
   variants: (string | null)[];
   selected: number | null;
   feedback: Rating | null;
+  draft?: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
   original: string | null;
   outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried" | "cancelled" | "interrupted";
@@ -42,6 +43,7 @@ export type Status = {
   epoch: string;
   signed_in: boolean;
   email: string | null;
+  sync_pending?: boolean;
   settings_warning: string | null;
   accessibility_trusted: boolean;
   listener_running: boolean;

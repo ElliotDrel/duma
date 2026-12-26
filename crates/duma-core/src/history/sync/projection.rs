@@ -2,6 +2,17 @@
 use super::{Connection, Paths, Result, Uuid, Value, fs, json, params, stage};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
+fn numeric(obj: &Value) -> Value {
+    Value::Object(
+        obj.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| v.is_number())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    )
+}
+
 fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
     let event = row["event"].as_str()?;
     if matches!(event, "history_copy" | "history_version") {
@@ -11,7 +22,7 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
         return Some((
             id,
             "event",
-            json!({"event":event,"source_run_id":source,"ts":row["ts"],"side":row["side"]}),
+            json!({"event":event,"source_run_id":source,"ts":row["ts"],"side":row["side"].as_str(),"success":row["success"].as_bool()}),
         ));
     }
     if event != "run_completed" {
@@ -42,22 +53,21 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
             }
         }
     }
-    let numeric = |obj: &Value| {
-        Value::Object(
-            obj.as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(_, v)| v.is_number())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        )
-    };
+
     let mut data = json!({"event":event,"run_id":id,"started_at":row["started_at"],"app_version":row["app_version"],
+        "writing_preferences":{"dictation":row["writing_preferences"]["dictation"].as_bool(),"spelling":row["writing_preferences"]["spelling"].as_bool()},
         "total_ms":row["total_ms"],"timings":numeric(&row["timings"]),
         "run":{"action":action,"outcome":outcome},
         "evidence":{"server_timings":numeric(&evidence["server_timings"]),"recording":{"duration_ms":evidence["recording"]["duration_ms"]}}});
-    let private = evidence["field"]["is_secure"] == true || evidence["excluded"] == true;
-    if !private {
+    let private = evidence["target"]["secure"] == true
+        || evidence["target_at_paste"]["secure"] == true
+        || (action != "dictate" && out["status"] == "cancelled")
+        || evidence["field"]["is_secure"] == true
+        || evidence["excluded"] == true;
+    if private {
+        return Some((id, "event", data));
+    }
+    {
         if let Some(s) = out["output_text"].as_str() {
             data["run"]["outcome"]["output_text"] = json!(s);
         }
@@ -103,15 +113,18 @@ pub(super) fn scan(paths: &Paths, db: &mut Connection) -> Result<()> {
     for entry in fs::read_dir(paths.logs())? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("duma-") || !name.ends_with(".jsonl") || !entry.file_type()?.is_file()
+        if !name.starts_with("duma-")
+            || entry.path().extension() != Some(std::ffi::OsStr::new("jsonl"))
+            || !entry.file_type()?.is_file()
         {
             continue;
         }
-        let start: u64 = db.query_row(
+        let start: i64 = db.query_row(
             "SELECT coalesce((SELECT pos FROM offsets WHERE file=?1),0)",
             [&name],
             |r| r.get(0),
         )?;
+        let start = u64::try_from(start)?;
         if entry.metadata()?.len() <= start {
             continue;
         }
@@ -139,7 +152,7 @@ pub(super) fn scan(paths: &Paths, db: &mut Connection) -> Result<()> {
         }
         tx.execute(
             "INSERT OR REPLACE INTO offsets VALUES(?1,?2)",
-            params![name, pos],
+            params![name, i64::try_from(pos)?],
         )?;
         tx.commit()?;
     }

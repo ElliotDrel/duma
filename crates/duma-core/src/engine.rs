@@ -233,6 +233,7 @@ impl Event {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
     AccountChanged,
+    Synced,
     ShowSettings,
     Listening,
     HandsFree,
@@ -324,6 +325,7 @@ pub struct Status {
     pub epoch: uuid::Uuid,
     pub signed_in: bool,
     pub email: Option<String>,
+    pub sync_pending: bool,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
     pub listener_running: bool,
@@ -534,6 +536,22 @@ impl Engine {
         self.with_profile(|paths| Ok(paths.clone()))
     }
 
+    pub fn request_history(&self, limit: usize) {
+        if let Ok(profile) = self.profile() {
+            profile
+                .session
+                .sync
+                .demand
+                .fetch_max(limit, std::sync::atomic::Ordering::Relaxed);
+            profile.session.sync.wake.notify_one();
+        }
+    }
+    pub fn request_sync(&self) {
+        if let Ok(profile) = self.profile() {
+            profile.session.sync.wake.notify_one();
+        }
+    }
+
     fn profile(&self) -> Result<Profile> {
         self.request(Event::Profile)?
     }
@@ -714,6 +732,21 @@ impl State {
         }
     }
 
+    fn start_sync(&mut self, ports: &impl Ports) {
+        if let Some(owner) = self.owner
+            && ports.backend().sync_enabled()
+        {
+            let _ = crate::history::sync::restore(&self.paths, &mut self.settings);
+            crate::history::sync::start(
+                self.paths.clone(),
+                owner,
+                Arc::clone(&self.session),
+                ports.backend().clone(),
+                self.log.clone(),
+            );
+        }
+    }
+
     async fn switch_profile(&mut self, ports: &impl Ports, queue: &mut Queue) {
         self.epoch = uuid::Uuid::now_v7();
         self.owner = self.session.account().owner;
@@ -721,6 +754,7 @@ impl State {
         // Drain the previous recorder before looking for interrupted work.
         queue.reset().await;
         self.load_profile();
+        self.start_sync(ports);
         self.shortcut_mode = ShortcutMode::Global;
         self.bind(ports, Mode::Idle);
         (self.ui)(UiEvent::AccountChanged);
@@ -764,6 +798,15 @@ impl State {
             session: Arc::clone(&self.session),
             paths: self.paths.clone(),
         })
+    }
+
+    fn save_settings(&self, settings: &Settings) -> Result<()> {
+        settings.save_profile(&self.device, &self.paths)?;
+        if self.owner.is_some() {
+            crate::history::sync::settings(&self.paths, &self.settings, settings)?;
+            self.session.sync.wake.notify_one();
+        }
+        Ok(())
     }
 
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
@@ -811,6 +854,11 @@ impl State {
             Event::Status(reply) => {
                 let account = self.session.account();
                 let _ = reply.send(Status {
+                    sync_pending: self
+                        .session
+                        .sync
+                        .failed
+                        .load(std::sync::atomic::Ordering::Relaxed),
                     settings_warning: self.settings_warning.clone(),
                     epoch: self.epoch,
                     signed_in: account.owner.is_some() && account.owner == self.owner,
@@ -834,7 +882,7 @@ impl State {
                 });
             }
             Event::Configure(settings, reply) => {
-                let result = settings.save_profile(&self.device, &self.paths).map(|()| {
+                let result = self.save_settings(&settings).map(|()| {
                     #[cfg(target_os = "macos")]
                     if settings.hotkeys != self.settings.hotkeys {
                         self.checked_wispr = None;
@@ -1201,6 +1249,7 @@ impl State {
         activity: Arc<RwLock<()>>,
     ) {
         self.initialize(&mut ports, startup);
+        self.start_sync(&ports);
         let mut quiet_since = Instant::now();
         let mut idle_since = None;
         let mut queue = Queue::new();
@@ -1227,6 +1276,10 @@ impl State {
             let event = tokio::select! {
                 biased;
                 _ = changes.changed() => continue,
+                () = self.session.sync.changed.notified()=>{
+                    let _=crate::history::sync::restore(&self.paths,&mut self.settings);
+                    (self.ui)(UiEvent::Synced); continue;
+                },
                 // Poll releases before the next press so only one capture owns the mic.
                 Some(done) = queue.jobs.next(), if !queue.jobs.is_empty() => {
                     if queue.jobs.is_empty() {

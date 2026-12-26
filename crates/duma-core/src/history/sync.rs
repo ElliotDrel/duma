@@ -5,15 +5,15 @@ use crate::{
     paths::{Channel, Paths},
     settings::Settings,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    fs,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -22,10 +22,13 @@ use uuid::Uuid;
 
 mod files;
 mod projection;
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(crate) struct Signal {
     pub(crate) wake: Notify,
+    pub(crate) demand: AtomicUsize,
     pub(crate) changed: Notify,
     pub(crate) failed: AtomicBool,
 }
@@ -47,6 +50,7 @@ fn open(paths: &Paths) -> Result<Connection> {
         kind TEXT, id TEXT, revision TEXT NOT NULL, data TEXT, dirty INTEGER NOT NULL,
         PRIMARY KEY(kind,id));
         CREATE INDEX IF NOT EXISTS waiting ON writing(dirty,kind);
+        CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT NOT NULL,submitted INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS offsets(file TEXT PRIMARY KEY, pos INTEGER NOT NULL);",
     )?;
     Ok(db)
@@ -62,16 +66,47 @@ fn stage(db: &Connection, kind: &str, id: Uuid, revision: Uuid, data: &Value) ->
     Ok(())
 }
 
+pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
+    let db = open(paths)?;
+    let previous: Option<String> = db
+        .query_row(
+            "SELECT json_extract(data,'$.feedback') FROM writing WHERE kind='feedback' AND id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(previous
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?)
+}
+
+pub(super) fn backup(paths: &Paths, id: Uuid, feedback: &Feedback) -> Result<()> {
+    open(paths)?.execute(
+        "INSERT OR REPLACE INTO drafts(id,data) VALUES(?1,?2)",
+        params![id.to_string(), serde_json::to_string(feedback)?],
+    )?;
+    Ok(())
+}
+
 pub(super) fn submit(
     paths: &Paths,
     id: Uuid,
     feedback: &Feedback,
     version: Option<usize>,
-) -> io::Result<()> {
+    purpose: super::Submission,
+) -> Result<()> {
     let data = json!({"feedback":feedback,"version":version});
-    open(paths)
-        .and_then(|db| stage(&db, "feedback", id, Uuid::now_v7(), &data))
-        .map_err(io::Error::other)
+    let mut db = open(paths)?;
+    let tx = db.transaction()?;
+    stage(&tx, "feedback", id, Uuid::now_v7(), &data)?;
+    if matches!(purpose, super::Submission::Note) {
+        tx.execute(
+            "UPDATE drafts SET submitted=1 WHERE id=?1",
+            [id.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn settings(paths: &Paths, old: &Settings, new: &Settings) -> Result<()> {
@@ -115,23 +150,26 @@ pub(crate) fn restore(paths: &Paths, current: &mut Settings) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remote(paths: &Paths, wanted: Option<Uuid>, limit: usize) -> Result<Vec<Vec<u8>>> {
+pub(super) fn remote(
+    paths: &Paths,
+    wanted: Option<Uuid>,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> Result<()> {
     if !paths.root.join("history.sqlite3").try_exists()? {
-        return Ok(vec![]);
+        return Ok(());
     }
     let db = open(paths)?;
     let mut q = db.prepare(
         "SELECT data FROM writing WHERE kind='run' AND dirty=0 AND data IS NOT NULL
-        AND (?1 IS NULL OR id=?1) ORDER BY id DESC LIMIT ?2",
+        AND (?1 IS NULL OR id=?1) ORDER BY id DESC",
     )?;
-    Ok(q.query_map(
-        params![
-            wanted.map(|id| id.to_string()),
-            i64::try_from(limit).unwrap_or(i64::MAX)
-        ],
-        |r| Ok(r.get::<_, String>(0)?.into_bytes()),
-    )?
-    .collect::<rusqlite::Result<_>>()?)
+    let mut rows = q.query([wanted.map(|id| id.to_string())])?;
+    while let Some(row) = rows.next()? {
+        if !visit(row.get_ref(0)?.as_bytes()?) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result<()> {
@@ -142,7 +180,14 @@ pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result
     let mut q = db.prepare(
         "SELECT json_extract(data,'$.feedback') FROM writing WHERE kind='feedback' AND id=?1",
     )?;
+    let mut drafts = db.prepare("SELECT data FROM drafts WHERE id=?1 AND submitted=0")?;
     for item in items {
+        if let Some(text) = drafts
+            .query_row([item.id.to_string()], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            item.draft = Some(serde_json::from_str(&text)?);
+        }
         if let Some(text) = q
             .query_row([item.id.to_string()], |r| r.get::<_, String>(0))
             .optional()?
@@ -165,7 +210,7 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
         |r| r.get(0),
     )?;
     let mut q = db.prepare(
-        "SELECT kind,id,revision,data FROM writing WHERE dirty=1
+        "SELECT kind,id,revision,data FROM writing WHERE dirty=1 AND (kind NOT IN ('feedback','choice') OR id NOT IN (SELECT id FROM writing WHERE kind='event'))
         ORDER BY kind IN ('event','feedback'),revision DESC LIMIT 64",
     )?;
     let mut batch = vec![];
@@ -199,6 +244,12 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
         }
     }
     Ok((cursor, batch))
+}
+
+pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
+    let rows: Vec<Row> = serde_json::from_value(Value::Array(records))?;
+    receive(paths, &[], &rows)?;
+    Ok(())
 }
 
 fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
@@ -262,31 +313,64 @@ async fn exchange(
     session: &Arc<Session>,
     backend: &impl Backend,
 ) -> Result<()> {
+    drop(session.lease(Some(owner))?);
+    ensure!(
+        paths.root.file_name() == Some(std::ffi::OsStr::new(&owner.to_string()))
+            && paths.root.parent().and_then(std::path::Path::file_name)
+                == Some(std::ffi::OsStr::new("accounts")),
+        "unverified profile"
+    );
     let mut fetch = true;
+    let mut demand = session.sync.demand.load(Ordering::Relaxed).max(101);
+    let mut page = None;
+    {
+        let db = open(paths)?;
+        let previous: i64 = db.query_row(
+            "SELECT coalesce((SELECT pos FROM offsets WHERE file='limit'),101)",
+            [],
+            |r| r.get(0),
+        )?;
+        let previous = usize::try_from(previous)?;
+        if demand > previous {
+            page = Some(0);
+        } else {
+            demand = previous;
+        }
+    }
     loop {
-        let _ = session.lease(Some(owner))?;
+        drop(session.lease(Some(owner))?);
         let root = paths.clone();
         let (cursor, batch) = tokio::task::spawn_blocking(move || pending(&root)).await??;
         if !fetch && batch.is_empty() {
             return Ok(());
         }
-        let body =
-            json!({"account":owner,"scope":Channel::current(),"changes":batch,"since_seq":cursor});
+        let body = json!({"account":owner,"scope":Channel::current(),"changes":batch,"since_seq":page.unwrap_or(cursor),"history_limit":demand});
         let response = session
             .request(backend, RPC, Some(body), || {})
             .await
             .map_err(|_| anyhow::anyhow!("sync unavailable"))?;
         ensure!(response["owner"] == owner.to_string(), "wrong owner");
         let rows: Vec<Row> = serde_json::from_value(response["rows"].clone())?;
-        fetch = !rows.is_empty();
-        if !fetch && batch.is_empty() {
+        fetch = response["more"].as_bool().unwrap_or(!rows.is_empty());
+        let expanded = page.is_some() && !fetch;
+        if page.is_some() {
+            page = rows.last().map(|r| r.seq);
+        }
+        if rows.is_empty() && batch.is_empty() {
             return Ok(());
         }
         let root = paths.clone();
         let active = Arc::clone(session);
         if tokio::task::spawn_blocking(move || {
             let _lease = active.lease(Some(owner))?;
-            receive(&root, &batch, &rows)
+            let changed = receive(&root, &batch, &rows)?;
+            if expanded {
+                open(&root)?.execute(
+                    "INSERT OR REPLACE INTO offsets VALUES('limit',?1)",
+                    [i64::try_from(demand)?],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(changed)
         })
         .await??
         {
@@ -295,10 +379,18 @@ async fn exchange(
     }
 }
 
-pub(crate) fn start(paths: Paths, owner: Uuid, session: Arc<Session>, backend: impl Backend) {
+pub(crate) fn start(
+    paths: Paths,
+    owner: Uuid,
+    session: Arc<Session>,
+    backend: impl Backend,
+    log: crate::log::EventLog,
+) {
     tokio::spawn(async move {
         let mut failures = 0u32;
         loop {
+            let flush = log.flush();
+            let _ = tokio::task::spawn_blocking(move || flush.recv()).await;
             let result = tokio::select! {
                 biased;
                 ()=session.revoked()=>return,

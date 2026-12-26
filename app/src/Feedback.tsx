@@ -29,11 +29,12 @@ void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-sa
 type Props = {
   id: string;
   initial: Rating | null;
+  backupNote?: Rating | null;
   compact?: boolean;
   onEditing?: (editing: boolean) => void;
 };
 
-export function Feedback({ id, initial, compact = false, onEditing }: Props) {
+export function Feedback({ id, initial, backupNote, compact = false, onEditing }: Props) {
   const orphan = orphans.get(id);
   const [rating, setRating] = useState(orphan ?? initial);
   const [editing, setEditing] = useState(!!orphan);
@@ -42,6 +43,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
   const [fileError, setFileError] = useState("");
   const [attaching, setAttaching] = useState(false);
   const draft = useRef(orphan ?? initial);
+  const local = useRef(backupNote);
   const mounted = useRef(false);
   const saved = useRef(initial);
   const queued = useRef<Rating | null>(null);
@@ -69,6 +71,8 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
       if (ok) {
+        if (purpose === "submit") local.current = null;
+        if (purpose === "draft") local.current = next;
         saved.current = next;
         orphans.delete(id);
       }
@@ -76,7 +80,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
       queued.current = null;
       writes.current = null;
       if (draft.current !== next) return;
-      if (ok && !uploading.current && purpose !== "draft") guard(id, false);
+      if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
       if (!ok && purpose === "submit") saved.current = null;
       setStatus(ok ? (purpose === "draft" ? "Draft saved locally" : "Saved") : "Save failed");
     };
@@ -86,6 +90,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
   }
 
   function edit(helpful: boolean) {
+    if (!editing && local.current) change({ ...local.current, helpful: rating?.helpful ?? helpful });
     if (draft.current?.helpful !== helpful) {
       change({ note: "", ...draft.current, helpful });
       void save("rating");
@@ -120,7 +125,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     if (pending.has(id)) {
       setPrompt(true);
       void save();
-    } else if (compact) void done();
+    } else if (compact) close();
   });
   const backup = useEffectEvent(() => { void save(); });
 
@@ -148,6 +153,12 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
       abandon();
     };
   }, [id]);
+
+  useEffect(() => {
+    if (editing || pending.has(id) || !initial) return;
+    draft.current = saved.current = initial;
+    setRating(initial);
+  }, [initial]);
 
   useEffect(() => {
     receive.set(id, next => {
@@ -210,14 +221,14 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     uploading.current = false;
     setAttaching(false);
     if (!mounted.current) return release();
-    guard(id, draft.current !== saved.current);
+    guard(id, pending.has(id) || draft.current !== saved.current);
     textarea.current?.focus();
   }
 
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">
       {rating && !editing && !compact && <button onClick={() => edit(rating.helpful)}>
-        {rating.note || rating.attachments?.length ? "Edit note" : "Add note"}
+        {local.current ? "Resume draft" : rating.note || rating.attachments?.length ? "Edit note" : "Add note"}
       </button>}
       {[true, false].map(helpful => {
         const label = helpful ? "Helpful" : "Needs work";
@@ -245,7 +256,8 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
           }
         }}
         onKeyDown={event => {
-          if (event.key === "Escape" || (event.key === "Enter" && (keyboard.mac ? event.metaKey : event.ctrlKey))) {
+          if (event.key === "Escape") { event.preventDefault(); leave(); return; }
+          if (event.key === "Enter" && (keyboard.mac ? event.metaKey : event.ctrlKey)) {
             event.preventDefault();
             void done();
           }
@@ -281,6 +293,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
         <div className="feedback-actions">
           {status === "Save failed" && <button onClick={close}>Discard</button>}
           <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
+          <button onClick={async () => { await save(); if (saved.current === draft.current) close(); }}>Keep local</button>
           <button onClick={done} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
         </div>
       </div>}

@@ -206,7 +206,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      <Feedback id={item.id} initial={item.feedback} />
+      <Feedback id={item.id} initial={item.feedback} backupNote={item.draft} />
     </div>
     {open && <div className="versions">
       {!!item.stages.length && <fieldset disabled={saving}>
@@ -303,6 +303,7 @@ export function History({ shortcut, warning, openSettings }: {
   useEffect(() => {
     void load();
     window.addEventListener("focus", load);
+    const synced = listen("duma://synced", load);
     const close = listen("duma://close", stop);
     const events = onUiEvent(event => {
       if (document.hasFocus() && (event.type === "done" || event.type === "idle" || event.type === "message" ||
@@ -313,6 +314,7 @@ export function History({ shortcut, warning, openSettings }: {
       stop();
       clearTimeout(copyTimer.current);
       window.removeEventListener("focus", load);
+      void synced.then(unlisten => unlisten());
       void close.then(unlisten => unlisten());
       void events.then(unlisten => unlisten());
     };

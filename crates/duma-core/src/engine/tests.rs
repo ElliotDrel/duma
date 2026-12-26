@@ -29,6 +29,7 @@ fn stored(owner: Uuid, refresh: &str) -> String {
 #[derive(Default)]
 struct World {
     owner: Uuid,
+    held_sync: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     bindings: Vec<(String, String)>,
     listener: Listener,
     keychain: Option<String>,
@@ -96,6 +97,9 @@ impl Fake {
 }
 
 impl Backend for Fake {
+    fn sync_enabled(&self) -> bool {
+        self.world().held_sync.is_some()
+    }
     fn load(&self) -> Result<Option<String>, Error> {
         let mut w = self.world();
         w.credential_reads += 1;
@@ -117,6 +121,14 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
+        if path == "/rest/v1/rpc/sync_writing" {
+            let hold = self.world().held_sync.take();
+            if let Some((entered, release)) = hold {
+                entered.send(()).unwrap();
+                let _ = release.await;
+            }
+            return Ok(json!({"owner":self.world().owner,"rows":[],"more":false}));
+        }
         let reply = self.wait_for_model(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             self.wait_for_refresh().await;
@@ -179,9 +191,9 @@ impl Backend for Fake {
                 }
                 Ok(response)
             }
-            "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1" =>
+            "/rest/v1/rpc/latest_writing"
+                if body.as_ref().is_some_and(|data| data["dictation"] == true) =>
             {
-                assert!(body.is_none());
                 if let Some(app) = w.switch_to.take() {
                     w.app = app;
                 }
@@ -189,16 +201,13 @@ impl Backend for Fake {
                     json!([{"id":id, "mode":"dictate", "input":"hello world", "output":"Hello, world!"}])
                 }))
             }
-            "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
-                assert!(body.is_none());
-                match w.newest.clone() {
-                    Some(result) => {
-                        let (id, output) = result?;
-                        Ok(json!([{"id":id, "mode":"dictate", "input":"hello", "output":output}]))
-                    }
-                    None => Ok(json!([])),
+            "/rest/v1/rpc/latest_writing" => match w.newest.clone() {
+                Some(result) => {
+                    let (id, output) = result?;
+                    Ok(json!([{"id":id, "mode":"dictate", "input":"hello", "output":output}]))
                 }
-            }
+                None => Ok(json!([])),
+            },
             "/auth/v1/logout?scope=local" => Ok(Value::Null),
             path if path
                 .starts_with("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.(") =>
@@ -3350,4 +3359,28 @@ fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
         }
         assert_eq!(rig.fake.world().requests.len(), 0);
     }
+}
+
+#[test]
+fn stalled_sync_does_not_gate_release_or_selection_replacement() {
+    let (entered, started) = mpsc::channel();
+    let (finish, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.held_sync = Some((entered, wait));
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    {
+        let mut w = rig.fake.world();
+        w.selection = "teh".into();
+        w.answer = "the".into();
+    }
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "the");
+    let rows = rig.runs();
+    let release = &rows[0]["timings"]["release_to_paste_ms"];
+    let press = &rows[1]["timings"]["press_to_paste_ms"];
+    assert!(release.is_number() && press.is_number());
+    eprintln!("Simulated dispatch with sync blocked. Release {release} ms, selection {press} ms");
+    finish.send(()).unwrap();
 }

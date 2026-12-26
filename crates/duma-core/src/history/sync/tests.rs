@@ -1,0 +1,280 @@
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "fixture setup propagates I/O failures and test conditions use assertions"
+)]
+use super::{
+    Backend, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, pending,
+    receive, restore, settings,
+};
+use crate::{
+    backend::Error,
+    history::{self, Attachment, Feedback, Version},
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[derive(Default)]
+struct Store {
+    rows: Vec<Value>,
+    lose_reply: bool,
+    expired: bool,
+    seq: u64,
+}
+
+#[derive(Clone, Default)]
+struct Service(Arc<Mutex<Store>>);
+
+impl Backend for Service {
+    fn load(&self) -> std::result::Result<Option<String>, Error> {
+        Ok(None)
+    }
+    fn save(&self, _: Option<&str>) -> std::result::Result<(), Error> {
+        Ok(())
+    }
+    async fn send(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> std::result::Result<Value, Error> {
+        tokio::task::yield_now().await;
+        let body = body.unwrap();
+        let mut store = self.0.lock().unwrap();
+        if path.starts_with("/auth/v1/token?") {
+            if store.expired {
+                return Err(Error::Unauthorized);
+            }
+            let owner = body["refresh_token"].as_str().unwrap();
+            return Ok(
+                json!({"refresh_token":owner,"access_token":owner,"expires_in":3600,"user":{"id":owner,"email":"fixture@example.invalid"}}),
+            );
+        }
+        assert_eq!(path, RPC, "sync cannot call a provider");
+        let owner = bearer.unwrap();
+        assert_eq!(body["account"], owner);
+        assert!(!body.to_string().contains("LOCAL_ONLY"));
+        for change in body["changes"].as_array().unwrap() {
+            let mut row = change.clone();
+            row["owner"] = json!(owner);
+            let found = store.rows.iter().position(|r| {
+                r["owner"] == owner && r["id"] == row["id"] && r["kind"] == row["kind"]
+            });
+            if found.is_some_and(|i| store.rows[i]["revision"].as_str() >= row["revision"].as_str())
+            {
+                continue;
+            }
+            store.seq += 1;
+            row["seq"] = json!(store.seq);
+            if let Some(index) = found {
+                store.rows[index] = row;
+            } else {
+                store.rows.push(row);
+            }
+        }
+        if store.lose_reply && body["changes"][0]["kind"] == "feedback" {
+            store.lose_reply = false;
+            return Err(Error::Offline);
+        }
+        let mut rows: Vec<_> = store
+            .rows
+            .iter()
+            .filter(|r| r["owner"] == owner && r["seq"].as_u64() > body["since_seq"].as_u64())
+            .collect();
+        rows.sort_by_key(|r| r["seq"].as_u64());
+        Ok(json!({"owner":owner,"rows":rows}))
+    }
+}
+
+fn login(owner: Uuid) -> Arc<Session> {
+    Session::new(Some(json!({"owner":owner,"refresh":owner}).to_string()))
+}
+
+fn profile(root: &tempfile::TempDir, owner: Uuid) -> Paths {
+    let p = Paths {
+        root: root.path().to_path_buf(),
+    }
+    .scoped(Some(owner));
+    p.ensure().unwrap();
+    p
+}
+
+fn local(paths: &Paths) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+        "run":{"action":"dictate","audio":{"saved":"LOCAL_ONLY"},"outcome":{"status":"completed","output_text":" 2+2=4 ","delivery":{"paste_outcome":"Confirmed"}}},
+        "evidence":{"field_context":"LOCAL_ONLY","transcript":{"text":"two plus two","audio":"LOCAL_ONLY"},"cause":"LOCAL_ONLY","app":{"window_title":"LOCAL_ONLY"}}});
+    crate::log::append(&paths.logs().join("duma-2026-01-01.jsonl"), &data)?;
+    fs::write(paths.audio().join(format!("{id}.wav")), b"RIFFLOCAL_ONLY")?;
+    Ok(id)
+}
+
+fn png() -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    let mut writer = png::Encoder::new(&mut bytes, 1, 1).write_header()?;
+    writer.write_image_data(&[145])?;
+    writer.finish()?;
+    Ok(bytes)
+}
+
+#[tokio::test]
+async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts() -> Result<()> {
+    let service = Service::default();
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let writer = profile(&first, a);
+    let reader = profile(&second, a);
+    let other = profile(&first, b);
+    let id = local(&writer)?;
+    let image = png()?;
+    let shot = history::attach(&writer, id, "capture.png", &image)?;
+    let disguised = history::attach(&writer, id, "fake.png", b"RIFFLOCAL_ONLY")?;
+    let mut trailing = image.clone();
+    trailing.extend(b"RIFFLOCAL_ONLY");
+    assert!(!super::files::permitted("fake.png", &trailing));
+    let _ = history::attach(&writer, id, "abandoned.png", &image)?;
+    let mut note = Feedback {
+        helpful: false,
+        note: "LOCAL_ONLY".into(),
+        attachments: vec![
+            Attachment {
+                id: shot,
+                name: "capture.png".into(),
+            },
+            Attachment {
+                id: disguised,
+                name: "fake.png".into(),
+            },
+        ],
+    };
+    history::backup_feedback(&writer, id, &note)?;
+    history::submit_feedback(&writer, id, &note, history::Submission::Rating)?;
+    assert!(history::require_run(&writer, id)?.draft.is_some());
+    let start = Instant::now();
+    exchange(&writer, a, &login(a), &service).await?;
+    exchange(&reader, a, &login(a), &service).await?;
+    let remote = history::require_run(&reader, id)?;
+    eprintln!(
+        "Two-device synthetic result availability {:?}",
+        start.elapsed()
+    );
+    assert_eq!(remote.text, " 2+2=4 ");
+    assert!(!remote.has_audio && remote.draft.is_none());
+    let rating = remote.feedback.unwrap();
+    assert!(!rating.helpful && rating.note.is_empty() && rating.attachments.is_empty());
+    note.note = "Use four".into();
+    history::submit_feedback(&writer, id, &note, history::Submission::Note)?;
+    assert!(history::require_run(&writer, id)?.draft.is_none());
+    history::set_version(&writer, id, Version::Raw)?;
+    let config = Settings {
+        math_dictation: true,
+        ..Settings::default()
+    };
+    settings(&writer, &Settings::default(), &config)?;
+    service.0.lock().unwrap().lose_reply = true;
+    let session = login(a);
+    assert!(exchange(&writer, a, &session, &service).await.is_err());
+    session.revoke();
+    assert!(exchange(&writer, a, &session, &service).await.is_err());
+    assert!(exchange(&writer, a, &login(b), &service).await.is_err());
+    assert!(exchange(&writer, b, &login(b), &service).await.is_err());
+    assert_eq!(pending(&writer)?.1.len(), 1);
+    exchange(&other, b, &login(b), &service).await?;
+    assert!(history::require_run(&other, id).is_err());
+    assert!(history::attachment(&other, id, shot).is_err());
+    service.0.lock().unwrap().expired = true;
+    let expired = login(a);
+    assert!(exchange(&writer, a, &expired, &service).await.is_err());
+    assert!(expired.account().revoked);
+    service.0.lock().unwrap().expired = false;
+    exchange(&profile(&first, a), a, &login(a), &service).await?;
+    exchange(&reader, a, &login(a), &service).await?;
+    assert!(pending(&writer)?.1.is_empty());
+    let item = history::require_run(&reader, id)?;
+    assert_eq!(history::preferred(&reader, &item)?.1, "two plus two");
+    let feedback = item.feedback.unwrap();
+    assert_eq!(feedback.note, "Use four");
+    assert_eq!(feedback.attachments.len(), 1);
+    assert_eq!(fs::read(history::attachment(&reader, id, shot)?)?, image);
+    assert!(history::attachment(&reader, id, disguised).is_err());
+    assert_eq!(fs::read_dir(reader.audio())?.count(), 0);
+    assert_eq!(
+        fs::read(writer.audio().join(format!("{id}.wav")))?,
+        b"RIFFLOCAL_ONLY"
+    );
+    assert_eq!(
+        service
+            .0
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .filter(|r| r["kind"] == "feedback")
+            .count(),
+        1
+    );
+    let mut actual = Settings::default();
+    restore(&reader, &mut actual)?;
+    assert!(actual.math_dictation);
+    Ok(())
+}
+
+#[test]
+fn concurrent_edits_survive_old_ack_and_out_of_order_delivery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let p = profile(&root, owner);
+    let original = Settings::default();
+    let enabled = Settings {
+        math_spell_check: true,
+        ..Settings::default()
+    };
+    settings(&p, &original, &enabled)?;
+    let older = pending(&p)?.1;
+    settings(&p, &enabled, &original)?;
+    receive(&p, &older, &older)?;
+    let newer = pending(&p)?.1;
+    assert_eq!(newer.len(), 1);
+    let other = tempfile::tempdir()?;
+    let q = profile(&other, owner);
+    receive(&q, &[], &newer)?;
+    assert!(!receive(&q, &[], &older)?);
+    assert!(!receive(&q, &[], &newer)?);
+    let mut actual = enabled;
+    restore(&q, &mut actual)?;
+    assert!(!actual.math_spell_check);
+    Ok(())
+}
+
+#[test]
+fn cancelled_and_private_fields_leave_no_available_text() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let paths = profile(&root, Uuid::now_v7());
+    let log = paths.logs().join("duma-2026-01-02.jsonl");
+    for field in [
+        json!({"target":{"secure":true}}),
+        json!({"target_at_paste":{"secure":true}}),
+        json!({"excluded":true}),
+        json!({}),
+    ] {
+        let mut row = json!({"event":"run_completed","run_id":Uuid::now_v7(),"started_at":"date",
+           "run":{"action":"spell_check","outcome":{"status":"failed","stage":"delivery"}},"evidence":field});
+        if field == json!({}) {
+            row["run"]["outcome"]["status"] = json!("cancelled");
+        }
+        row["evidence"]["spell_input"] = json!("LOCAL_ONLY");
+        row["evidence"]["prepared_text"] = json!("LOCAL_ONLY");
+        crate::log::append(&log, &row)?;
+    }
+    let batch = pending(&paths)?.1;
+    assert_eq!(batch.len(), 4);
+    assert!(
+        batch
+            .iter()
+            .all(|r| r.kind == "event" && !r.data.to_string().contains("LOCAL_ONLY"))
+    );
+    Ok(())
+}
