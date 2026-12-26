@@ -56,15 +56,51 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(latest["action"], "reuse")
 
     def test_reprice_and_missing_timings(self):
-        result = self.report()["metrics"][0]
+        stages = self.report()["metrics"]
+        self.assertEqual({s: rows[0]["samples"] for s, rows in stages.items()},
+                         {"transcription": 1, "polish": 4, "spell": 3, "delivered": 4})
+        result = stages["transcription"][0]
         self.assertEqual(result["ms"]["provider"]["p95"], 80)
-        self.assertEqual(result["ms"]["paste"]["missing"], 12)
-        self.assertEqual(result["fallback"]["rate"], 1 / 12)
+        self.assertEqual(result["ms"]["paste"]["missing"], 1)
+        self.assertEqual(stages["delivered"][0]["fallback"]["rate"], 1 / 4)
         self.assertEqual(result["usage"]["audio_seconds"], 4)
         self.data["rates"][0]["audio_seconds"] *= 2
         new = self.report()
-        self.assertGreater(new["metrics"][0]["usd_per_success"], result["usd_per_success"])
+        self.assertGreater(new["metrics"]["transcription"][0]["usd_per_success"],
+                           result["usd_per_success"])
         self.assertEqual(new["estimated_refresh_usd"], 0)
+
+    def test_retry_bills_both_attempts(self):
+        for row in self.report()["metrics"]["polish"]:
+            self.assertEqual(row["retry"]["rate"], .25)
+            self.assertEqual(row["usage"], dict(input_tokens=150, output_tokens=75, audio_seconds=0))
+            self.assertAlmostEqual(row["usd"], .0003)
+
+    def test_invalid_observation_cannot_cancel_positive_usage(self):
+        for value in (-1, float("inf"), float("nan"), True):
+            self.data["saved"][2]["usage"]["input_tokens"] = value
+            with self.assertRaises(ValueError):
+                self.report()
+
+    def test_missing_precedes_uncertain(self):
+        self.data["saved"][18]["text"] = None
+        self.data["saved"].pop(19)
+        self.assertEqual(self.report()["pairs"][9]["scores"], ["missing", "missing"])
+
+    def test_metadata_does_not_change_cohort(self):
+        self.data["cases"][0]["reason"] = "Proofread"
+        self.data["cases"][1]["estimate"]["input_tokens"] += 1
+        self.assertEqual([p["cohort"] for p in self.report()["pairs"][:2]], ["unchanged"] * 2)
+
+    def test_reveal_after_blind_review(self):
+        blind = self.report(blind=True)
+        report = self.report(reveal=True)
+        for sheet, pair in zip(blind, report["pairs"], strict=True):
+            self.assertEqual(set(sheet), {"id", "stage", "request", "repeat", "choices"})
+            self.assertEqual((sheet["id"], sheet["repeat"]), (pair["id"], pair["repeat"]))
+            self.assertCountEqual(sheet["choices"], pair["outputs"])
+        self.assertEqual(report["pairs"][3]["outputs"], ["Do not ship.", "Ship."])
+        self.assertNotIn("outputs", self.report()["pairs"][3])
 
     def test_blind_and_tuned(self):
         blind = self.report(blind=True)

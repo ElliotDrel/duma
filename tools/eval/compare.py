@@ -24,10 +24,10 @@ def key(case, model, repeat):
 
 
 def score(case, text):
-    if case.get("uncertain"):
-        return "uncertain"
     if text is None:
         return "missing"
+    if case.get("uncertain"):
+        return "uncertain"
     if text in case.get("reversals", []):
         return "meaning"
     if text in case["accepted"]:
@@ -44,11 +44,17 @@ def distribution(values, total):
                 p95=values[math.ceil(.95 * len(values)) - 1] if values else None)
 
 
+def validate_units(source):
+    for unit in UNITS:
+        value = source.get(unit)
+        if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
+            raise ValueError("invalid usage or price")
+
+
 def cost(usage, rates):
     date.fromisoformat(rates["date"])
-    for source in (usage, rates):
-        if any(source[u] < 0 or not math.isfinite(source[u]) for u in UNITS):
-            raise ValueError("invalid usage or price")
+    validate_units(usage)
+    validate_units(rates)
     return sum(usage[u] * rates[u] for u in UNITS)
 
 
@@ -63,7 +69,7 @@ def metrics(rows, rates):
         known = [r[flag] for r in observations if r.get(flag) is not None]
         flags[flag] = dict(n=len(known), missing=total - len(known),
                            rate=sum(known) / len(known) if known else None)
-    return dict(scores=Counter(s for _, s in rows), tasks=total, observed=len(observations),
+    return dict(scores=Counter(s for _, s in rows), samples=total, observed=len(observations),
                 ms={t: distribution([r["ms"][t] for r in observations
                                      if r["ms"].get(t) is not None], total) for t in TIMINGS},
                 **flags, usage=usage, usd=dollars,
@@ -76,14 +82,15 @@ def cohort(case, previous):
         return "added"
     if key(old, {}, 0) != key(case, {}, 0):
         return "changed_input"
-    if old != case:
+    fields = ("meaning", "exact", "accepted", "reversals", "uncertain")
+    if any(old.get(field) != case.get(field) for field in fields):
         if not case.get("reason") or case.get("reason") == old.get("reason"):
             raise ValueError("record a new review reason")
         return "revised"
     return "unchanged"
 
 
-def compare(data, today, weeks, repeats=1, force=False, blind=False):
+def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=False):
     if weeks < 1 or repeats < 1:
         raise ValueError("positive window and repetitions required")
     cases, previous = data["cases"], data["previous"]
@@ -109,16 +116,18 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False):
 
     history = {}
     for row in data["saved"]:
+        validate_units(row["usage"])
         age = (today - date.fromisoformat(row["date"])).days
         if age < 0:
             raise ValueError("future observation")
         history.setdefault(row["key"], []).append((age, row))
 
     pairs, reviews, plan = [], [], []
-    results = [[], []]
+    results = {}
     estimate = 0
     for case in cases:
         group = cohort(case, prior)
+        stage_rows = results.setdefault(case["stage"], [[], []])
         for repeat in range(repeats):
             scores, texts = [], []
             for i, model in enumerate(models):
@@ -128,7 +137,7 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False):
                 row = matches[0][1] if matches else None
                 text = row["text"] if row else None
                 result = score(case, text)
-                results[i].append((row, result))
+                stage_rows[i].append((row, result))
                 texts.append(text)
                 scores.append(result)
                 reason = ("new" if not ages else "forced" if force else
@@ -139,13 +148,17 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False):
                                  ages_days=ages, action=reason))
             if blind:
                 random.SystemRandom().shuffle(texts)
-                reviews.append(dict(case=case, repeat=repeat, choices=texts))
+                reviews.append(dict(id=case["id"], stage=case["stage"], request=case["request"],
+                                    repeat=repeat, choices=texts))
+                continue
             old_scores = ([score(prior[case["id"]], t) for t in texts]
                           if group == "revised" else None)
             pairs.append(dict(id=case["id"], stage=case["stage"], cohort=group,
                               previous_scores=old_scores,
                               scenario=case["scenario"], repeat=repeat, scores=scores,
                               regression=scores[0] == "pass" and scores[1] != "pass"))
+            if reveal:
+                pairs[-1]["outputs"] = texts
     if blind:
         return reviews
     groups = {}
@@ -155,8 +168,10 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False):
     return dict(source="offline replay", snapshot=digest(cases), previous=digest(previous),
                 removed=sorted(prior.keys() - {c["id"] for c in cases}),
                 comparison=data["pass"], models=models, pairs=pairs, **groups,
-                rates=data["rates"], metrics=[metrics(rows, rate)
-                                              for rows, rate in zip(results, data["rates"], strict=True)],
+                rates=data["rates"],
+                metrics={stage: [metrics(rows, rate) for rows, rate in
+                                 zip(by_model, data["rates"], strict=True)]
+                         for stage, by_model in results.items()},
                 plan=plan, estimated_refresh_usd=estimate, spent_usd=0)
 
 
@@ -165,7 +180,9 @@ if __name__ == "__main__":
     parser.add_argument("--weeks", type=int, required=True)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("--blind", action="store_true")
+    review = parser.add_mutually_exclusive_group()
+    review.add_argument("--blind", action="store_true")
+    review.add_argument("--reveal", action="store_true")
     args = parser.parse_args()
     try:
         print(json.dumps(compare(json.load(sys.stdin), date.today(), **vars(args)),

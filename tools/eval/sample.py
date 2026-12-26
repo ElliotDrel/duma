@@ -54,10 +54,11 @@ def sample():
             if i:
                 text = {"list-in-chat": "- Call Sam - Email Jo", "negation": "Ship.",
                         "rare-name": "Ask Xiao."}.get(case["id"], text)
+            attempts = 2 if case["id"] == "pause" else 1
             saved.append(dict(key=key(case, model, 0), date="2026-12-24", text=text,
-                              ms={"provider": 80 - 20 * i, "queue": 2},
-                              retry=case["id"] == "pause", fallback=case["id"] == "timeout",
-                              usage=case["estimate"].copy()))
+                              ms={"provider": (80 - 20 * i) * attempts, "queue": 2},
+                              retry=attempts > 1, fallback=case["id"] == "timeout",
+                              usage={u: n * attempts for u, n in case["estimate"].items()}))
     return {"pass": "fixed", "models": models, "rates": rates, "cases": cases,
             "previous": previous, "saved": saved}
 
