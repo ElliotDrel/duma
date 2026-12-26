@@ -1,7 +1,7 @@
 use super::*;
 use crate::dictionary::{Change, Dictionary};
 
-fn save(rig: &Rig, term: &str, alias: Option<&str>) {
+pub(super) fn save(rig: &Rig, term: &str, alias: Option<&str>) {
     let root = rig.profile();
     let rev = Dictionary::load(&root).unwrap().revision;
     Dictionary::change(
