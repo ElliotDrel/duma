@@ -132,6 +132,14 @@ pub(super) fn close(app: &AppHandle) {
     }
 }
 
+// A formatting decision changes only the size of an existing feedback panel.
+// Never resign key focus or steal it back if the user has switched apps.
+fn resize_editor(app: &AppHandle, (width, height): (f64, f64)) {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    }
+}
+
 fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
     GENERATION.fetch_add(1, Ordering::SeqCst);
     let handle = app.clone();
@@ -239,20 +247,14 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     if let UiEvent::Formatting { open, .. } = event {
         if *open {
             CHOICES.fetch_add(1, Ordering::SeqCst);
-            show(
-                app,
-                Some(if EDITING.load(Ordering::SeqCst) {
-                    EDITOR_WITH_CHOICE
-                } else {
-                    CHOICE
-                }),
-            );
+            if EDITING.load(Ordering::SeqCst) {
+                resize_editor(app, EDITOR_WITH_CHOICE);
+            } else {
+                show(app, Some(CHOICE));
+            }
         } else if CHOICES.fetch_sub(1, Ordering::SeqCst) == 1 {
             if EDITING.load(Ordering::SeqCst) {
-                // Restore size without taking key focus from the editor.
-                if let Some(window) = app.get_webview_window(LABEL) {
-                    let _ = window.set_size(tauri::LogicalSize::new(EDITOR.0, EDITOR.1));
-                }
+                resize_editor(app, EDITOR);
             } else if BUSY.load(Ordering::SeqCst) {
                 show(app, None);
             } else {
