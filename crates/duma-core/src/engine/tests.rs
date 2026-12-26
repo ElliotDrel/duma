@@ -51,7 +51,8 @@ struct World {
     unverified: bool,
     before: String,
     selection: String,
-    copied: Option<String>,
+    /// Native reads that report a placeholder instead of the actual selection.
+    opaque_reads: usize,
     read_failure: Option<String>,
     copies: usize,
     change: TargetChange,
@@ -302,16 +303,18 @@ impl Ports for Fake {
             focus.read_error = Some(error.clone());
             return;
         }
+        let opaque = w.reads <= w.opaque_reads;
         focus.state = FieldState {
-            text: w
-                .copied
-                .is_none()
-                .then(|| format!("{}{}", w.before, w.selection)),
+            text: (!opaque).then(|| format!("{}{}", w.before, w.selection)),
             selection: Some((
                 w.before.encode_utf16().count(),
                 w.selection.encode_utf16().count(),
             )),
-            selected_text: Some(w.selection.clone()),
+            selected_text: Some(if opaque {
+                " ".into()
+            } else {
+                w.selection.clone()
+            }),
         };
     }
     #[expect(
@@ -333,11 +336,7 @@ impl Ports for Fake {
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
         w.copies += 1;
         trace.restored = true;
-        let copied = w.copied.take();
-        if let Some(text) = &copied {
-            w.selection.clone_from(text);
-        }
-        Ok(copied)
+        Ok(Some(w.selection.clone()))
     }
     #[expect(
         clippy::panic_in_result_fn,
@@ -684,14 +683,40 @@ fn spell_check_replaces_selection() {
 #[test]
 fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     let rig = Rig::new();
-    rig.fake.world().selection = " ".repeat(10);
-    rig.fake.world().copied = Some("helo world".into());
+    rig.fake.world().selection = "helo world".into();
+    rig.fake.world().opaque_reads = 1;
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
+}
+
+#[test]
+fn copy_prepares_but_never_authorizes_an_opaque_replacement() {
+    for (action, expected) in [
+        (Action::SpellCheck, "Hello, world!"),
+        (Action::SolveMath, "2+2=4"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().selection = "2+2=".into();
+        rig.fake.world().opaque_reads = usize::MAX;
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        let run = &rig.runs()[0];
+        assert_eq!(run["evidence"]["capture"]["method"], "clipboard");
+        assert_eq!(
+            run["evidence"]["target_check"],
+            "content_changed_or_unreadable"
+        );
+        assert_eq!(rig.fake.world().copies, 1);
+        assert_eq!(rig.fake.world().selection, "2+2=");
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+        assert_eq!(rig.fake.world().pastes.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1675,8 +1700,8 @@ fn a_stalled_copy_never_blocks_the_microphone_shortcut() {
     {
         let mut w = rig.fake.world();
         // Accessibility reports a space, so the check falls back to Copy.
-        w.selection = " ".repeat(4);
-        w.copied = Some("helo".into());
+        w.selection = "helo".into();
+        w.opaque_reads = 1;
         w.held_copy = Some((entered, held));
     }
     rig.press(Action::SpellCheck);
@@ -2653,7 +2678,7 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
     assert!(fake.replace("edit", &original, "typo").is_err());
     fake.world().before.push('x');
     assert!(fake.replace("edit", &original, "test").is_err());
-    assert!(fake.world().pastes.is_empty());
+    assert_eq!(fake.world().pastes.len(), 0);
 }
 
 #[test]

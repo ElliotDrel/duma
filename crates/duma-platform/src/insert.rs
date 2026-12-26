@@ -266,7 +266,10 @@ fn deliver(
     let step = Instant::now();
     sleep(PUBLISH_SETTLE);
     report.settle_ms = crate::duration_ms(step.elapsed());
-    let send = || {
+    // A new modifier may have arrived during clipboard setup. Give the
+    // writer time to release it before rechecking the destination.
+    let mut send = || {
+        report.modifier_wait_ms += wait_modifiers()?;
         if let Some(source) = source {
             target.check_replacement(source)?;
         }
@@ -359,6 +362,7 @@ pub fn capture_selection_via_clipboard(
         changed
     );
     target.check_target().context(changed)?;
+    ensure!(!native::modifiers_down(), "modifier pressed during Copy");
     ensure!(
         clipboard_sequence() == before,
         "Clipboard changed before Copy."
