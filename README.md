@@ -13,7 +13,7 @@ Open-source voice typing and spell check for Mac and Windows. Hold a key, speak 
 
 Duma is in private use on Mac. There’s no public installer yet. The test build uses production services. Audio streams to OpenAI and the backend stores text. [Read how data and recovery work](docs/guide.md) before signing in.
 
-- [Install the test build](docs/guide.md#install) · [Use Duma](docs/guide.md#first-run) · [Math Mode](docs/guide.md#math-mode)
+- [Install the private Mac build and try your first edit](docs/guide.md#install) · [Use Duma](docs/guide.md#first-run) · [Math Mode](docs/guide.md#math-mode)
 - [Product vision](docs/vision.md) · [Open decisions and issues](docs/discussion.md) · [Mac audit](docs/audit-2026-12-21.md)
 - [Develop](docs/guide.md#develop) · [Contribute](AGENTS.md) · [Architecture](docs/architecture.md) · [Backend](supabase/README.md)
 
