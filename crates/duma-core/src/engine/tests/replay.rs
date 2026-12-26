@@ -101,7 +101,7 @@ fn unreadable_field_never_claims_confirmation() {
 
 #[test]
 fn changed_selection_currently_receives_the_original_correction() {
-    // Characterize the current risk. Change this to no paste when target checks land.
+    // Characterize the current risk. Assert no paste when #71 verifies the target.
     let rig = editor();
     rig.fake.world().selection = "helo world".into();
     rig.fake.world().reselect = Some("different text".into());
