@@ -20,7 +20,7 @@ export async function summarize(rows) {
     if (!['dictate', 'spell_check', 'solve_math', 'paste_last', 'paste_raw'].includes(action)) continue;
     const t = row.timings ?? {};
     const e = row.evidence ?? {};
-    const retry = action === 'dictate' && e.source_run_id;
+    const retry = (action === 'dictate' || action === 'spell_check') && e.source_run_id;
     const key = retry ? 'history_retry' : action;
     if (!groups.has(key)) groups.set(key, {
       runs: 0, failed: 0, cancelled: 0, unchanged: 0, timeouts: 0, fallbacks: 0,

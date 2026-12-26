@@ -625,6 +625,58 @@ fn four_pending_checks_leave_room_for_live_polish() {
     assert_eq!(rig.runs().len(), 5);
 }
 
+#[tokio::test]
+async fn history_spelling_shares_background_capacity_and_leaves_live_polish_free() {
+    let rig = editor();
+    let source = timed_out_model(&rig, "spell_check", "helo world");
+    let (entered, started) = mpsc::channel();
+    let (resume, release) = oneshot::channel();
+    rig.fake.world().release_polish = Some((entered, release));
+    let (reply, retried) = oneshot::channel();
+    rig.client()
+        .send(Event::Retry(source, RetryMode::SpellCheck, reply))
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(rig.fake.world().reads, 0);
+
+    // The retry plus two checks fill the three background slots. A duplicate
+    // confirms the next check has claimed its target without calling the model.
+    let checks = [
+        hold_action(&rig, Action::SpellCheck, "helo 1"),
+        hold_action(&rig, Action::SpellCheck, "helo 2"),
+    ];
+    rig.fake.world().selection = "helo 3".into();
+    rig.press(Action::SpellCheck);
+    assert!(rig.engine.status().unwrap().busy);
+    rig.press(Action::SpellCheck);
+    rig.until(|e| secondary(e) == Some("Spell check already requested"));
+    assert_eq!(rig.fake.world().model_started, 3);
+    hold(&rig, "hello there").reply("Hello there.");
+    rig.until(|e| secondary(e) == Some("Dictation pasted"));
+
+    // Escape only cancels the live checks. History still finishes once.
+    for _ in 0..3 {
+        rig.press(Action::Cancel);
+    }
+    rig.until(|e| matches!(e, UiEvent::Idle));
+    for check in checks {
+        assert!(check.answer.send("late".into()).is_err());
+    }
+    resume.send(()).unwrap();
+    let id = tokio::time::timeout(Duration::from_secs(3), retried)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
+    let w = rig.fake.world();
+    assert_eq!(w.model_started, 4);
+    assert_eq!(w.requests.len(), 2);
+    assert_eq!(w.requests[1]["run_id"], json!(id));
+    assert_eq!(w.requests[1]["text"], "helo world");
+    assert!(w.requests[1]["timings"]["polish_admitted"].is_number());
+}
+
 #[test]
 fn each_polish_slot_returns_on_cancellation() {
     let rig = editor();

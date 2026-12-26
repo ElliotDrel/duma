@@ -401,10 +401,7 @@ fn valid_run(row: &Row) -> bool {
             data["run"]["action"].as_str(),
             Some("dictate" | "spell_check" | "solve_math")
         )
-        && evidence["target"]["secure"] != true
-        && evidence["target_at_paste"]["secure"] != true
-        && evidence["field"]["is_secure"] != true
-        && evidence["excluded"] != true
+        && !super::private_source(evidence)
         && (data["run"]["action"] == "dictate" || data["run"]["outcome"]["status"] != "cancelled")
 }
 

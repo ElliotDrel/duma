@@ -199,6 +199,7 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     );
     assert_eq!(remote.text, " 2+2=4 ");
     assert!(!remote.has_audio && remote.draft.is_none());
+    assert_eq!(remote.text_retry, Some(crate::engine::RetryMode::Polish));
     let rating = remote.feedback.unwrap();
     assert!(!rating.helpful && rating.note.is_empty() && rating.attachments.is_empty());
     note.note = "Use four".into();
@@ -419,7 +420,12 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
         });
         receive(&p, &[], &rows, Page::Complete)?;
         let reopened = profile(&dir, owner);
-        assert!(!history::require_run(&reopened, id)?.eligible());
+        let item = history::require_run(&reopened, id)?;
+        assert!(!item.eligible());
+        if status == "failed" && stage == "polish" {
+            assert_eq!(item.failure.as_deref(), Some("AI polish failed."));
+            assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        }
         if status == "failed" && stage == "delivery" {
             let original = tempfile::tempdir()?;
             let device = profile(&original, owner);
@@ -436,6 +442,79 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             assert!(history::local_model_failure(&reopened, latest)?.is_none());
             assert!(history::latest(&reopened, latest)?.is_none());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_synced_cancellation_keeps_text_without_authorizing_polish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let id = Uuid::now_v7();
+    // A previous sync client sent neither the failed stage nor the error.
+    let row = super::Row {
+        kind: "run".into(),
+        id,
+        revision: id,
+        data: json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}},
+            "evidence":{"transcript":{"text":"partial"}}}),
+        seq: 1,
+    };
+    receive(&paths, &[], &[row], Page::Complete)?;
+    let item = history::require_run(&profile(&dir, owner), id)?;
+    assert_eq!(item.original.as_deref(), Some("partial"));
+    assert_eq!(item.text_retry, None);
+    assert!(!item.eligible());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_dictation_keeps_partial_text_copy_only_on_both_devices() -> Result<()> {
+    check_polish_after_sync(
+        "cancelled",
+        json!({"text":"partial","error":"LOCAL_ONLY"}),
+        json!({"text":"complete"}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn interrupted_polish_requires_a_verified_checkpoint_on_both_devices() -> Result<()> {
+    check_polish_after_sync(
+        "interrupted",
+        json!({"text":"partial"}),
+        json!({"text":"complete", "complete":true}),
+    )
+    .await
+}
+
+async fn check_polish_after_sync(status: &str, copy_only: Value, retryable: Value) -> Result<()> {
+    let owner = Uuid::now_v7();
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let writer = profile(&a, owner);
+    let reader = profile(&b, owner);
+    let service = Service::default();
+    let partial = Uuid::now_v7();
+    let finished = Uuid::now_v7();
+    for (id, transcript) in [(partial, copy_only), (finished, retryable)] {
+        let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":status}},
+            "evidence":{"transcript":transcript}});
+        crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    for device in [&writer, &reader] {
+        let item = history::require_run(device, partial)?;
+        assert_eq!(item.original.as_deref(), Some("partial"));
+        assert_eq!(item.text_retry, None);
+        let item = history::require_run(device, finished)?;
+        assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        assert!(!item.has_audio);
+        assert!(!item.eligible());
     }
     Ok(())
 }
@@ -922,5 +1001,59 @@ fn untrusted_envelope_stops_progress_but_an_unknown_record_advances() -> Result<
     assert!(super::page_rows(&wrong, 1).is_err());
     assert!(!super::files::permitted("NUL.txt", b"x"));
     assert!(!super::files::permitted("bad?.txt", b"x"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn synced_spell_retry_keeps_its_source_and_waits_for_explicit_selection() -> Result<()> {
+    let service = Service::default();
+    let owner = Uuid::now_v7();
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let writer = profile(&first, owner);
+    let reader = profile(&second, owner);
+    let root = Uuid::now_v7();
+    let retry = Uuid::now_v7();
+    let input = "  teh original\r\n";
+    let edited = "  The original.\r\n";
+    let file = writer.logs().join("duma-2026-01-01.jsonl");
+    for (id, status, output) in [
+        (root, "completed", "the original"),
+        (retry, "retried", edited),
+    ] {
+        let mut row = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"spell_check","outcome":{"status":status,"output_text":output}},
+            "evidence":{"spell_input":input}});
+        if id == retry {
+            row["evidence"]["source_run_id"] = json!(root);
+            row["evidence"]["root_run_id"] = json!(root);
+            row["evidence"]["can_choose_retry"] = json!(true);
+        }
+        crate::log::append(&file, &row)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    let alternative = history::require_run(&reader, retry)?;
+    assert_eq!(alternative.source_run_id, Some(root));
+    assert_eq!(alternative.original.as_deref(), Some(input));
+    assert_eq!(
+        alternative.text_retry,
+        Some(crate::engine::RetryMode::SpellCheck)
+    );
+    assert!(alternative.can_choose_retry && !alternative.has_audio);
+    assert_eq!(alternative.selected, None);
+    let latest = history::latest(&reader, crate::backend::Latest::Result)?.unwrap();
+    assert_eq!(latest.id, root);
+    assert_eq!(history::preferred(&reader, &latest)?.0, root);
+
+    history::set_version(&reader, retry, Version::Polished)?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    exchange(&writer, owner, &login(owner), &service).await?;
+    let original = history::require_run(&writer, root)?;
+    assert_eq!(
+        history::preferred(&writer, &original)?,
+        (retry, edited.to_owned())
+    );
+    assert_eq!(original.text, "the original");
     Ok(())
 }

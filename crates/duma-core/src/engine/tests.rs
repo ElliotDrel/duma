@@ -92,6 +92,7 @@ struct World {
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
+    missing_selection: Option<Uuid>,
     /// Holds the next polish request until the test fails it.
     release_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     held_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<Error>)>,
@@ -274,7 +275,10 @@ impl Backend for Fake {
             {
                 assert!(body.is_none());
                 let id = path.split_once("in.(").unwrap().1.trim_end_matches(')');
-                assert!(Uuid::parse_str(id).is_ok());
+                let id = Uuid::parse_str(id).unwrap();
+                if w.missing_selection == Some(id) {
+                    return Ok(json!([]));
+                }
                 Ok(json!([{"id":id,"input":"  teh original\r\n"}]))
             }
             _ => unreachable!(),
@@ -983,6 +987,26 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     let inputs = rig.engine.missing_spell_inputs().await.unwrap();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[&id], "  teh original\r\n");
+    let id = Uuid::parse_str(&id).unwrap();
+    rig.fake.world().missing_selection = Some(id);
+    assert!(
+        rig.engine
+            .retry_recording(id, RetryMode::SpellCheck)
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.fake.world().requests.len(), 1);
+    rig.fake.world().missing_selection = None;
+    rig.fake.world().answer = "  the original\r\n".into();
+    let result = rig
+        .engine
+        .retry_recording(id, RetryMode::SpellCheck)
+        .await
+        .unwrap();
+    let row = history::require_run(&paths, result).unwrap();
+    assert_eq!(row.original.as_deref(), Some("  teh original\r\n"));
+    assert_eq!(row.text, "  the original\r\n");
+    assert_eq!(rig.fake.world().pastes.len(), 1);
 }
 
 #[test]
@@ -2473,13 +2497,11 @@ async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
         let id = history_of(&rig)[0].id;
         for mode in [RetryMode::Polish, RetryMode::Full] {
             rig.engine.retry_recording(id, mode).await.unwrap();
-            let items = history_of(&rig);
-            assert_eq!(items[0].original.as_deref(), Some(source));
-            if mode == RetryMode::Polish {
-                assert!(items[0].failure.is_some());
-            } else {
-                assert_eq!(items[0].text, fallback);
-            }
+            let retry = history_of(&rig).remove(0);
+            assert_eq!(retry.original.as_deref(), Some(source));
+            assert!(retry.failure.unwrap().contains("changed too much"));
+            assert_eq!(retry.text, "");
+            assert_eq!(retry.text_retry, Some(RetryMode::Polish));
             assert_eq!(rig.fake.world().pastes.len(), 1);
         }
         let restarted = Rig::new();
@@ -2603,12 +2625,22 @@ fn only_live_failures_before_session_ready_replace_the_secret() {
 fn live_failure_discards_partial_text_without_polish_or_paste() {
     let rig = Rig::new();
     rig.fake.world().live.error = Some("disconnected".into());
+    // Hold the terminal log write to inspect what would survive a crash.
+    let resume = rig.engine.log.pause();
     assert!(matches!(
         rig.dictate(),
         UiEvent::Message { level: Level::Error, text } if text == "Transcription failed, so try again. The audio was saved."
     ));
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    let marker = std::fs::read_dir(rig.profile().join("pending-recordings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
+    drop(resume);
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["run"]["outcome"]["stage"], "transcription");
@@ -3466,6 +3498,7 @@ async fn history_retries_an_existing_wav_without_recording_or_pasting() {
     let failed = &items[0];
     assert_eq!(failed.outcome, "failed");
     assert!(failed.failure.is_some() && failed.has_audio && failed.text.is_empty());
+    assert_eq!(failed.text_retry, None);
     let wav = history::audio(&paths, &failed.id.to_string()).unwrap();
     let reads = rig.fake.world().reads;
     assert!(
@@ -3509,6 +3542,58 @@ async fn history_retries_an_existing_wav_without_recording_or_pasting() {
     assert_eq!(w.pastes.len(), 0);
     assert_eq!(w.requests.len(), 2);
     assert_eq!(w.requests[0]["context"], json!({}));
+}
+
+#[tokio::test]
+async fn audio_retry_polish_timeout_keeps_the_transcript_without_resending_audio() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.samples = Some(vec![0.25; 12_500]);
+        w.live.error = Some("disconnected".into());
+    });
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    let source = history_of(&rig)[0].id;
+    {
+        let mut w = rig.fake.world();
+        w.live.error = None;
+        w.live.item_id = Some("recovered".into());
+        w.live.text = "  recovered speech  ".into();
+        w.model_error = Some(Error::Timeout);
+    }
+    let failed = rig
+        .engine
+        .retry_recording(source, RetryMode::Full)
+        .await
+        .unwrap();
+    let row = history_of(&rig).remove(0);
+    assert_eq!(row.id, failed);
+    assert_eq!(row.outcome, "failed");
+    assert!(row.failure.unwrap().contains("may have been charged"));
+    assert_eq!(row.original.as_deref(), Some("  recovered speech  "));
+    assert_eq!(row.text_retry, Some(RetryMode::Polish));
+    assert_eq!(row.recording_id, source);
+    let run = &rig.runs()[1];
+    assert_eq!(run["run"]["outcome"]["stage"], "polish");
+    assert_eq!(run["evidence"]["transcript"]["item_id"], "recovered");
+    {
+        let mut w = rig.fake.world();
+        assert_eq!(w.requests.len(), 1);
+        w.model_error = None;
+        w.answer = "Recovered speech.".into();
+    }
+    rig.engine
+        .retry_recording(failed, RetryMode::Polish)
+        .await
+        .unwrap();
+    let recovered = history_of(&rig).remove(0);
+    assert_eq!(recovered.text, "Recovered speech.");
+    assert_eq!(recovered.source_run_id, Some(failed));
+    assert_eq!(recovered.root, source);
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 2);
+    assert!(w.requests.iter().all(|r| r["text"] == "recovered speech"));
+    assert_eq!(w.keywords.len(), 2); // One microphone stream and one audio retry.
+    assert_eq!(w.recordings, 1);
+    assert_eq!(w.pastes.len(), 0);
 }
 
 #[tokio::test]
@@ -3604,7 +3689,188 @@ async fn retry_polish_reports_failure_and_keeps_the_source_recording() {
     assert!(item.failure.unwrap().contains("AI polish failed"));
     assert_eq!(item.recording_id, id);
     assert!(item.has_audio);
+    assert_eq!(item.text_retry, Some(RetryMode::Polish));
+    rig.fake.world().model_error = Some(Error::Timeout);
+    let timed_out = rig
+        .engine
+        .retry_recording(retried, RetryMode::Polish)
+        .await
+        .unwrap();
+    let failed = history::require_run(&paths, timed_out).unwrap();
+    assert!(failed.failure.unwrap().contains("may have been charged"));
+    rig.fake.world().model_error = None;
+    assert_eq!(rig.fake.world().requests.len(), 3);
+    let recovered = rig
+        .engine
+        .retry_recording(timed_out, RetryMode::Polish)
+        .await
+        .unwrap();
+    let row = history::require_run(&paths, recovered).unwrap();
+    assert_eq!(row.root, id);
+    assert_eq!(row.source_run_id, Some(timed_out));
+    assert_eq!(row.text, "Hello, world!");
+    assert_eq!(row.selected, None);
+    assert_eq!(rig.fake.world().requests.len(), 4);
+    assert_eq!(rig.fake.world().recordings, 1);
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[tokio::test]
+async fn retry_uses_saved_selection_and_current_math_without_delivery() {
+    let rig = Rig::new();
+    let source = "  teh [total](https://example.test/3+4=) is 2+3=\r\n";
+    rig.fake.world().selection = source.into();
+    rig.fake.world().model_error = Some(Error::Timeout);
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    let failed = history_of(&rig).remove(0);
+    assert_eq!(failed.text_retry, Some(RetryMode::SpellCheck));
+    assert!(
+        rig.client()
+            .retry_recording(failed.id, RetryMode::Polish)
+            .await
+            .is_err()
+    );
+    let reads = rig.fake.world().reads;
+    {
+        let mut w = rig.fake.world();
+        w.selection = "new private selection".into();
+        w.app = "Other".into();
+        w.model_error = None;
+        w.answer = "The [total](https://example.test/3+4=) is 2+3=".into();
+    }
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    assert_eq!(rig.fake.world().requests.len(), 1);
+    let id = rig
+        .client()
+        .retry_recording(failed.id, RetryMode::SpellCheck)
+        .await
+        .unwrap();
+    let rows = history_of(&rig);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].source_run_id, Some(failed.id));
+    assert_eq!(rows[0].action, "spell_check");
+    assert_eq!(rows[0].outcome, "retried");
+    assert_eq!(rows[0].original.as_deref(), Some(source));
+    assert_eq!(
+        rows[0].text,
+        "  The [total](https://example.test/3+4=) is 2+3=5\r\n"
+    );
+    assert_eq!(rows[0].stages, ["Spelling", "Math"]);
+    assert!(!rows[0].can_choose_retry);
+    assert_eq!(rows[1].outcome, "failed");
+    let w = rig.fake.world();
+    assert_eq!(w.requests.len(), 2);
+    assert_eq!(w.requests[1]["text"], source);
+    assert_eq!(w.requests[1]["mode"], "spellcheck");
+    assert!(w.requests[1]["timings"]["history_retry"].is_number());
+    assert_eq!(
+        w.requests[1]["context"],
+        json!({"app_name":"Editor","math_mode":true})
+    );
+    assert_eq!(w.selection, "new private selection");
+    assert_eq!(w.reads, reads);
+    assert_eq!(w.pastes.len(), 0);
+    assert_eq!(w.recordings, 0);
+}
+
+#[tokio::test]
+async fn retry_after_a_secure_delivery_block_stays_private_and_cannot_change_intent_or_links() {
+    let rig = Rig::new();
+    let source = "do not send [link](https://example.test/teh)";
+    let corrected = "Do not send [link](https://example.test/teh)";
+    {
+        let mut w = rig.fake.world();
+        w.selection = source.into();
+        w.answer = corrected.into();
+        w.change = TargetChange::Secure;
+    }
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    let original = history_of(&rig).remove(0);
+    assert!(original.excluded_from_sync());
+    assert_eq!(original.outcome, "failed");
+
+    // A retry may use the saved, originally nonsecure selection only. Any
+    // attempted focus lookup consumes this gate, even if read() is skipped.
+    let (entered, _focus) = mpsc::channel();
+    let (resume, held) = mpsc::channel();
+    resume.send(()).unwrap();
+    {
+        let mut w = rig.fake.world();
+        w.held_focus = Some((entered, held));
+        w.secure = true;
+        w.selection = "unrelated secret".into();
+    }
+    let mut previous = original.id;
+    for (answer, expected) in [
+        ("Send [link](https://example.test/teh)", ""),
+        ("Do not send [link](https://example.test/the)", ""),
+        (corrected, corrected),
+    ] {
+        rig.fake.world().answer = answer.into();
+        let id = rig
+            .client()
+            .retry_recording(previous, RetryMode::SpellCheck)
+            .await
+            .unwrap();
+        let row = history_of(&rig).remove(0);
+        assert_eq!(row.id, id);
+        assert_eq!(row.root, original.id);
+        assert_eq!(row.source_run_id, Some(previous));
+        assert!(row.excluded_from_sync() && !row.can_choose_retry);
+        assert_eq!(row.text, expected);
+        assert_eq!(row.failure.is_some(), expected.is_empty());
+        previous = id;
+    }
+    let w = rig.fake.world();
+    assert!(w.held_focus.is_some());
+    assert_eq!(w.requests.len(), 4);
+    assert!(w.requests.iter().all(|request| request["text"] == source));
+    assert_eq!(w.pastes.len(), 0);
+}
+
+#[tokio::test]
+async fn duplicate_retry_is_rejected_while_a_new_recording_can_finish() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "helo world".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let source = history_of(&rig)[0].id;
+    let (entered, started) = mpsc::channel();
+    let (resume, release) = oneshot::channel();
+    rig.fake.world().release_polish = Some((entered, release));
+    let client = rig.client();
+    let retry =
+        tokio::spawn(async move { client.retry_recording(source, RetryMode::SpellCheck).await });
+    tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    let duplicate = rig
+        .client()
+        .retry_recording(source, RetryMode::SpellCheck)
+        .await
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("already running"));
+    rig.fake.world().before.clear();
+    rig.fake.world().live.text = "new dictation".into();
+    rig.fake.world().answer = "New dictation.".into();
+    rig.assert_pasted(&rig.dictate(), "New dictation.");
+    rig.fake.world().answer = "Hello world.".into();
+    resume.send(()).unwrap();
+    let retried = retry.await.unwrap().unwrap();
+    let rows = history_of(&rig);
+    assert_eq!(rows[0].id, retried);
+    assert_eq!(rows[0].selected, None);
+    assert!(rows[0].can_choose_retry);
+    assert_eq!(rig.fake.world().requests.len(), 3);
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "New dictation.");
 }
 
 #[test]
@@ -4341,7 +4607,7 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     .unwrap();
     chunks.send(vec![123; 12_500]);
     drop(chunks);
-    capture.transcript("partial speech");
+    capture.complete_transcript("complete speech");
     let wav = capture.finish().await.unwrap().unwrap();
     let bytes = std::fs::read(&wav).unwrap();
 
@@ -4354,7 +4620,8 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     assert!(!recording::marker(&paths, id).exists());
     let row = history::require_run(&paths, id).unwrap();
     assert_eq!(row.outcome, "interrupted");
-    assert_eq!(row.original.as_deref(), Some("partial speech"));
+    assert_eq!(row.original.as_deref(), Some("complete speech"));
+    assert_eq!(row.text_retry, Some(RetryMode::Polish));
     assert_eq!(history::audio(&paths, &id.to_string()).unwrap(), bytes);
     rig.fake.world().newest = Some(Ok(cloud_dictation(id, "unconfirmed", "unconfirmed")));
     rig.fake.world().newest_dictation = Some(id);

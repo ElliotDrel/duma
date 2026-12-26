@@ -107,6 +107,18 @@ test('even an exact confirmation cannot precede dispatch', async () => {
   assert.equal(g.stages_ms.dispatch_to_verified, undefined);
 });
 
+test('text and audio retries stay separate from live writing and explicit paste', async () => {
+  const rows = ['spell_check', 'dictate', 'paste_last'].map(action => ({
+    event: 'run_completed', run: { action, outcome: { status: 'failed' } },
+    evidence: { source_run_id: 'original' },
+  }));
+  const report = await summarize(rows);
+  assert.equal(report.history_retry.failed, 2);
+  assert.equal(report.paste_last.failed, 1);
+  assert.equal(report.spell_check, undefined);
+  assert.equal(report.dictate, undefined);
+});
+
 test('microphone readiness splits by known backlog and excludes retries and failed opens', async () => {
   const rows = [0, 1, 3, null, 0, 0].map((pending, i) => {
     const row = run('dictate', 500);

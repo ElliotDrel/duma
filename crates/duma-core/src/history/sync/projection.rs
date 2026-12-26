@@ -13,6 +13,24 @@ fn numeric(obj: &Value) -> Value {
     )
 }
 
+fn project_transcript(outcome: &Value, transcript: &Value) -> Option<Value> {
+    let text = transcript["text"].as_str()?;
+    let mut data = json!({"text":text});
+    // Only the originating log can distinguish a completed cancellation from
+    // partial speech. Never send the provider's error message.
+    if !transcript["error"].is_null() {
+        data["error"] = json!(true);
+    } else if matches!(
+        outcome["status"].as_str(),
+        Some("cancelled" | "interrupted")
+    ) && !text.trim().is_empty()
+        && crate::history::complete_transcript(outcome, transcript, crate::history::Origin::Local)
+    {
+        data["complete"] = json!(true);
+    }
+    Some(data)
+}
+
 fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
     let event = row["event"].as_str()?;
     if matches!(event, "history_copy" | "history_version") {
@@ -59,12 +77,9 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
         "total_ms":row["total_ms"],"timings":numeric(&row["timings"]),
         "run":{"action":action,"outcome":outcome},
         "evidence":{"server_timings":numeric(&evidence["server_timings"]),"recording":{"duration_ms":evidence["recording"]["duration_ms"]}}});
-    let private = evidence["target"]["secure"] == true
-        || evidence["target_at_paste"]["secure"] == true
+    if crate::history::private_source(evidence)
         || (action != "dictate" && out["status"] == "cancelled")
-        || evidence["field"]["is_secure"] == true
-        || evidence["excluded"] == true;
-    if private {
+    {
         return Some((id, "event", data));
     }
     {
@@ -91,8 +106,8 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
                 data["evidence"][key] = evidence[key].clone();
             }
         }
-        if let Some(text) = evidence["transcript"]["text"].as_str() {
-            data["evidence"]["transcript"]["text"] = json!(text);
+        if let Some(transcript) = project_transcript(out, &evidence["transcript"]) {
+            data["evidence"]["transcript"] = transcript;
         }
         if let Some(app) = evidence["app"]["app_name"].as_str() {
             data["evidence"]["app"]["app_name"] = json!(app);
