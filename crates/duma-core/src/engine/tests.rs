@@ -62,6 +62,22 @@ struct World {
     live: Transcript,
 }
 
+impl World {
+    fn newest_rows(&self) -> Result<Value, Error> {
+        if let Some(row) = &self.cloud_run {
+            return Ok(json!([row]));
+        }
+        match self.newest.clone() {
+            Some(result) => {
+                let (id, output) = result?;
+                let input = crate::text::strip_wrapping(&output);
+                Ok(json!([{"id":id, "mode":"dictate", "input":input, "output":output}]))
+            }
+            None => Ok(json!([])),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<World>>);
 impl Fake {
@@ -172,16 +188,7 @@ impl Backend for Fake {
             }
             "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
                 assert!(body.is_none());
-                if let Some(row) = &w.cloud_run {
-                    return Ok(json!([row]));
-                }
-                match w.newest.clone() {
-                    Some(result) => {
-                        let (id, output) = result?;
-                        Ok(json!([{"id":id, "mode":"dictate", "input":"hello", "output":output}]))
-                    }
-                    None => Ok(json!([])),
-                }
+                w.newest_rows()
             }
             "/auth/v1/logout?scope=local" => Ok(Value::Null),
             path if path
@@ -754,7 +761,7 @@ fn polish_choice_survives_restart_and_raw_paste_is_one_shot() {
 fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
     let rig = Rig::new();
     rig.dictate();
-    rig.fake.world().selection = "typo".into();
+    rig.fake.world().selection = "fixd".into();
     rig.fake.world().answer = "fixed".into();
     rig.press(Action::SpellCheck);
     rig.finish();
@@ -785,7 +792,7 @@ fn paste_raw_keeps_text_on_clipboard_in_the_current_app() {
 fn paste_last_uses_most_recent_result() {
     let rig = Rig::new();
     rig.dictate();
-    rig.fake.world().selection = "typo".into();
+    rig.fake.world().selection = "fixd".into();
     rig.fake.world().answer = "fixed".into();
     rig.press(Action::SpellCheck);
     rig.finish();
@@ -802,7 +809,7 @@ fn dictation_and_spell_check_follow_the_cursor_to_another_app() {
     let rig = Rig::new();
     rig.fake.world().switch_to = Some("Mail".into());
     rig.assert_pasted(&rig.dictate(), "Hello, world!");
-    rig.fake.world().selection = "typo".into();
+    rig.fake.world().selection = "fixd".into();
     rig.fake.world().answer = "fixed".into();
     rig.fake.world().switch_to = Some("Editor".into());
     rig.press(Action::SpellCheck);
@@ -1344,10 +1351,10 @@ fn paste_last_uses_cloud_after_restart() {
 #[test]
 fn paste_last_rechecks_dictation_after_restart() {
     let rig = Rig::new();
-    rig.fake.world().newest = Some(Ok((
-        Uuid::now_v7(),
-        "an unrelated answer invented by the model".into(),
-    )));
+    rig.fake.world().cloud_run = Some(json!({
+        "id": Uuid::now_v7(), "mode": "dictate", "input": "hello",
+        "output": "an unrelated answer invented by the model"
+    }));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello");
 }
@@ -1749,7 +1756,7 @@ fn meaning_guard_protects_spell_check_and_cloud_recovery() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Message { .. }));
     assert_eq!(rig.fake.world().selection, source);
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     assert_eq!(history_of(&rig)[0].original.as_deref(), Some(source));
     assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
 
@@ -1781,6 +1788,46 @@ async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
             assert_eq!(items[0].text, "Do not approve");
         }
         assert_eq!(rig.fake.world().pastes.len(), 1);
+    }
+}
+
+#[test]
+fn meaning_guard_accepts_spelling_without_weakening_negation() {
+    for (source, output) in [
+        ("Helo world", "Hello, world!"),
+        ("Teh dog doesnt bark", "The dog doesn't bark."),
+        ("I've finishd", "I have finished."),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().selection = source.into();
+        rig.fake.world().answer = output.into();
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), output);
+    }
+}
+
+#[test]
+fn only_local_math_can_supply_an_answer() {
+    for (model, expected, rejected) in [
+        ("120+3=", "120+3=123", false),
+        (
+            "120+3=123",
+            "One hundred and twenty plus three equals",
+            true,
+        ),
+        ("120-3=", "One hundred and twenty plus three equals", true),
+    ] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = true;
+        rig.engine.set_settings(settings).unwrap();
+        rig.fake.world().live.text = "one hundred and twenty plus three equals".into();
+        rig.fake.world().answer = model.into();
+        rig.assert_pasted(&rig.dictate(), expected);
+        assert_eq!(
+            rig.runs()[0]["evidence"]["guard_rejected"].is_string(),
+            rejected
+        );
     }
 }
 

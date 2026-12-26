@@ -60,7 +60,16 @@ fn spoken_number(word: &str) -> Option<usize> {
 // Keep independent numbers separate ("three thirty" → 3:30), but allow
 // "twenty five" → 25 and magnitude words in spoken amounts.
 fn amount(words: &[String]) -> Option<(usize, usize)> {
-    let mut group = spoken_number(&words[0])?;
+    let mut group = match words[0].as_str() {
+        "a" if matches!(
+            words.get(1)?.as_str(),
+            "hundred" | "thousand" | "million" | "billion"
+        ) =>
+        {
+            1
+        }
+        word => spoken_number(word)?,
+    };
     if group == 0 {
         return Some((0, 1));
     }
@@ -68,7 +77,13 @@ fn amount(words: &[String]) -> Option<(usize, usize)> {
     let mut count = 1;
     for word in &words[1..] {
         match word.as_str() {
-            "hundred" if group < 10 => group *= 100,
+            "hundred" if (1..100).contains(&group) => group *= 100,
+            "and"
+                if group.is_multiple_of(100)
+                    && words
+                        .get(count + 1)
+                        .and_then(|w| spoken_number(w))
+                        .is_some_and(|n| n > 0) => {}
             "thousand" | "million" | "billion" if group > 0 => {
                 let scale = match word.as_str() {
                     "thousand" => 1_000,
@@ -94,104 +109,222 @@ fn amount(words: &[String]) -> Option<(usize, usize)> {
     Some((total.checked_add(group)?, count))
 }
 
-/// Compare high-risk details in order. Capitalization is evidence for names only
-/// in the source, since cleanup routinely capitalizes ordinary words.
-pub(crate) fn meaning_guard(source: &str, output: &str, dictation: bool) -> Result<(), String> {
-    let mut input = words(source);
-    let result = words(output);
-    let names: std::collections::HashSet<_> = tokens(source)
-        .zip(&input)
-        .filter(|(raw, word)| {
-            raw.starts_with(char::is_uppercase)
-                && !matches!(
-                    word.as_str(),
-                    "i" | "i'm"
-                        | "i'll"
-                        | "we"
-                        | "you"
-                        | "they"
-                        | "he"
-                        | "she"
-                        | "it"
-                        | "um"
-                        | "uh"
-                        | "please"
-                        | "do"
-                        | "does"
-                        | "did"
-                        | "is"
-                        | "are"
-                )
-        })
-        .map(|(_, word)| word.clone())
-        .collect();
-
-    // A correction can supersede one preceding word, never the rest of the sentence.
-    if dictation && input.len() == result.len() + 2 && !result.is_empty() {
-        let explicit_no = source.to_lowercase().contains(", no,");
-        for i in 1..input.len() - 1 {
-            let replaced = &input[i - 1];
-            let replacement = &input[i + 1];
-            let numeric = |s: &str| s.contains(char::is_numeric) || spoken_number(s).is_some();
-            if (input[i] == "sorry" || (input[i] == "no" && explicit_no))
-                && ((names.contains(replaced) && names.contains(replacement))
-                    || (numeric(replaced) && numeric(replacement))
-                    || (input[i] == "no" && !names.contains(replaced) && !numeric(replaced)))
-                && input[..i - 1] == result[..i - 1]
-                && input[i + 1..] == result[i - 1..]
+// Expand only unambiguous negatives. "cant", "wont" and "well" are words too.
+fn normalize(text: &str) -> Vec<String> {
+    use std::sync::LazyLock;
+    static GROUPED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b[0-9]{1,3}(?:,[0-9]{3})+\b").expect("grouped number")
+    });
+    static DECIMAL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"([0-9]+)\.([0-9]+)").expect("decimal"));
+    let grouped = GROUPED.replace_all(text, |m: &regex::Captures<'_>| m[0].replace(',', ""));
+    let mut text = DECIMAL.replace_all(&grouped, "$1 point $2").into_owned();
+    if text.contains('=') {
+        for (symbol, spoken) in [
+            ('+', " plus "),
+            ('-', " minus "),
+            ('*', " times "),
+            ('/', " divided by "),
+            ('=', " equals "),
+            ('(', " open paren "),
+            (')', " close paren "),
+            ('%', " percent "),
+        ] {
+            text = text.replace(symbol, spoken);
+        }
+    }
+    let mut normalized = Vec::new();
+    let words = words(&text);
+    let mut rest = words.as_slice();
+    while let Some((word, tail)) = rest.split_first() {
+        if let Some((value, used)) = amount(rest) {
+            normalized.push(value.to_string());
+            rest = &rest[used..];
+            continue;
+        }
+        rest = tail;
+        let w = word.as_str();
+        let pair = match w {
+            "can't" | "cannot" => Some(("can", "not")),
+            "won't" => Some(("will", "not")),
+            "equal" => {
+                normalized.push("equals".into());
+                continue;
+            }
+            _ if w.ends_with("n't") => Some((&w[..w.len() - 3], "not")),
+            _ if w.strip_suffix("nt").is_some_and(|base| {
+                "do does did is are was were has have had could should would must"
+                    .split_whitespace()
+                    .any(|verb| verb == base)
+            }) =>
             {
-                input.drain(i - 1..=i);
-                break;
+                Some((&w[..w.len() - 2], "not"))
+            }
+            _ => w.rsplit_once('\'').and_then(|(base, suffix)| match suffix {
+                "ll" => Some((base, "will")),
+                "ve" => Some((base, "have")),
+                "re" => Some((base, "are")),
+                "m" => Some((base, "am")),
+                _ => None,
+            }),
+        };
+        if let Some((base, aux)) = pair {
+            normalized.extend([base.to_owned(), aux.to_owned()]);
+        } else {
+            normalized.push(word.clone());
+        }
+    }
+    normalized
+}
+
+// Allow one character change or an adjacent transposition in a spelling correction.
+fn typo(a: &str, b: &str) -> bool {
+    let skip = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let a: Vec<_> = a.chars().skip(skip).collect();
+    let b: Vec<_> = b.chars().skip(skip).collect();
+    a.get(1..) == Some(&b)
+        || b.get(1..) == Some(&a)
+        || a.get(1..) == b.get(1..)
+        || (a.len() >= 2 && b.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..])
+}
+
+fn protected(word: &str) -> bool {
+    const DETAILS: &str = "can could should would will must may might probably maybe perhaps \
+        possibly definitely certainly likely unlikely not never no without neither nor nothing \
+        nobody none hundred thousand million billion trillion";
+    word.contains(char::is_numeric) || DETAILS.split_ascii_whitespace().any(|term| term == word)
+}
+
+// Only trust a correction if the rest of the sentence matches exactly. A correction
+// to a name or amount must never excuse dropping a negation elsewhere in the input.
+fn corrected(input: &[String], result: &[String], source: &str) -> bool {
+    if input.len() != result.len() + 2 {
+        return false;
+    }
+    let Some(i) = input.iter().zip(result).position(|(a, b)| a != b) else {
+        return false;
+    };
+    let marker = &input[i + 1];
+    let old = &input[i];
+    let new = &input[i + 2];
+    input[i + 2..] == result[i..]
+        && (marker == "sorry" || (marker == "no" && source.to_lowercase().contains(", no,")))
+        && ((old.contains(char::is_numeric) && new.contains(char::is_numeric))
+            || (!protected(old) && !protected(new)))
+}
+
+// A list instruction consumes its count only when every item survives as a bullet.
+fn bulleted(input: &[String], result: &[String], output: &str) -> bool {
+    let [count, kind, content @ ..] = input else {
+        return false;
+    };
+    matches!(kind.as_str(), "bullet" | "bullets")
+        && content == result
+        && count.parse::<usize>() == Ok(output.lines().count())
+        && output.lines().all(|line| {
+            line.trim()
+                .strip_prefix(['-', '*', '•'])
+                .is_some_and(|item| item.starts_with(' '))
+        })
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Dictation,
+    Selection,
+}
+
+fn meaning_guard(source: &str, output: &str, mode: Input) -> Result<(), String> {
+    let dictation = matches!(mode, Input::Dictation);
+    let equation = source.contains('=') || output.contains('=');
+    if !dictation && equation {
+        let operator = |c: &char| "+-*/%=()".contains(*c);
+        if source
+            .chars()
+            .filter(operator)
+            .ne(output.chars().filter(operator))
+        {
+            return Err("output changed a typed operator".into());
+        }
+    }
+    let mut input = normalize(source);
+    let result = normalize(output);
+    if dictation {
+        input.retain(|word| !matches!(word.as_str(), "um" | "uh"));
+    }
+    if input == result {
+        return Ok(());
+    }
+    if !equation
+        && dictation
+        && (corrected(&input, &result, source) || bulleted(&input, &result, output))
+    {
+        return Ok(());
+    }
+
+    // A sentence starts with a capital even when the first word is misspelled.
+    // Use interior capitals as name evidence, also protecting those names if moved.
+    let names: std::collections::HashSet<_> = source
+        .split(['.', '!', '?', '\n'])
+        .flat_map(|sentence| tokens(sentence).skip(1))
+        .filter(|raw| raw.starts_with(char::is_uppercase))
+        .map(|raw| raw.to_lowercase().replace('’', "'"))
+        .filter(|w| !matches!(w.as_str(), "i" | "um" | "uh"))
+        .collect();
+    let keep = |word: &&String| {
+        protected(word)
+            || names.contains(*word)
+            || (equation
+                && matches!(
+                    word.as_str(),
+                    "plus"
+                        | "minus"
+                        | "times"
+                        | "divided"
+                        | "percent"
+                        | "equals"
+                        | "point"
+                        | "open"
+                        | "close"
+                        | "paren"
+                ))
+    };
+    if input.iter().filter(keep).ne(result.iter().filter(keep)) {
+        return Err("output changed a protected detail".into());
+    }
+
+    // A single substitution can reverse an otherwise verbatim instruction.
+    // Spell check can correct a typo, including in prose beside an equation.
+    if input.len() == result.len() {
+        let mut changed = input.iter().zip(&result).filter(|(a, b)| a != b);
+        if let Some((a, b)) = changed.next() {
+            if !dictation && typo(a, b) && changed.clone().all(|(x, y)| typo(x, y)) {
+                return Ok(());
+            }
+            if changed.next().is_none() {
+                return Err("output replaced a word".into());
+            }
+            let original: std::collections::HashSet<_> = input.iter().collect();
+            if result.iter().all(|w| original.contains(w)) {
+                return Err("output reordered words".into());
             }
         }
     }
-    if details(&input, &names) != details(&result, &names) {
-        return Err("output changed a protected detail".into());
+    if equation {
+        return Err("output changed an equation".into());
+    }
+    if dictation {
+        overlap_guard(&input, &result)?;
     }
     Ok(())
 }
 
-fn details(words: &[String], names: &std::collections::HashSet<String>) -> Vec<String> {
-    const PROTECTED: &str = "can could should would will must may might probably maybe perhaps \
-                                 possibly definitely never no without neither nor nothing nobody none";
-    let mut kept = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        if let Some((value, consumed)) = amount(&words[i..]) {
-            kept.push(value.to_string());
-            i += consumed;
-            continue;
-        }
-        let word = &words[i];
-        i += 1;
-        let w = word.as_str();
-        let base = match w {
-            "can't" | "cannot" => "can",
-            "won't" => "will",
-            _ if w.ends_with("'ll") => "will",
-            _ => w.strip_suffix("n't").unwrap_or(w),
-        };
-        if PROTECTED.split_whitespace().any(|term| term == base) {
-            kept.push(base.to_owned());
-        } else if w.contains(char::is_numeric)
-            || matches!(
-                w,
-                "hundred" | "thousand" | "million" | "billion" | "trillion"
-            )
-            || (names.contains(w) && base == w && w != "not")
-        {
-            kept.push(word.clone());
-        }
-        if matches!(w, "not" | "cannot") || w.ends_with("n't") {
-            kept.push("not".into());
-        }
-    }
-    kept
+pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+    meaning_guard(transcript, output, Input::Dictation)
 }
 
-pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
-    meaning_guard(transcript, output, true)?;
-    overlap_guard(transcript, output)
+pub(crate) fn spell_guard(selection: &str, output: &str) -> Result<(), String> {
+    meaning_guard(selection, output, Input::Selection)
 }
 
 /// Rejects cleanup output that added or dropped too much. A rejected output is replaced by the transcript.
@@ -200,9 +333,7 @@ pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), Stri
     clippy::cast_precision_loss,
     reason = "word counts in a dictation are well below the exact integer limit of f64"
 )]
-pub(crate) fn overlap_guard(transcript: &str, output: &str) -> Result<(), String> {
-    let source = words(transcript);
-    let result = words(output);
+fn overlap_guard(source: &[String], result: &[String]) -> Result<(), String> {
     if result.is_empty() && !source.is_empty() {
         return Err("output is empty".into());
     }
@@ -348,6 +479,59 @@ mod tests {
     }
 
     #[test]
+    fn spelling_allows_typos_and_contractions_but_keeps_interior_names() {
+        for (source, output) in [
+            ("Teh cat", "The cat."),
+            ("Helo world", "Hello, world!"),
+            ("Thsi works! Helo again.", "This works! Hello again."),
+            ("I've sent it", "I have sent it."),
+            ("I think I've finishd", "I think I have finished."),
+            ("She doesnt know", "She doesn't know."),
+            ("We’re ready", "We are ready."),
+        ] {
+            assert_eq!(spell_guard(source, output), Ok(()), "{source}");
+        }
+        for (source, output) in [
+            ("Ask Xio", "Ask Xiao."),
+            ("She doesnt know", "She does know."),
+            ("I approve the plan.", "I reject the plan."),
+            ("teh result is 2+2=5", "The result is 2+2=4"),
+            ("1.5+3=", "1+5.3="),
+        ] {
+            assert!(spell_guard(source, output).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn amounts_can_change_format_but_not_value() {
+        for (spoken, digits) in [
+            ("one hundred and five", "105"),
+            ("a hundred", "100"),
+            ("a thousand", "1,000"),
+            ("fifteen hundred", "1,500"),
+            ("two hundred and fifty", "250"),
+            ("one thousand and three", "1,003"),
+            ("one hundred and twenty plus three equals", "120+3="),
+        ] {
+            assert_eq!(dictation_guard(spoken, digits), Ok(()), "{spoken}");
+            assert!(
+                dictation_guard(spoken, &format!("{digits}0")).is_err(),
+                "{spoken}"
+            );
+        }
+        assert!(dictation_guard("send 1, 000 copies", "Send 1,000 copies.").is_err());
+        assert!(dictation_guard("send 12,34 copies", "Send 1234 copies.").is_err());
+    }
+
+    #[test]
+    fn spoken_list_counts_are_preserved_by_layout() {
+        let source = "three bullets feed the cat buy milk call home";
+        assert!(dictation_guard(source, "- Feed the cat\n- Buy milk\n- Call home").is_ok());
+        assert!(dictation_guard(source, "- Feed the cat\n- Buy milk and call home").is_err());
+        assert!(dictation_guard(source, "- Feed the cat\n- Buy milk\n- Call work").is_err());
+    }
+
+    #[test]
     fn reject_changed_details_even_with_high_overlap() {
         for (source, output) in [
             ("We should probably remove it", "Let's delete it."),
@@ -356,6 +540,12 @@ mod tests {
             ("we can’t ship today", "We can ship today."),
             ("please approve", "Please do not approve."),
             ("never send that", "Send that."),
+            ("we are likely to win", "We are unlikely to win."),
+            ("I approve the plan", "I reject the plan."),
+            ("um please increase the price", "Please decrease the price."),
+            ("two plus two equals", "2+2=4"),
+            ("two plus two equals", "2-2="),
+            ("two plus two equals five", "2+2=4"),
             ("send it to Sam", "Send it to Jo."),
             ("Sam called Jo", "Jo called Sam."),
             ("send 15 copies to Sam", "Send 50 copies to Sam."),

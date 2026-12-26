@@ -437,7 +437,7 @@ impl<P: Ports> Job<P> {
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
-        if let Err(reason) = text::meaning_guard(&source, &output, false) {
+        if let Err(reason) = text::spell_guard(&source, &output) {
             self.evidence.insert("guard_rejected".into(), json!(reason));
             bail!("Spell check may have changed the meaning. The selection is unchanged.");
         }
@@ -576,29 +576,6 @@ impl<P: Ports> Job<P> {
         Ok(spoken.to_owned())
     }
 
-    fn guard(&self, spoken: &str, output: &str) -> Result<(), String> {
-        if self.snapshot.settings.math_dictation && output.contains('=') {
-            // A spoken operator or parenthesis becomes punctuation, which the guard
-            // would otherwise count as dropped speech. Only adjust the guard's copy.
-            let symbols = output.replace(['+', '-', '*', '/', '%', '=', '(', ')'], " 0 ");
-            // Magnitude words fold into digits. Keep each independent number in
-            // a list so a missing sequence still counts as dropped content.
-            let source = spoken
-                .split_whitespace()
-                .filter(|word| {
-                    !matches!(
-                        word.to_ascii_lowercase().as_str(),
-                        "hundred" | "thousand" | "million" | "billion" | "trillion"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            text::meaning_guard(spoken, output, true)?;
-            return text::overlap_guard(&source, &symbols);
-        }
-        text::dictation_guard(spoken, output)
-    }
-
     fn solve_math(&mut self, text: &str) -> String {
         let (solved, ranges) = crate::math::solve(text);
         if !ranges.is_empty() {
@@ -638,7 +615,7 @@ impl<P: Ports> Job<P> {
         };
         // The user already spoke. A failed or rejected polish still delivers their words.
         match polished {
-            Some(cleaned) => match self.guard(spoken, &cleaned) {
+            Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
                 Ok(()) => cleaned,
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
@@ -702,7 +679,7 @@ impl<P: Ports> Job<P> {
             // A manual retry should report failure rather than silently use local cleanup.
             let spoken = raw.trim();
             match self.polish("dictate", spoken, &focus, None).await {
-                Ok(output_text) => match self.guard(spoken, &output_text) {
+                Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
                     Ok(()) => Outcome::Retried { output_text },
                     Err(reason) => {
                         self.evidence.insert("guard_rejected".into(), json!(reason));

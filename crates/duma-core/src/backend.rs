@@ -540,8 +540,8 @@ impl Session {
             if crate::text::dictation_guard(spoken, &text).is_err() {
                 text = crate::text::rules_cleanup(spoken);
             }
-        } else if crate::text::meaning_guard(spoken, &text, false).is_err() {
-            text = spoken.to_owned();
+        } else if crate::text::spell_guard(spoken, &text).is_err() {
+            spoken.clone_into(&mut text);
         }
         Ok((!text.trim().is_empty()).then_some(SavedRun {
             id,

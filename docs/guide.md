@@ -25,6 +25,8 @@ On Mac, open Duma from Spotlight, the Dock or Applications. Choose **Settings** 
 
 Start another dictation as soon as you release. Dictations paste in order. You can also press **⌘⌥U** while holding **Fn** or speaking hands-free. Spell check can paste before you stop speaking. Each result goes to the current cursor or selection, even if you switch apps. Keep the selection highlighted to replace it. Both paste shortcuts leave the text on your clipboard. Normal dictation and spell check restore your previous clipboard.
 
+If cleanup appears to change your meaning, Duma uses the transcript with basic capitalization or leaves a spell-check selection untouched. It checks for changes such as a missing “not,” a different amount or a new commitment. These checks can miss changes or reject a useful edit. Review important messages before sending.
+
 The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
 
 During dictation, Duma follows Mac output changes and mutes supported devices. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
