@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, currentEpoch, invoke, type Rating } from "./api";
+import { api, currentEpoch, type Rating } from "./api";
 import { keyboard } from "./keyboard";
 import { feedbackEdit, reviewFeedback } from "./review";
 import "./feedback.css";
@@ -12,9 +12,7 @@ function guard(id: string, dirty: boolean) {
   if (dirty) pending.add(id);
   else pending.delete(id);
   const isDirty = pending.size > 0;
-  if (wasDirty !== isDirty) {
-    void invoke("feedback_pending", { pending: isDirty, orphaned: orphans.size > 0 });
-  }
+  if (wasDirty !== isDirty) void api.feedbackPending(isDirty, orphans.size > 0);
 }
 
 // Drafts whose row unmounted before a save succeeded. The row gives up its
@@ -220,7 +218,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   const backup = useEffectEvent(() => {
     // A pending vote or submission can still ask for confirmation. A timer
     // or blur must not enqueue a newer write that supersedes its reply.
-    if (!replacement && !writes.current) void save();
+    if (currentEpoch() && !replacement && !writes.current) void save();
   });
   const leave = useEffectEvent(() => {
     if (choosing.current || replacement) return;
@@ -233,7 +231,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   // After unmount no editor can retry or discard, so hand the draft to
   // `orphans` and drop the guard once the last save and upload have settled.
   function release() {
-    if (mounted.current || uploading.current) return;
+    if (!currentEpoch() || mounted.current || uploading.current) return;
     if (draft.current && draft.current !== saved.current) orphans.set(orphanKey, draft.current);
     guard(id, false);
   }
@@ -243,7 +241,11 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     onEditing?.(true);
   });
   const abandon = useEffectEvent(() => {
-    if (pending.has(id)) void Promise.resolve(save()).then(release);
+    if (!currentEpoch()) {
+      // Sign-out cleared both native guards. Never retain this profile's drafts.
+      pending.clear();
+      orphans.clear();
+    } else if (pending.has(id)) void Promise.resolve(save()).then(release);
   });
 
   useEffect(() => {
