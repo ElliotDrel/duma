@@ -543,7 +543,10 @@ impl<P: Ports> Job<P> {
                 ),
             )
             .await
-            .unwrap_or(Err(backend::Error::Timeout));
+            .unwrap_or_else(|_| {
+                self.mark("newest_timeout");
+                Err(backend::Error::Timeout)
+            });
             self.mark("newest_done");
             result
         };
