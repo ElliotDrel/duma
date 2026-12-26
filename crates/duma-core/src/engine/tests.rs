@@ -1984,6 +1984,33 @@ fn a8_cancel_polishing() {
 }
 
 #[test]
+fn cancelled_cloud_result_does_not_hide_an_earlier_dictation() {
+    let rig = Rig::new();
+    rig.fake.world().live.text = " hello world ".into();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    let (entered, started) = mpsc::channel();
+    rig.fake.world().blocked = Some((Block::Model, entered));
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.release();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.press(Action::Cancel);
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.outcome, "cancelled");
+    rig.fake.world().newest = Some(Ok((item.id, "unconfirmed".into())));
+    rig.fake.world().newest_dictation = Some(item.id);
+    for (action, expected) in [
+        (Action::PasteLast, "Hello, world!"),
+        (Action::PasteRaw, " hello world "),
+    ] {
+        rig.press(action);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 3);
+}
+
+#[test]
 fn unplugged_mic_keeps_available_samples_without_delivery() {
     let rig = Rig::new();
     rig.fake.world().stop_error = Some("microphone disconnected");
@@ -2101,6 +2128,11 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     };
     let bad = b"{broken";
     std::fs::write(&path, bad).unwrap();
+    std::fs::write(
+        dir.path().join("device.json"),
+        br#"{"capture":{"save_audio":false,"excluded_apps":["Private"]}}"#,
+    )
+    .unwrap();
     let rig = Rig::start(dir);
     let status = json!(rig.engine.status().unwrap());
     assert!(
@@ -2110,6 +2142,8 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), bad);
     let mut edited = rig.engine.settings().unwrap();
+    assert!(!edited.capture.save_audio);
+    assert!(edited.is_excluded(Some("Private"), None));
     edited.hotkeys.dictate = "Ctrl+T".into();
     rig.engine.set_settings(edited).unwrap();
     assert!(json!(rig.engine.status().unwrap())["settings_warning"].is_null());
@@ -2117,6 +2151,28 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn damaged_device_settings_stop_capture_until_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("device.json"), b"{broken").unwrap();
+    let rig = Rig::start(dir);
+    let settings = rig.engine.settings().unwrap();
+    assert!(!settings.capture.save_audio);
+    for action in [Action::Dictate, Action::SpellCheck, Action::SolveMath] {
+        rig.press(action);
+        assert!(matches!(rig.next(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(
+        std::fs::read_dir(rig.profile().join("audio"))
+            .unwrap()
+            .count(),
+        0
+    );
+    rig.engine.set_settings(settings).unwrap();
+    assert!(rig.engine.status().unwrap().settings_warning.is_none());
 }
 
 #[test]
@@ -2926,7 +2982,6 @@ async fn switching_accounts_cancels_a_detached_history_retry() {
         panic!("missing dictation")
     };
     let a = rig.client();
-    a.flush_log();
     let paths = a.protected_paths().unwrap();
     let (entered, started) = mpsc::channel();
     let (fail, failure) = oneshot::channel();

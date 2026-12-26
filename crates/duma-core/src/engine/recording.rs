@@ -258,13 +258,7 @@ fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
             .as_str()
             .and_then(|ts| ts.get(..10))
             .ok_or_else(|| anyhow::anyhow!("Invalid event time"))?;
-        let mut log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(paths.logs().join(format!("duma-{date}.jsonl")))?;
-        // Separate any torn final JSONL event from the recovered row.
-        writeln!(log, "\n{line}")?;
-        log.sync_data()?;
+        crate::log::append(&paths.logs().join(format!("duma-{date}.jsonl")), &line)?.sync_data()?;
         if let Err(error) = duration {
             fs::remove_file(checkpoint)?;
             return Err(error);

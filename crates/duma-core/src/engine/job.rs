@@ -365,26 +365,27 @@ impl<P: Ports> Job<P> {
                 // The just-cancelled run may still be queued on the log writer.
                 self.snapshot.log.flush().recv()?;
                 let local = history::find(&self.snapshot.paths, run.id)?;
-                if local.as_ref().is_some_and(|item| {
+                let ineligible = local.as_ref().is_some_and(|item| {
                     matches!(
                         item.outcome.as_str(),
                         "cancelled" | "interrupted" | "retried"
                     )
-                }) {
-                    bail!(empty);
-                }
-                if let Some(item) = local.as_ref().filter(|item| !item.text.is_empty()) {
-                    text.clone_from(&item.text);
-                }
-                if let Some(mut transcript) = run.transcript {
-                    if let Some(item) = local {
-                        transcript = item.original.unwrap_or(transcript);
+                });
+                // An abandoned or unselected server result cannot displace the previous paste.
+                if !ineligible {
+                    if let Some(item) = local.as_ref().filter(|item| !item.text.is_empty()) {
+                        text.clone_from(&item.text);
                     }
-                    last.dictation = Some((run.id, transcript));
-                }
-                if !raw {
-                    last.started = Some(run.id);
-                    last.result = Some((run.id, text));
+                    if let Some(mut transcript) = run.transcript {
+                        if let Some(item) = local {
+                            transcript = item.original.unwrap_or(transcript);
+                        }
+                        last.dictation = Some((run.id, transcript));
+                    }
+                    if !raw {
+                        last.started = Some(run.id);
+                        last.result = Some((run.id, text));
+                    }
                 }
             }
             Err(error) if raw || last.result.is_none() => bail!(error.message(empty)),
@@ -727,7 +728,10 @@ impl<P: Ports> Job<P> {
             backend::SIGN_IN
         );
         let paths = self.snapshot.paths.clone();
+        // A retry can follow Done before the worker has persisted the source row.
+        let flushed = self.snapshot.log.flush();
         let (item, samples) = tokio::task::spawn_blocking(move || {
+            flushed.recv()?;
             if mode == super::RetryMode::Polish {
                 // A failed transcription can carry partial text. Never treat it as final.
                 let item = history::find(&paths, id)?

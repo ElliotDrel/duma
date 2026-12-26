@@ -89,8 +89,16 @@ impl Settings {
     pub(crate) fn profile(
         device: &crate::paths::Paths,
         paths: &crate::paths::Paths,
-    ) -> Result<Self> {
-        let mut settings = Self::load(&paths.settings())?;
+    ) -> Result<(Self, Option<String>)> {
+        // A damaged account file must never erase the device's capture safeguards.
+        let account = paths
+            .ensure()
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Self::load(&paths.settings()));
+        let (mut settings, warning) = match account {
+            Ok(settings) => (settings, None),
+            Err(error) => (Self::default(), Some(error.to_string())),
+        };
         let overrides = device.root.join("device.json");
         let path = if overrides.try_exists()? {
             overrides
@@ -98,7 +106,14 @@ impl Settings {
             device.settings()
         };
         if path.try_exists()? {
-            let prefs: Device = serde_json::from_slice(&std::fs::read(path)?)?;
+            let bytes = std::fs::read(&path)?;
+            let Ok(prefs) = serde_json::from_slice::<Device>(&bytes) else {
+                let backup = Self::preserve(&path, &bytes)?;
+                anyhow::bail!(
+                    "Invalid device settings. A copy is in {}.",
+                    backup.display()
+                );
+            };
             if let Some(capture) = prefs.capture {
                 settings.capture = capture;
             }
@@ -111,7 +126,7 @@ impl Settings {
                 settings.hotkeys = keys;
             }
         }
-        Ok(settings)
+        Ok((settings, warning))
     }
 
     pub(crate) fn save_profile(
@@ -230,7 +245,7 @@ mod tests {
         before.capture.save_audio = false;
         before.capture.excluded_apps.push("Private".into());
         before.save(&device.settings()).unwrap();
-        let mut current = Settings::profile(&device, &profile).unwrap();
+        let mut current = Settings::profile(&device, &profile).unwrap().0;
         assert_eq!(current.capture, before.capture);
         current.save_profile(&device, &profile).unwrap();
         let saved = std::fs::read(device.root.join("device.json")).unwrap();
@@ -247,7 +262,7 @@ mod tests {
         let other = device.scoped(Some(uuid::Uuid::now_v7()));
         other.ensure().unwrap();
         assert_eq!(
-            Settings::profile(&device, &other).unwrap().capture,
+            Settings::profile(&device, &other).unwrap().0.capture,
             before.capture
         );
     }
