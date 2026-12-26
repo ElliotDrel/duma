@@ -5,7 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
 export type Attachment = { id: string; name: string };
-export type Rating = { helpful: boolean; note: string; attachments?: Attachment[] };
+export type Rating = { version?: number; helpful: boolean; note: string; attachments?: Attachment[] };
 
 export type HistoryItem = {
   id: string;
@@ -17,6 +17,7 @@ export type HistoryItem = {
   variants: (string | null)[];
   selected: number | null;
   feedback: Rating | null;
+  draft?: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
   original: string | null;
   outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried" | "cancelled" | "interrupted";
@@ -43,6 +44,7 @@ export type Status = {
   epoch: string;
   signed_in: boolean;
   email: string | null;
+  sync_pending?: boolean;
   settings_warning: string | null;
   accessibility_trusted: boolean;
   listener_running: boolean;
@@ -59,8 +61,8 @@ export type Status = {
 export type UiEvent =
   | { type: "listening" | "hands_free" }
   | { type: "working"; label: string }
-  | { type: "secondary"; label: string; level: "info" | "warning" | "error"; working: boolean }
-  | { type: "done"; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
+  | { type: "secondary"; run_id: string | null; label: string; level: "info" | "warning" | "error"; working: boolean }
+  | { type: "done"; action: string; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
@@ -108,7 +110,8 @@ export const api = {
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
-  feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
+  feedbackResult: (id: string) => invoke<HistoryItem>("feedback_result", { id }),
+  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard", expected?: Rating | null) => invoke<Rating | null>("save_feedback", { id, feedback, purpose, expected }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | NonNullable<HistoryItem["text_retry"]>) => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
@@ -125,7 +128,7 @@ export const api = {
   },
   cancelActive: () => invoke<void>("cancel_active"),
   settings: () => invoke<Settings>("get_settings"),
-  saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  saveSettings: (settings: Settings, mathChanges: [boolean, boolean]) => invoke<void>("save_settings", { settings, mathChanges }),
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
   setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),

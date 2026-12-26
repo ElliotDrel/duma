@@ -5,19 +5,28 @@ import { api, onUiEvent, type Settings, type Status } from "./api";
 import { core, Shortcut, type CoreAction } from "./Shortcut";
 import { nextStep } from "./setup";
 import { keyboard } from "./keyboard";
+import { Dictionary } from "./Dictionary";
 import { History, Sidebar, type Page } from "./History";
 
 const { mac, display } = keyboard;
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
-  const [value, setValue] = useState<T | null>(null);
+  const [value, assign] = useState<T | null>(null);
+  const generation = useRef(0);
+  function setValue(next: T) {
+    generation.current++;
+    assign(next);
+  }
   const [error, setError] = useState("");
   const load = useCallback(async () => {
+    const token = ++generation.current;
     try {
-      setValue(await request());
+      const data = await request();
+      if (token !== generation.current) return;
+      assign(data);
       setError("");
     } catch (reason) {
-      setError(String(reason));
+      if (token === generation.current) setError(String(reason));
     }
   }, [request]);
   useEffect(() => { void load(); }, [load]);
@@ -55,6 +64,7 @@ export function App() {
   const writes = useRef(Promise.resolve());
 
   useEffect(() => {
+    const synced = listen("duma://synced", () => { const tail = writes.current; void tail.then(() => { if (tail === writes.current) return reload(); }); });
     // Native "Open Duma" also fires on sign-in. Keep following setup until it finishes.
     const pages = listen<Page>("duma://page", e => {
       setPage(current => current === null && e.payload === "history" ? null : e.payload);
@@ -67,6 +77,7 @@ export function App() {
     };
     window.addEventListener("keydown", preferences);
     return () => {
+      void synced.then(stop => stop());
       void pages.then(stop => stop());
       window.removeEventListener("keydown", preferences);
     };
@@ -105,11 +116,15 @@ export function App() {
 
   // Keep blur and click saves in order even when the first write is still pending.
   function save(next: Settings) {
+    const mathChanges: [boolean, boolean] = [
+      !!settings?.math_dictation !== !!next.math_dictation,
+      !!settings?.math_spell_check !== !!next.math_spell_check,
+    ];
     setValue(next);
     const pending = writes.current.then(async () => {
       try {
-        await api.saveSettings(next);
-        if (writes.current === pending) saved();
+        await api.saveSettings(next, mathChanges);
+        if (writes.current === pending) { saved(); await reload(); }
         void refresh();
       } catch (error) {
         clearTimeout(timeout.current);
@@ -223,7 +238,8 @@ export function App() {
         <button onClick={() => void api.cancelActive().catch(reason => setCancelError(String(reason)))}>Cancel current action</button>
         {cancelError && <span role="alert" className="error">{cancelError}</span>}
       </div>}
-      {current === "history" ? (
+      {status.sync_pending && <p role="status">Sync delayed. Duma will retry automatically.</p>}
+      {current === "dictionary" ? <Dictionary /> : current === "history" ? (
         <History shortcut={problems.includes("dictate") ? "" : display(hotkeys.dictate)} warning={setup || !!status.settings_warning || !!retry}
           openSettings={() => setPage(setup ? null : "settings")} />
       ) : <main className="settings">

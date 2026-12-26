@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
 import { historyPage } from "./historyPage";
 import { Feedback } from "./Feedback";
+import { forVersion, reviewTarget, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
 import { api, onUiEvent, type HistoryItem } from "./api";
 
-export type Page = "history" | "settings";
+export type Page = "history" | "dictionary" | "settings";
 
 const paths = {
+  dictionary: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14M5 9l4 .5M5 13l4 .5",
   history: "M3 10v4m4.5-8v12M12 3v18m4.5-15v12M21 10v4",
   settings: "M10 2h4l.6 2.5 2 .8 2.2-1.2 2.9 2.9-1.3 2.3.8 1.9 2 .6v3.5l-2 .6-.8 1.9 1.3 2.2-2.9 2.9-2.2-1.2-2 .8-.6 2h-4l-.6-2-2-.8-2.2 1.2L2.3 20l1.3-2.2-.8-1.9-2-.6v-3.5l2-.6.8-1.9L2.3 7l2.9-2.9 2.2 1.2 2-.8Z M15.7 13.3a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 1 1 7.4 0",
   copy: "M9 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2ZM16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2",
@@ -28,10 +30,10 @@ export function Sidebar({ page, change, disabled, signedIn }: {
 }) {
   return <nav aria-label="Duma">
     <div className="brand"><img src={logo} alt="" width="30" height="30" /><span>Duma</span></div>
-    {(["history", "settings"] as const).map(key => {
-      const label = key === "settings" ? "Settings" : "History";
+    {(["history", "dictionary", "settings"] as const).map(key => {
+      const label = key[0].toUpperCase() + key.slice(1);
       return <button key={key} aria-label={label} title={label} aria-current={page === key ? "page" : undefined}
-        disabled={disabled || (!signedIn && key === "history")} onClick={() => change(key)}>
+        disabled={disabled || (!signedIn && key !== "settings")} onClick={() => change(key)}>
         <Icon name={key} /><span>{label}</span>
       </button>;
     })}
@@ -66,7 +68,8 @@ function HistoryRow({ item, pinned, original, loading, active, copied, play, cop
   const open = preview !== undefined;
   const prepared = item.variants.length - 1;
   const preferred = item.selected ?? prepared;
-  const chosen = preview ?? preferred;
+  const [reviewing, setReviewing] = useState<number>();
+  const chosen = reviewing ?? preview ?? preferred;
   const raw = !!item.stages.length && chosen === 0;
   const alternative = chosen !== prepared;
   const [saving, setSaving] = useState(false);
@@ -82,6 +85,11 @@ function HistoryRow({ item, pinned, original, loading, active, copied, play, cop
   const changed = !stopped && !item.failure && original != null && original !== final;
   const source = (transcriptOnly || raw || view === "original") && original != null;
   const finalSide = alternative ? "version" : "final";
+  const version = viewedVersion(item, chosen, source);
+  const rated = forVersion(item.feedback, version, prepared);
+  const draft = forVersion(item.draft, version, prepared);
+  const other = (!draft && item.draft) || (rated ? null : item.feedback);
+  const otherVersion = other?.version ?? prepared;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
@@ -133,7 +141,7 @@ function HistoryRow({ item, pinned, original, loading, active, copied, play, cop
   }
 
   const retryMode = retrying?.id === item.id ? retrying.mode : undefined;
-  const [editing, setEditing] = useState(false);
+  const editing = reviewing !== undefined;
   const keepMounted = editing || open || expanded || active || !!retryMode || view !== "final";
   useEffect(() => {
     if (!keepMounted) return;
@@ -202,6 +210,12 @@ function HistoryRow({ item, pinned, original, loading, active, copied, play, cop
           onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
           Source result
         </button>}
+        {other && item.variants[otherVersion] != null &&
+          <button className="versions-toggle" disabled={saving || editing} onClick={() => {
+            const target = reviewTarget(item, otherVersion);
+            setPreview(target.preview);
+            setView(target.view);
+          }}>{other === item.draft ? "View draft version" : "View rated version"}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
         {!canRetry && (recover || stopped || open) && (!spell || (!original && !loading)) && <span>
@@ -214,7 +228,11 @@ function HistoryRow({ item, pinned, original, loading, active, copied, play, cop
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      <Feedback id={item.id} initial={item.feedback} onEditing={setEditing} />
+      <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft}
+        onEditing={open => {
+          setReviewing(open ? chosen : undefined);
+          if (!open) void refresh();
+        }} />
     </div>
     {open && versions && <div className="versions">
       {!!item.stages.length && <fieldset disabled={saving || editing}>
@@ -329,6 +347,7 @@ export function History({ shortcut, warning, openSettings }: {
   useEffect(() => {
     void load();
     window.addEventListener("focus", load);
+    const synced = listen("duma://synced", load);
     const close = listen("duma://close", stop);
     const events = onUiEvent(event => {
       if (document.hasFocus() && (event.type === "done" || event.type === "idle" || event.type === "message" ||
@@ -339,6 +358,7 @@ export function History({ shortcut, warning, openSettings }: {
       stop();
       clearTimeout(copyTimer.current);
       window.removeEventListener("focus", load);
+      void synced.then(unlisten => unlisten());
       void close.then(unlisten => unlisten());
       void events.then(unlisten => unlisten());
     };

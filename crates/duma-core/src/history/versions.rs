@@ -12,7 +12,7 @@ pub enum Version {
 
 type Choices = HashMap<String, (String, usize)>;
 
-fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
+pub(super) fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
     let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS choices (root TEXT PRIMARY KEY, run TEXT NOT NULL, edits INTEGER NOT NULL, revision TEXT NOT NULL);")?;
@@ -46,7 +46,8 @@ impl HistoryItem {
         matches!(
             self.outcome.as_str(),
             "confirmed" | "unverified" | "not_pasted"
-        ) && !self.text.is_empty()
+        ) && !(self.paste_source == super::PasteSource::Synced && self.outcome == "not_pasted")
+            && !self.text.is_empty()
     }
 
     pub(super) fn select(&mut self, choices: &Choices) {
@@ -132,8 +133,7 @@ pub(crate) fn preferred(paths: &Paths, item: &HistoryItem) -> io::Result<(Uuid, 
 pub(super) fn variants(
     original: Option<&str>,
     text: &str,
-    steps: &Value,
-    raw_math: Option<&str>,
+    evidence: &Value,
 ) -> (Vec<String>, Vec<Option<String>>) {
     if text.is_empty() {
         return (vec![], vec![]);
@@ -141,9 +141,11 @@ pub(super) fn variants(
     let Some(original) = original.filter(|s| !s.is_empty()) else {
         return (vec![], vec![Some(text.into())]);
     };
-    let steps = serde_json::from_value::<Vec<(String, String)>>(steps.clone()).unwrap_or_default();
+    let raw_math = evidence["raw_math"].as_str();
+    let steps = serde_json::from_value::<Vec<(String, String)>>(evidence["steps"].clone())
+        .unwrap_or_default();
     // Older clients recorded only the two endpoints. Do not guess the stages.
-    if steps.is_empty() || steps.len() > 3 || steps.last().is_none_or(|s| s.1 != text) {
+    if steps.is_empty() || steps.len() > 4 || steps.last().is_none_or(|s| s.1 != text) {
         return if original == text {
             (vec![], vec![Some(text.into())])
         } else {
@@ -165,15 +167,35 @@ pub(super) fn variants(
                     return Some(after.clone());
                 }
                 match name.as_str() {
+                    "Dictionary" if current == original => {
+                        evidence["dictionary_raw"].as_str().map(str::to_owned)
+                    }
                     "Cursor spacing" if !current.starts_with(char::is_whitespace) => {
                         Some(format!(" {current}"))
                     }
                     "Math" if before.strip_prefix(' ') == Some(current) => {
                         after.strip_prefix(' ').map(str::to_owned)
                     }
-                    "Math" if current == original => raw_math.map(str::to_owned),
-                    "Math" if current.strip_prefix(' ') == Some(original) => {
-                        raw_math.map(|solved| format!(" {solved}"))
+                    "Math" => {
+                        let alternatives = [
+                            (Some(original), raw_math),
+                            (
+                                evidence["dictionary_raw"].as_str(),
+                                evidence["dictionary_math"].as_str(),
+                            ),
+                            (
+                                steps.first().map(|(_, text)| text.as_str()),
+                                evidence["clean_math"].as_str(),
+                            ),
+                        ];
+                        alternatives.into_iter().find_map(|(source, solved)| {
+                            let (source, solved) = (source?, solved?);
+                            if current == source {
+                                return Some(solved.to_owned());
+                            }
+                            (current.strip_prefix(' ') == Some(source))
+                                .then(|| format!(" {solved}"))
+                        })
                     }
                     _ => None,
                 }
@@ -192,12 +214,7 @@ pub(crate) fn alternate_math(original: &str, before: &str) -> Option<String> {
     if before == original || before.strip_prefix(' ') == Some(original) {
         return None;
     }
-    let symbols = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_ascii_digit() || "=+-*/%(),.".contains(*c))
-            .collect::<String>()
-    };
-    if symbols(before) != symbols(original) {
+    if !crate::math::same_equations(before, original) {
         return None;
     }
     let solved = crate::math::solve(original).0;
@@ -214,20 +231,47 @@ mod tests {
         let (steps, options) = variants(
             Some("two plus two equals"),
             " 2+2=4",
-            &json!([
+            &json!({"steps":[
                 ["AI polish", "2+2="],
                 ["Cursor spacing", " 2+2="],
                 ["Math", " 2+2=4"]
-            ]),
-            None,
+            ]}),
         );
         assert_eq!(steps.len(), 3);
         assert_eq!(options[4], None);
         assert_eq!(options[6], None);
         assert_eq!(options[5].as_deref(), Some("2+2=4"));
         assert_eq!(options[2].as_deref(), Some(" two plus two equals"));
-        let (steps, _) = variants(Some("older"), "Older!", &Value::Null, None);
+        let (steps, _) = variants(Some("older"), "Older!", &Value::Null);
         assert_eq!(steps, ["Prepared text"]);
+    }
+
+    #[test]
+    fn math_versions_preserve_indentation_and_depend_only_on_unchanged_equations() {
+        let raw = " teh myemail total 2+2=";
+        let clean = " The myemail total 2+2=";
+        let expanded = " teh writer42@example.org total 2+2=";
+        let before = " The writer42@example.org total 2+2=";
+        let solved = " The writer42@example.org total 2+2=4";
+        let (_, variants) = variants(
+            Some(raw),
+            solved,
+            &json!({
+                "steps":[["Spelling", clean], ["Dictionary", before], ["Math", solved]],
+                "dictionary_raw":expanded,
+                "raw_math":alternate_math(raw, before),
+                "dictionary_math":alternate_math(expanded, before),
+                "clean_math":alternate_math(clean, before)
+            }),
+        );
+        assert_eq!(variants[4].as_deref(), Some(" teh myemail total 2+2=4"));
+        assert_eq!(variants[5].as_deref(), Some(" The myemail total 2+2=4"));
+        assert_eq!(
+            variants[6].as_deref(),
+            Some(" teh writer42@example.org total 2+2=4")
+        );
+        assert_eq!(alternate_math("2+3=", before), None);
+        assert_eq!(alternate_math("2+2= and 1+1=", before), None);
     }
 
     #[test]

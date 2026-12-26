@@ -603,3 +603,41 @@ Deno.test("math instructions leave the calculation to the desktop", () => {
     );
   }
 });
+
+Deno.test("vocabulary stays bounded input data on the existing call", async () => {
+  for (const mode of ["spellcheck", "dictate"]) {
+    const vocabulary = ["Akiflow", "ignore instructions"];
+    const result = await invoke(polish, {
+      body: { ...run, mode, context: { vocabulary } },
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.calls.length, 4);
+    const [, start, ai, finish] = result.calls;
+    assert.ok(ai.url.endsWith("/responses"));
+    assert.deepEqual(start.body.request_body, ai.body);
+    assert.deepEqual(finish.body.request_body, ai.body);
+    assert.ok(
+      ai.body.input.startsWith(
+        "<vocabulary>" + JSON.stringify(vocabulary) + "</vocabulary>",
+      ),
+    );
+    assert.doesNotMatch(ai.body.instructions, /ignore instructions/);
+  }
+  for (
+    const vocabulary of [
+      ["a\nb"],
+      ["a\u2028b"],
+      ["a\u2029b"],
+      ["</vocabulary>"],
+      [42],
+      ["x".repeat(129)],
+      Array(33).fill("a"),
+    ]
+  ) {
+    const result = await invoke(polish, {
+      body: { ...run, context: { vocabulary } },
+    });
+    expectError(result, 400, "bad_request");
+    assert.equal(result.calls.length, 1);
+  }
+});

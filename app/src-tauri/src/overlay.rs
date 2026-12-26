@@ -11,9 +11,9 @@ use tauri::{AppHandle, Manager, WebviewUrl};
 const LABEL: &str = "overlay";
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
-const RESULT: (f64, f64) = (144.0, 26.0);
-const EDITOR: (f64, f64) = (340.0, 212.0);
-static EDITING: AtomicBool = AtomicBool::new(false);
+const RESULT: (f64, f64) = (256.0, 28.0);
+const EDITOR: (f64, f64) = (364.0, 248.0);
+static REVIEWING: AtomicBool = AtomicBool::new(false);
 // Closing a note during a recording must restore the live, click-through pill.
 static BUSY: AtomicBool = AtomicBool::new(false);
 const BOTTOM_MARGIN: f64 = 72.0;
@@ -107,11 +107,18 @@ pub(super) fn feedback_editor(
     engine: tauri::State<'_, duma_core::engine::Engine>,
     window: tauri::WebviewWindow,
     editing: bool,
+    rows: u8,
 ) {
     if window.label() == LABEL {
         let _ = engine.scoped(epoch).with_profile(|_| {
             if editing {
                 show_editor(window.app_handle());
+            } else if rows > 0 {
+                // At most two rated results and a live status. Keep the native
+                // hit area tight and never focus a window just for a result.
+                REVIEWING.store(true, Ordering::SeqCst);
+                let height = (RESULT.1 + 4.0) * f64::from(rows.min(3)) - 4.0;
+                show(window.app_handle(), Some((RESULT.0, height)));
             } else {
                 close(window.app_handle());
             }
@@ -121,13 +128,13 @@ pub(super) fn feedback_editor(
 }
 
 pub(super) fn show_editor(app: &AppHandle) {
-    EDITING.store(true, Ordering::SeqCst);
+    REVIEWING.store(true, Ordering::SeqCst);
     show(app, Some(EDITOR));
 }
 
 pub(super) fn close(app: &AppHandle) {
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    EDITING.store(false, Ordering::SeqCst);
+    REVIEWING.store(false, Ordering::SeqCst);
     if BUSY.load(Ordering::SeqCst) {
         show(app, None);
     } else {
@@ -147,6 +154,8 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
         };
         let (width, height) = interactive.unwrap_or((WIDTH, HEIGHT));
         let _ = window.set_ignore_cursor_events(interactive.is_none());
+        #[cfg(windows)]
+        let _ = window.set_focusable(interactive == Some(EDITOR));
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
         if let Some((x, y)) = position(&handle, (width, height)) {
             let _ = window.set_position(tauri::LogicalPosition::new(x, y));
@@ -173,6 +182,9 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
             };
+            if interactive == Some(EDITOR) {
+                let _ = window.set_focus();
+            }
             return;
         }
         #[cfg(target_os = "macos")]
@@ -226,8 +238,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
-    // Secondary status fits inside the existing click-through recording window.
-    // It must never resize, hide or take focus from the primary action.
+    // The webview combines secondary results with live status without taking focus.
     if matches!(event, UiEvent::Secondary { .. }) {
         return;
     }
@@ -238,12 +249,13 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         ),
         Ordering::SeqCst,
     );
-    // React still receives the event and shows it inside the open editor.
-    if EDITING.load(Ordering::SeqCst) {
+    // React owns the lifetime of the interactive stack, including hover and drafts.
+    if REVIEWING.load(Ordering::SeqCst) {
         return;
     }
     match event {
-        UiEvent::AccountChanged
+        UiEvent::Synced
+        | UiEvent::AccountChanged
         | UiEvent::ShowSettings
         | UiEvent::Level { .. }
         | UiEvent::Secondary { .. } => (),
