@@ -2185,6 +2185,51 @@ fn unreadable_log_cannot_replace_the_last_eligible_paste() {
 }
 
 #[test]
+fn failed_terminal_write_blocks_only_that_remote_result_after_log_recovery() {
+    let rig = Rig::new();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.engine.log.flush().recv().unwrap();
+    let logs = rig.profile().join("logs");
+    let paused = rig.profile().join("paused");
+    std::fs::rename(&logs, &paused).unwrap();
+    let cancelled = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    rig.client().log_event(
+        "run_completed",
+        json!({
+            "run_id":cancelled,"started_at":"2026-12-25T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}}
+        }),
+    );
+    rig.client()
+        .log_event("shortcut_pressed", json!({"run_id":other}));
+    rig.engine.log.flush().recv().unwrap();
+    std::fs::rename(paused, logs).unwrap();
+    assert!(
+        history::find(&rig.client().protected_paths().unwrap(), cancelled)
+            .unwrap()
+            .is_none()
+    );
+    rig.fake.world().newest = Some(Ok((cancelled, "late result".into())));
+    for _ in 0..2 {
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+    }
+    let paths = rig.client().protected_paths().unwrap();
+    assert!(history::find(&paths, cancelled).unwrap().is_none());
+    assert_eq!(
+        history::latest(&paths, crate::backend::Latest::Result)
+            .unwrap()
+            .unwrap()
+            .text,
+        "Hello, world!"
+    );
+    rig.fake.world().newest = Some(Ok((other, "cloud".into())));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "cloud");
+}
+
+#[test]
 fn cancelled_cloud_result_does_not_hide_an_earlier_dictation() {
     let rig = Rig::new();
     rig.fake.world().live.text = " hello world ".into();

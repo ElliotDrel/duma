@@ -627,6 +627,7 @@ impl Session {
         backend: &impl Backend,
         latest: Latest,
         paths: &crate::paths::Paths,
+        log: &crate::log::EventLog,
     ) -> Result<Option<SavedRun>, Error> {
         let owner = self.account().owner.ok_or(Error::SignedOut)?;
         let root = paths.clone();
@@ -668,9 +669,16 @@ impl Session {
             }
             let active = Arc::clone(self);
             let records = records.clone();
+            let log = log.clone();
             let paths = paths.clone();
             tokio::task::spawn_blocking(move || {
                 let _lease = active.lease(Some(owner))?;
+                // A cancelled or lost terminal must not become a durable success on restart.
+                if !log.terminal_readable(id)
+                    || crate::history::find(&paths, id)?.is_some_and(|item| !item.eligible())
+                {
+                    anyhow::bail!("conflicting terminal");
+                }
                 crate::history::sync::cache_latest(&paths, records)
             })
             .await

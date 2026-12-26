@@ -434,9 +434,12 @@ impl<P: Ports> Job<P> {
             };
             let result = tokio::time::timeout(
                 budget,
-                self.snapshot
-                    .session
-                    .newest(self.ports.backend(), latest, &self.snapshot.paths),
+                self.snapshot.session.newest(
+                    self.ports.backend(),
+                    latest,
+                    paths,
+                    &self.snapshot.log,
+                ),
             )
             .await
             .unwrap_or(Err(backend::Error::Timeout));
@@ -452,7 +455,7 @@ impl<P: Ports> Job<P> {
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
             // Reject a late cancellation or unreadable local log, even after a successful fetch.
-            && self.snapshot.log.flush().recv().is_ok()
+            && self.snapshot.log.terminal_readable(run.id)
             && history::local_paste(paths,run.id).is_ok_and(|item|item.is_none_or(|record|record.eligible()))
         {
             // Only use the server for missing rows or a failed model request.
