@@ -31,7 +31,8 @@ function useLoad<T>(name: string, request: () => Promise<T>) {
 }
 
 export function App() {
-  const [page, setPage] = useState<Page | null>(null);
+  // Later page changes arrive as `duma://page` events.
+  const [page, setPage] = useState<Page | null>(location.hash === "#settings" ? "settings" : null);
   const { value: status, load: refresh, retry: statusRetry, failed: statusFailed } = useLoad("status", api.status);
   const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);

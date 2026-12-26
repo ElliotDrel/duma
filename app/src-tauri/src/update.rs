@@ -47,9 +47,11 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Box<dyn std::error:
     engine.log_event("update_downloading", version.clone());
     let bytes = async_runtime::block_on(update.download(|_, _| {}, || {}))?;
     engine.log_event("update_downloaded", version.clone());
-    let main = app
-        .get_webview_window("main")
-        .ok_or("missing main window")?;
+    // The window only exists while it's in use.
+    let editing = || {
+        app.get_webview_window("main")
+            .map_or(Ok(false), |main| main.is_focused())
+    };
     let _restart = loop {
         // Recheck the release if Duma has stayed busy for the entire interval.
         if Instant::now() >= next_check {
@@ -57,9 +59,9 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Box<dyn std::error:
         }
         // Some edits are only saved on blur. The engine also protects work outside the window.
         if super::pending_feedback().is_none()
-            && !main.is_focused()?
+            && !editing()?
             && let Some(reservation) = engine.try_reserve_restart(QUIET_PERIOD)
-            && !main.is_focused()?
+            && !editing()?
         {
             break reservation;
         }

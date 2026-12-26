@@ -19,6 +19,10 @@ function guard(id: string, dirty: boolean) {
 // close guard, since nothing on screen could clear it, and reopens the draft
 // when it mounts again.
 const orphans = new Map<string, Rating>();
+// Duma unloads a closed window, but not while it holds one of these.
+function holdDrafts() {
+  void invoke("feedback_drafts", { held: orphans.size > 0 });
+}
 
 // One listener for the whole History list. A save in the other window can
 // update a displayed rating, but must never replace a note being written.
@@ -71,7 +75,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     const finish = (ok: boolean) => {
       if (ok) {
         saved.current = next;
-        orphans.delete(id);
+        if (orphans.delete(id)) holdDrafts();
       }
       if (queued.current !== next) return;
       queued.current = null;
@@ -107,7 +111,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     setRating(saved.current);
     setStatus("Saved");
     setFileError("");
-    orphans.delete(id);
+    if (orphans.delete(id)) holdDrafts();
     guard(id, false);
     setPrompt(false);
     setEditing(false);
@@ -127,12 +131,16 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
   // `orphans` and drop the guard once the last save and upload have settled.
   function release() {
     if (mounted.current || uploading.current) return;
-    if (draft.current && draft.current !== saved.current) orphans.set(id, draft.current);
+    if (draft.current && draft.current !== saved.current) {
+      orphans.set(id, draft.current);
+      holdDrafts();
+    }
     guard(id, false);
   }
   const adopt = useEffectEvent(() => {
     if (!orphans.delete(id)) return;
     guard(id, true);
+    holdDrafts();
     onEditing?.(true);
   });
   const abandon = useEffectEvent(() => {

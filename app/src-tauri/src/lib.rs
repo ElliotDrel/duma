@@ -4,6 +4,8 @@ mod overlay;
 mod update;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::history;
@@ -140,10 +142,12 @@ async fn open_attachment(
     app.opener().reveal_item_in_dir(file.path()).map_err(err)
 }
 
-static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAIN_PENDING: AtomicBool = AtomicBool::new(false);
+static OVERLAY_PENDING: AtomicBool = AtomicBool::new(false);
+/// The main window still holds notes that failed to save and have no open editor.
+static MAIN_DRAFTS: AtomicBool = AtomicBool::new(false);
 
-fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
+fn pending_for(label: &str) -> &'static AtomicBool {
     if label == "overlay" {
         &OVERLAY_PENDING
     } else {
@@ -158,13 +162,25 @@ fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
     reason = "Tauri injects the calling window"
 )]
 fn feedback_pending(window: tauri::WebviewWindow, pending: bool) {
-    pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+    pending_for(window.label()).store(pending, Ordering::SeqCst);
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    clippy::fn_params_excessive_bools,
+    reason = "Tauri injects the calling window"
+)]
+fn feedback_drafts(window: tauri::WebviewWindow, held: bool) {
+    if window.label() == "main" {
+        MAIN_DRAFTS.store(held, Ordering::SeqCst);
+    }
 }
 
 fn pending_feedback() -> Option<&'static str> {
     ["overlay", "main"]
         .into_iter()
-        .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
+        .find(|label| pending_for(label).load(Ordering::SeqCst))
 }
 
 fn prompt_feedback(app: &AppHandle, label: &str) {
@@ -312,14 +328,77 @@ fn show_main(app: &AppHandle) {
     open_page(app, "history");
 }
 
-fn open_page(app: &AppHandle, page: &str) {
+fn open_page(app: &AppHandle, page: &'static str) {
+    // Keep the window that is opening, or was only just closed.
+    MAIN_OPENED.fetch_add(1, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.emit("duma://page", page);
-        #[cfg(target_os = "macos")]
-        let _ = app.show();
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        reveal(&window);
+        return;
+    }
+    // Creating a webview inside an event handler deadlocks on Windows.
+    let app = app.clone();
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
+        match create_main(&app, page) {
+            Ok(window) => reveal(&window),
+            // A second click can arrive while the first is still creating it.
+            Err(tauri::Error::WebviewLabelAlreadyExists(_)) => {}
+            Err(error) => log::error!("creating the main window: {error}"),
+        }
+    }) {
+        log::error!("opening the main window: {error}");
+    }
+}
+
+fn reveal(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    let _ = window.app_handle().show();
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// Bumped on every open. A delayed unload only runs if the window stayed closed.
+static MAIN_OPENED: AtomicU64 = AtomicU64::new(0);
+/// Reopening within a minute is instant, and saves started by closing have time to finish.
+const UNLOAD_AFTER: Duration = Duration::from_mins(1);
+
+fn create_main(app: &AppHandle, page: &str) -> tauri::Result<tauri::WebviewWindow> {
+    let mut config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .cloned()
+        .ok_or(tauri::Error::WindowNotFound)?;
+    // The new page isn't listening yet, so the address says where to start.
+    config.url = tauri::WebviewUrl::App(format!("index.html#{page}").into());
+    tauri::WebviewWindowBuilder::from_config(app, &config)?
+        .title(Channel::current().display_name())
+        .build()
+}
+
+/// A closed window costs about as much memory as an open one, so drop it once nothing needs it.
+fn unload_main_later(app: &AppHandle) {
+    let opened = MAIN_OPENED.load(Ordering::SeqCst);
+    let app = app.clone();
+    if let Err(error) = std::thread::Builder::new().spawn(move || {
+        loop {
+            std::thread::sleep(UNLOAD_AFTER);
+            if MAIN_OPENED.load(Ordering::SeqCst) != opened {
+                return;
+            }
+            let unsaved = MAIN_PENDING.load(Ordering::SeqCst) || MAIN_DRAFTS.load(Ordering::SeqCst);
+            if !unsaved {
+                break;
+            }
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.destroy();
+        }
+    }) {
+        log::error!("scheduling the main window unload: {error}");
     }
 }
 
@@ -399,21 +478,11 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let needs_mic = matches!(audio::permission(), "denied" | "prompt");
     let show_tray = !cfg!(target_os = "macos") || engine.settings()?.show_menu_bar_icon;
     app.manage(engine);
-    // The page must not invoke commands until the engine is managed.
-    let main_config = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|w| w.label == "main")
-        .ok_or("missing main window config")?;
-    tauri::WebviewWindowBuilder::from_config(&handle, main_config)
-        .and_then(|builder| builder.title(Channel::current().display_name()).build())
-        .map_err(|error| format!("creating main window: {error}"))?;
     if show_tray {
         build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
     }
     if startup == Startup::Smoke {
+        create_main(&handle, "").map_err(|error| format!("creating main window: {error}"))?;
         return Ok(());
     }
     let interactive =
@@ -444,7 +513,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     // Closing the window leaves the shortcuts active.
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
+        if pending_for(window.label()).load(Ordering::SeqCst) {
             prompt_feedback(window.app_handle(), window.label());
             return;
         }
@@ -455,6 +524,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
         }
         let _ = window.emit("duma://close", ());
         let _ = window.hide();
+        unload_main_later(window.app_handle());
     }
 }
 
@@ -523,6 +593,7 @@ pub fn run() -> tauri::Result<()> {
             attach_feedback,
             open_attachment,
             feedback_pending,
+            feedback_drafts,
             overlay::feedback_editor,
             missing_spell_inputs,
             recording_audio,

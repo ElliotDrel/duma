@@ -17,6 +17,9 @@ static EDITING: AtomicBool = AtomicBool::new(false);
 // Closing a note during a recording must restore the live, click-through pill.
 static BUSY: AtomicBool = AtomicBool::new(false);
 const BOTTOM_MARGIN: f64 = 72.0;
+/// Long enough that back-to-back dictations never wait for a resume.
+#[cfg(windows)]
+const REST_AFTER: Duration = Duration::from_secs(10);
 
 /// Bumped on every show; a delayed hide only runs if nothing was shown since.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -59,7 +62,44 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
         .focused(false)
         .visible(false)
         .build()?;
+    hide_after(app, Duration::ZERO);
     Ok(())
+}
+
+/// Suspends the hidden pill's renderer and lets Windows reclaim its memory. macOS does this itself.
+/// Call on the main thread. Messages sent after a resume arrive in order.
+#[cfg(windows)]
+fn rest(window: &tauri::WebviewWindow, resting: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW as LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL as NORMAL, ICoreWebView2_19,
+    };
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows::core::Interface;
+    let result = window.with_webview(move |webview| {
+        let apply = || -> windows::core::Result<()> {
+            let controller = webview.controller();
+            // SAFETY: Tauri runs this closure on the UI thread that owns the live controller.
+            let core: ICoreWebView2_19 = unsafe { controller.CoreWebView2() }?.cast()?;
+            // SAFETY: as above.
+            unsafe { controller.SetIsVisible(!resting) }?;
+            // SAFETY: as above.
+            unsafe { core.SetMemoryUsageTargetLevel(if resting { LOW } else { NORMAL }) }?;
+            if resting {
+                let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                // SAFETY: as above. WebView2 keeps its own reference to the handler.
+                unsafe { core.TrySuspend(&done) }?;
+            }
+            Ok(())
+        };
+        // An older runtime without these calls only uses more memory.
+        if let Err(error) = apply() {
+            log::warn!("changing the overlay's memory use: {error}");
+        }
+    });
+    if let Err(error) = result {
+        log::warn!("reaching the overlay webview: {error}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -134,6 +174,8 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
         let Some(window) = handle.get_webview_window(LABEL) else {
             return;
         };
+        #[cfg(windows)]
+        rest(&window, false);
         let (width, height) = interactive.unwrap_or((WIDTH, HEIGHT));
         let _ = window.set_ignore_cursor_events(interactive.is_none());
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
@@ -208,6 +250,18 @@ fn hide_after(app: &AppHandle, delay: Duration) {
                 let _ = window.hide();
             }
         });
+        #[cfg(windows)]
+        {
+            std::thread::sleep(REST_AFTER);
+            let inner = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if GENERATION.load(Ordering::SeqCst) == generation
+                    && let Some(window) = inner.get_webview_window(LABEL)
+                {
+                    rest(&window, true);
+                }
+            });
+        }
     }) {
         log::error!("scheduling overlay hide: {error}");
     }
