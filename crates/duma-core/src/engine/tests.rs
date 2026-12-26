@@ -761,12 +761,12 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
 
 #[test]
 fn copy_prepares_but_never_authorizes_an_opaque_replacement() {
-    for (action, expected) in [
-        (Action::SpellCheck, "Hello, world!"),
-        (Action::SolveMath, "2+2=4"),
+    for (action, source, expected) in [
+        (Action::SpellCheck, "helo world", "Hello, world!"),
+        (Action::SolveMath, "2+2=", "2+2=4"),
     ] {
         let rig = Rig::new();
-        rig.fake.world().selection = "2+2=".into();
+        rig.fake.world().selection = source.into();
         rig.fake.world().opaque_reads = usize::MAX;
         rig.press(action);
         assert!(matches!(rig.finish(), UiEvent::Message { .. }));
@@ -777,7 +777,7 @@ fn copy_prepares_but_never_authorizes_an_opaque_replacement() {
             "content_changed_or_unreadable"
         );
         assert_eq!(rig.fake.world().copies, 1);
-        assert_eq!(rig.fake.world().selection, "2+2=");
+        assert_eq!(rig.fake.world().selection, source);
         assert_eq!(rig.fake.world().pastes.len(), 0);
         rig.press(Action::PasteLast);
         rig.assert_pasted(&rig.finish(), expected);
@@ -3089,7 +3089,12 @@ fn replacements_require_same_field_range_and_access() {
             let rig = Rig::new();
             {
                 let mut w = rig.fake.world();
-                w.selection = "2+2=".into();
+                w.selection = if action == Action::SolveMath {
+                    "2+2="
+                } else {
+                    "helo world"
+                }
+                .into();
                 w.change = change;
             }
             rig.press(action);
@@ -3139,7 +3144,7 @@ fn successful_late_spell_check_cannot_overwrite_new_dictation() {
 #[test]
 fn blocked_selection_is_recoverable_without_another_model_call() {
     let rig = Rig::new();
-    rig.fake.world().selection = "helo".into();
+    rig.fake.world().selection = "helo world".into();
     rig.fake.world().backup_failure = true;
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Message { .. }));
