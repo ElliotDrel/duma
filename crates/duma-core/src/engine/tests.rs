@@ -2078,7 +2078,7 @@ fn startup_with_unbound_core_shortcuts_keeps_other_keys_and_recovers_individuall
     let rig = Rig::start(dir);
     let status = rig.engine.status().unwrap();
     assert_eq!(status.missing_shortcuts, [DICTATE, SPELL_CHECK]);
-    assert!(status.shortcut_errors.is_empty());
+    assert_eq!(status.shortcut_errors, []);
     assert_eq!(
         rig.fake.world().bindings,
         settings.hotkeys.bindings(Mode::Idle)
@@ -2092,7 +2092,10 @@ fn startup_with_unbound_core_shortcuts_keeps_other_keys_and_recovers_individuall
     );
     settings.hotkeys.spell_check = "Ctrl+J".into();
     rig.engine.set_settings(settings).unwrap();
-    assert!(rig.engine.status().unwrap().missing_shortcuts.is_empty());
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        Vec::<&str>::new()
+    );
 }
 
 #[test]
@@ -2115,7 +2118,7 @@ fn clearing_shortcuts_releases_keys_and_reset_preserves_preferences() {
             .any(|(name, _)| name == SPELL_CHECK)
     );
     let status = rig.engine.status().unwrap();
-    assert!(status.shortcut_errors.is_empty());
+    assert_eq!(status.shortcut_errors, []);
     assert_eq!(status.missing_shortcuts, [DICTATE]);
     assert_eq!(status.default_hotkeys, Channel::current().hotkeys());
     settings.hotkeys = status.default_hotkeys;
@@ -2144,7 +2147,7 @@ fn cancel_from_window_after_unbinding_cancel_during_recording() {
     );
     rig.engine.cancel_active().unwrap();
     assert!(matches!(rig.finish(), UiEvent::Idle));
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes, []);
     assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
 }
 

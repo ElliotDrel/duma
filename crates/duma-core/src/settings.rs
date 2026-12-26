@@ -190,12 +190,7 @@ mod tests {
         settings.save(&path).unwrap();
         let restored = Settings::load(&path).unwrap();
         assert_eq!(restored, settings);
-        assert!(
-            restored
-                .hotkeys
-                .bindings(crate::engine::Mode::Active)
-                .is_empty()
-        );
+        assert_eq!(restored.hotkeys.bindings(crate::engine::Mode::Active), []);
     }
 
     #[test]
