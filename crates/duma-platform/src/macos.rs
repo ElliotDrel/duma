@@ -506,6 +506,9 @@ pub(crate) fn modifiers_down() -> bool {
 
 /// Sends Cmd+V or Cmd+C. Fails without Accessibility trust, where macOS would drop it silently.
 pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
+    if secure_input_active() {
+        bail!("Secure input is active.");
+    }
     if !accessibility_trusted() {
         bail!("Duma needs Accessibility permission to paste");
     }
@@ -514,6 +517,24 @@ pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
         Shortcut::Copy => KEY_C,
     };
     post_key(key, FLAG_COMMAND, None)
+}
+
+/// Restrict selection shortcuts to the original process even if the
+/// frontmost app changes while the events are being queued.
+pub(crate) fn send_to_original(shortcut: Shortcut, pid: Option<i32>) -> Result<()> {
+    let pid = pid.context("missing original process")?;
+    if !accessibility_trusted()
+        || secure_input_active()
+        || frontmost_pid() != Some(pid)
+        || modifiers_down()
+    {
+        bail!("original process unavailable or protected");
+    }
+    let key = match shortcut {
+        Shortcut::Paste => KEY_V,
+        Shortcut::Copy => KEY_C,
+    };
+    post_key(key, FLAG_COMMAND, Some(pid))
 }
 
 /// Return an unpaired Right Option + Space or period to its original app.
@@ -563,7 +584,7 @@ fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
             // SAFETY: The live event may be posted to the hardware event tap.
             unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
         }
-        if index == 0 && target.is_none() {
+        if index == 0 && (target.is_none() || flags == FLAG_COMMAND) {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }

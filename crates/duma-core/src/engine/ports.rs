@@ -30,6 +30,7 @@ pub(super) trait Ports: Clone + Send + 'static {
         trace: &mut duma_platform::CopyTrace,
     ) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
+    fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport>;
     fn paste(
         &self,
         text: &str,
@@ -165,6 +166,9 @@ impl Ports for Native {
         trace: &mut duma_platform::CopyTrace,
     ) -> Result<Option<String>> {
         duma_platform::capture_selection_via_clipboard(target, trace)
+    }
+    fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport> {
+        duma_platform::replace_selection(text, original, source)
     }
     fn clipboard(&self, text: &str) -> Result<()> {
         duma_platform::set_clipboard_text(text)

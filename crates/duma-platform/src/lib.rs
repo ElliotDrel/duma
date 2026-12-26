@@ -10,6 +10,7 @@ pub mod audio;
 pub mod globe;
 pub mod hotkeys;
 mod insert;
+mod replacement;
 
 #[cfg(windows)]
 #[path = "windows.rs"]
@@ -28,7 +29,7 @@ use serde::Serialize;
 
 pub use insert::{
     ClipboardAfter, CopyTrace, InsertReport, PasteOutcome, capture_selection_via_clipboard,
-    insert_text,
+    insert_text, replace_selection,
 };
 use native::ClipboardSnapshot;
 pub use native::{

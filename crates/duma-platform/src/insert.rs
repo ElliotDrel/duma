@@ -226,6 +226,21 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
 
 /// Send once and only confirm an exact replacement of the last observed selection.
 pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<InsertReport> {
+    deliver(text, target, after, None)
+}
+
+/// Revalidate the captured handle both before taking the clipboard and
+/// after all potentially slow waits and writes. Never retry the shortcut.
+pub fn replace_selection(text: &str, target: &Focus, source: &str) -> Result<InsertReport> {
+    deliver(text, target, ClipboardAfter::Restore, Some(source))
+}
+
+fn deliver(
+    text: &str,
+    target: &Focus,
+    after: ClipboardAfter,
+    source: Option<&str>,
+) -> Result<InsertReport> {
     let started = Instant::now();
     let _guard = lock_clipboard();
     let clipboard_wait_ms = crate::duration_ms(started.elapsed());
@@ -236,6 +251,9 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
         ..Default::default()
     };
 
+    if let Some(source) = source {
+        target.check_replacement(source)?;
+    }
     let field = target.field.as_ref();
     let step = Instant::now();
     let backup = save_clipboard()?;
@@ -249,10 +267,18 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
     sleep(PUBLISH_SETTLE);
     report.settle_ms = crate::duration_ms(step.elapsed());
     let send = || {
+        if let Some(source) = source {
+            target.check_replacement(source)?;
+        }
+        ensure!(!native::modifiers_down(), "modifier pressed during paste");
         ensure!(
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
         );
+        #[cfg(target_os = "macos")]
+        if source.is_some() {
+            return native::send_to_original(Shortcut::Paste, target.app.pid);
+        }
         native::send_shortcut(Shortcut::Paste)?;
         Ok(())
     };
@@ -332,6 +358,9 @@ pub fn capture_selection_via_clipboard(
         clipboard_sequence() == before,
         "Clipboard changed before Copy."
     );
+    #[cfg(target_os = "macos")]
+    native::send_to_original(Shortcut::Copy, target.app.pid)?;
+    #[cfg(not(target_os = "macos"))]
     native::send_shortcut(Shortcut::Copy)?;
     trace.sent = true;
     let started = Instant::now();

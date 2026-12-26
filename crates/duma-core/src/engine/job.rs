@@ -85,6 +85,7 @@ pub(super) struct Job<P> {
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
     audio: Audio,
+    original: Option<(Focus, String)>,
     evidence: serde_json::Map<String, Value>,
 }
 
@@ -99,6 +100,7 @@ impl<P: Ports> Job<P> {
             timings: BTreeMap::from([("job_started", at.elapsed().as_millis())]),
             stage: Stage::SignIn,
             audio: Audio::Skipped,
+            original: None,
             evidence: serde_json::Map::new(),
         }
     }
@@ -410,11 +412,11 @@ impl<P: Ports> Job<P> {
                 output
             };
             self.evidence.insert("selection".into(), json!(source));
-            return Ok(if output == source {
-                Ready::Unchanged
-            } else {
-                Ready::Paste(output)
-            });
+            if output == source {
+                return Ok(Ready::Unchanged);
+            }
+            self.original = Some((focus, source));
+            return Ok(Ready::Paste(output));
         }
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
@@ -430,6 +432,7 @@ impl<P: Ports> Job<P> {
         if output == source {
             return Ok(Ready::Unchanged);
         }
+        self.original = Some((focus, source));
         Ok(Ready::Paste(output))
     }
 
@@ -841,6 +844,38 @@ impl<P: Ports> Job<P> {
         );
         self.evidence
             .insert("focus_at_paste".into(), app_metadata(target));
+        if matches!(action, Action::SpellCheck | Action::SolveMath) {
+            self.mark("paste_started");
+            let (original, source) = self
+                .original
+                .take()
+                .context("Original selection unavailable.")?;
+            let reason = if self
+                .snapshot
+                .settings
+                .is_excluded(target.app.app_name.as_deref(), target.app.app_id.as_deref())
+            {
+                Some("excluded")
+            } else {
+                original.replacement_block(target, &source)
+            };
+            let result = if let Some(reason) = reason {
+                Err(anyhow!(reason))
+            } else {
+                self.ports.replace(text, &original, &source)
+            };
+            self.mark("paste_finished");
+            self.evidence.insert(
+                "target_check".into(),
+                json!(reason.unwrap_or(if result.is_err() {
+                    "dispatch_blocked"
+                } else {
+                    "matched"
+                })),
+            );
+            let report = result.context("Couldn't safely replace. Use Paste last.")?;
+            return Ok(self.record_delivery(report));
+        }
         ensure!(
             !target.info.is_secure,
             "Duma won’t paste into a password field."
@@ -859,7 +894,10 @@ impl<P: Ports> Job<P> {
         self.mark("paste_started");
         let report = self.ports.paste(text, target, after);
         self.mark("paste_finished");
-        let report = report?;
+        Ok(self.record_delivery(report?))
+    }
+
+    fn record_delivery(&mut self, report: InsertReport) -> InsertReport {
         let start = self.timings["paste_started"];
         let released = self.timings.get("key_released").copied();
         let sent = start + u128::from(report.paste_sent_ms);
@@ -877,7 +915,7 @@ impl<P: Ports> Job<P> {
                     .insert("release_to_observed_ms", observed.saturating_sub(released));
             }
         }
-        Ok(report)
+        report
     }
 }
 
