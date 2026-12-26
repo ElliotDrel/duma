@@ -200,7 +200,11 @@ pub(crate) fn alternate_math(original: &str, before: &str) -> Option<String> {
     if symbols(before) != symbols(original) {
         return None;
     }
-    let solved = crate::math::solve(original).0;
+    let solved = crate::math::finish(
+        original.to_owned(),
+        crate::math::Mode::Inline(true),
+        &mut serde_json::Map::new(),
+    );
     (solved != original).then_some(solved)
 }
 
