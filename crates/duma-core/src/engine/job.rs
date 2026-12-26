@@ -15,6 +15,7 @@ use super::ports::Ports;
 use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
+use crate::math;
 use crate::text;
 use crate::{backend, config, history};
 
@@ -437,17 +438,8 @@ impl<P: Ports> Job<P> {
         );
         let protected = super::protected::Protected::new(&source)?;
         if action == Action::SolveMath {
-            let output = if protected.text.contains('=') {
-                self.selection_math(&protected, &protected.text)?
-            } else {
-                let output = crate::math::solve_selection(&protected.text);
-                self.note_math(
-                    &protected.text,
-                    usize::from(output != protected.text),
-                    "whole_selection",
-                );
-                protected.restore(&output)?
-            };
+            let output =
+                protected.finish(&protected.text, math::Mode::Selection, &mut self.evidence)?;
             self.evidence.insert("selection".into(), json!(source));
             return self.ready_edit(focus, source, output).await;
         }
@@ -458,12 +450,23 @@ impl<P: Ports> Job<P> {
             .insert("input_equals".into(), json!(source.matches('=').count()));
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let cleaned = protected.corrected(&result?)?;
-        let output = if self.snapshot.settings.math_spell_check {
-            self.selection_math(&protected, &cleaned)?
-        } else {
-            protected.restore(&cleaned)?
-        };
+        let mut output = result?;
+        let solve = self.snapshot.settings.math_spell_check;
+        if let Err(reason) = text::spell_guard(&source, &output) {
+            self.evidence.insert("guard_rejected".into(), json!(reason));
+            // Discard the entire response. Only the original, unchanged equation
+            // can still be solved, and only when the writer enabled spelling math.
+            if !solve || !source.contains('=') || math::same_written_equations(&source, &output) {
+                self.evidence.insert(
+                    "math_status".into(),
+                    json!(if solve { "rejected" } else { "disabled" }),
+                );
+                bail!("Spell check may have changed the meaning. The selection is unchanged.");
+            }
+            output.clone_from(&source);
+        }
+        let cleaned = protected.corrected(&output)?;
+        let output = protected.finish(&cleaned, math::Mode::Inline(solve), &mut self.evidence)?;
         self.ready_edit(focus, source, output).await
     }
 
@@ -649,70 +652,12 @@ impl<P: Ports> Job<P> {
         Ok(spoken.to_owned())
     }
 
-    fn guard(&self, spoken: &str, output: &str) -> Result<(), String> {
-        if self.snapshot.settings.math_dictation && output.contains('=') {
-            // A spoken operator or parenthesis becomes punctuation, which the guard
-            // would otherwise count as dropped speech. Only adjust the guard's copy.
-            let symbols = output.replace(['+', '-', '*', '/', '%', '=', '(', ')'], " 0 ");
-            // Magnitude words fold into digits. Keep each independent number in
-            // a list so a missing sequence still counts as dropped content.
-            let source = spoken
-                .split_whitespace()
-                .filter(|word| {
-                    !matches!(
-                        word.to_ascii_lowercase().as_str(),
-                        "hundred" | "thousand" | "million" | "billion" | "trillion"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            return text::dictation_guard(&source, &symbols);
-        }
-        text::dictation_guard(spoken, output)
-    }
-
-    fn note_math(&mut self, input: &str, count: usize, preprocessing: &str) {
-        self.evidence.insert(
-            "solver".into(),
-            json!({"matched_ranges":count,
-        "equals":input.matches('=').count(),"preprocessing":preprocessing,
-        "reason":if count==0{"no_supported_unanswered_equation"}else{"solved"}}),
-        );
-    }
-
-    fn selection_math(
-        &mut self,
-        protected: &super::protected::Protected<'_>,
-        text: &str,
-    ) -> Result<String> {
-        let (solved, ranges) = protected.solve(text)?;
-        self.record_ranges(text, &ranges);
-        Ok(solved)
-    }
-
-    fn record_ranges(&mut self, text: &str, ranges: &[(usize, usize)]) {
-        self.note_math(
-            text,
-            ranges.len(),
-            if matches!(self.stage, Stage::Selection) {
-                "selection"
-            } else {
-                "after_cleanup"
-            },
-        );
-        if !ranges.is_empty() {
-            self.evidence.insert("math_ranges".into(), json!(ranges));
-        }
-    }
-
     fn finish_dictation(&mut self, text: String) -> String {
-        if self.snapshot.settings.math_dictation {
-            let (solved, ranges) = crate::math::solve(&text);
-            self.record_ranges(&text, &ranges);
-            solved
-        } else {
-            text
-        }
+        math::finish(
+            text,
+            math::Mode::Inline(self.snapshot.settings.math_dictation),
+            &mut self.evidence,
+        )
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
@@ -738,7 +683,7 @@ impl<P: Ports> Job<P> {
         };
         // The user already spoke. A failed or rejected polish still delivers their words.
         match polished {
-            Some(cleaned) => match self.guard(spoken, &cleaned) {
+            Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
                 Ok(()) => cleaned,
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
@@ -805,7 +750,7 @@ impl<P: Ports> Job<P> {
             // A manual retry should report failure rather than silently use local cleanup.
             let spoken = raw.trim();
             match self.polish("dictate", spoken, &focus, None).await {
-                Ok(output_text) => match self.guard(spoken, &output_text) {
+                Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
                     Ok(()) => Outcome::Retried { output_text },
                     Err(reason) => {
                         self.evidence.insert("guard_rejected".into(), json!(reason));
