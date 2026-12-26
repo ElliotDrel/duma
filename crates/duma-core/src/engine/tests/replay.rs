@@ -54,6 +54,16 @@ fn formatted_selection(inserted_override: Option<String>) {
 }
 
 #[test]
+fn a_longer_reversal_never_reaches_the_editor() {
+    let rig = editor();
+    rig.fake.world().live.text = "please approve the plan".into();
+    rig.fake.world().answer = "Please reject the plan now.".into();
+    rig.dictate();
+    check_editor(&rig, "Notes:\nPlease approve the plan", 1, CLIPBOARD);
+    assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
+}
+
+#[test]
 fn selection_preserves_list_layout() {
     formatted_selection(None);
 }
@@ -135,7 +145,7 @@ fn blocked_delivery_survives_restart_without_automatic_replay() {
     assert_eq!(items[0].text, "Hello, world!");
     check_editor(&rig, "", 0, "");
     // Paste last after restart currently needs a controlled cloud result.
-    rig.fake.world().newest = Some(Ok((id, items[0].text.clone())));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, "hello world", &items[0].text)));
     rig.pulse(PASTE_LAST, Instant::now());
     completed(&rig);
     assert_eq!(rig.runs()[1]["evidence"]["source_run_id"], json!(id));

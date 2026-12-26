@@ -27,6 +27,8 @@ In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys 
 
 Start another dictation as soon as you release. Dictations paste in order. You can also press **⌘⌥U** while holding **Fn** or speaking hands-free. Spell check can paste before you stop speaking. Dictation and both paste shortcuts follow the current cursor, even if you switch apps. For spell check and selection math, keep the original selection highlighted and unchanged. If the editor reports a selection but hides its text, Duma may briefly use Copy to prepare the edit. If Duma cannot read the selection, reselect the text and try again. No new result is ready. Only when Duma has prepared an edit and asks you to use **Paste last**, check the destination and use that shortcut to insert the result yourself. Both paste shortcuts leave the text on your clipboard. Automatic pastes restore your previous clipboard unless you copied something newer.
 
+If cleanup appears to change your meaning, Duma uses the transcript with basic capitalization or leaves a spell-check selection untouched. It checks for changes such as a missing “not,” a different amount or a new commitment. These checks can miss changes or reject a useful edit. Review important messages before sending.
+
 The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
 
 During dictation, Duma follows Mac output changes and mutes supported devices. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
