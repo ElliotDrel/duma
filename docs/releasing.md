@@ -1,57 +1,35 @@
 # Releasing Duma
 
-Elliot must explicitly approve the exact release commit before tagging, production deployment or publication. A different commit requires fresh approval. Ordinary changes without a version bump can produce a signed Mac test build in [CI](../.github/workflows/ci.yml).
+**Production remains on hold.** [#53](https://github.com/ElliotDrel/duma/issues/53) authorizes offline work only. No environment setup, credential access, hosted rehearsal, paid calls, production checks, tag, deploy, publication or public launch is authorized. The current live release and backend state are unverified. Supabase login was deferred.
 
-**Hold version changes.** The proposed [workflow](../.github/workflows/release.yml) can publish a changed, unpublished version on `main` without checking approval. Keep this pipeline out of production until [#53](https://github.com/ElliotDrel/duma/issues/53) enforces approval before any release side effect.
+## Prepare a version
 
-## Cut a release
+Run `scripts/release patch` (or `minor`, `major`, `X.Y.Z`) from a clean checkout. It branches from `origin/main`, updates the workspace version in `Cargo.toml`, `Cargo.lock` and `app/package.json`, and previews GitHub-generated notes before pushing a PR. Write PR titles for users. Merging, pushing tags and ordinary version edits cannot start [Release](../.github/workflows/release.yml). Private Mac packaging stays in [CI](../.github/workflows/ci.yml).
 
-```sh
-scripts/release patch     # or minor, major, or an exact X.Y.Z
-```
+## External setup required before use
 
-The script branches from `origin/main`, bumps the version in `Cargo.toml`, `Cargo.lock` and `app/package.json`, and opens a **Release vX.Y.Z** PR with a changelog preview. Opening or merging the PR does not grant approval. The proposed workflow runs these steps on a qualifying version change.
+After separate authorization, protect reviewed `main`, workflow changes and release tags against unauthorized writes. Disable administrator bypass. Restrict both environments to the branch `main` only, with `ElliotDrel` the sole required reviewer. Allow self-review if Elliot dispatches, or have another authorized maintainer dispatch. If the plan lacks protection, keep releases disabled.
 
-1. Runs the full CI suite on the merged commit.
-2. Creates a draft release with GitHub-generated notes from the PR titles since the last release.
-3. Builds both installers and uploads them to the draft. It signs the Mac app and the updater packages. The Windows installer lacks Windows code signing. The Mac app is checked for the Duma signing certificate and microphone entitlement.
-4. Deploys the backend: migrations first, then the `token` and `polish` functions. Unchanged ones are no-ops.
-5. Builds `latest.json` from the uploaded packages after verifying every signature and version, adds stable-named installers (`Duma-mac.dmg`, `Duma-windows-setup.exe`) and publishes.
-
-Installed copies check the feed at launch and every four hours and update once Duma has been idle for ten seconds. See the README's [Release](../README.md#release) section.
-
-PR titles become the changelog, so write them for users: "Paste into Google Docs without losing formatting", not "fix insert.rs".
-
-## Dry run
-
-Use a disposable backend for rehearsals. The current manual run connects to production Supabase and requires separate permission. Actions → Release → Run workflow on `main` never publishes. It runs the tests, builds both installers (kept as run artifacts for seven days), and runs `supabase db push --dry-run`. It creates no release.
-
-## Secrets
-
-| Secret | Used for |
+| Environment | Environment-only secrets |
 | --- | --- |
-| `TAURI_SIGNING_PRIVATE_KEY` | Signing update packages. The app embeds the public key. Back it up privately: losing it means installed copies can never update again. |
-| `DUMA_MAC_P12`, `DUMA_MAC_P12_PASSWORD` | The self-signed "Duma Mac Signing" identity. Keeping it constant preserves Keychain, microphone and Accessibility grants across versions. |
-| `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD` | Backend deploys, on every release. |
+| `signing` | `TAURI_SIGNING_PRIVATE_KEY` (unencrypted updater key), `RELEASE_MAC_P12`, `RELEASE_MAC_P12_PASSWORD` for the same pinned Duma Mac Signing identity used by private CI |
+| `production` | `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD` for the approved project |
 
-Only `main` and release runs see these. PR runs never do.
+Remove repository and organization fallbacks for these names. Keep a secure backup of the updater key. Private CI uses separate Mac secret names. Never expose release credentials to PRs. The preflight checks for fallbacks outside either environment, [reviewer rules](https://docs.github.com/en/rest/deployments/environments#get-an-environment) and custom branch policies. Verify exact branch patterns, bypass settings and credential scope administratively. Protect settings from changes during runs. The jobs check [run approvals](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run) by environment ID and reviewer. An automatically created environment, missing approval or unreadable metadata blocks the release.
 
-## Backend rules
+## Release after authorization
 
-- Migrations are forward-only and must keep working with the previous app version, since installed copies update over hours, not instantly. Add columns and tables; drop or rename only after a release that stops using them.
-- Functions deploy after migrations. A function may rely on a migration from the same release, never the reverse.
-- `supabase config push` (auth settings) and `supabase secrets set` stay manual, since they can overwrite live settings. See [supabase/README.md](../supabase/README.md).
+1. Review the exact full SHA at the tip of `main`. Dispatch **Release** on `main` with that SHA. Only a fresh run qualifies. CI must pass on Mac and Windows.
+2. Review the signing request. Both read-only builders use that SHA. The universal Mac app must pass certificate, entitlement and architecture checks. Both updater packages are signed. Windows has no Authenticode signature and SmartScreen may warn. The self-signed Mac app may need Open Anyway.
+3. Review the run, both seven-day artifacts and the commit link. Elliot's **production** approval covers tagging, draft creation, backend deployment and publication together. Signing approval alone grants none of these. Public launch remains a separate decision.
+4. The production job verifies both manifests, Minisign signatures and signed versions, then creates a fresh tag and draft. It checks uploaded bytes, tag and draft target before deploying migrations followed by `token` and `polish`, and checks again before publishing `latest.json`, `Duma-mac.dmg` and `Duma-windows-setup.exe` with the updater assets. Keep main and release refs stable throughout. GitHub and Supabase cannot commit atomically.
 
-## When something goes wrong
+## Rehearsal and recovery
 
-Check the affected commit and live state before recovery. Obtain explicit approval for destructive actions and any new production deployment.
+Run `python3 -B .github/test_release.py` from the root with Python 3.11+. The fake commands never contact production. There is no production dry run. Before rollout, separately authorize an isolated repository and disposable backend with test keys, synthetic users and stubbed provider calls. Adapt the hard-coded repository, project and updater endpoint there. Rehearse rejected approvals, a changed SHA, interrupted deployment and recovery. Verify two accounts cannot read each other's runs or traces, and confirm trace capture excludes credentials and audio. Test clean install, update during capture, failure recovery and Mac permission continuity under [#40](https://github.com/ElliotDrel/duma/issues/40).
 
-- **A build or upload failed:** rerun the failed jobs. The draft is reused and nothing was published.
-- **The backend deploy failed, or the build needs a fix:** nothing was published. Delete the draft, merge the fix (a new migration, never an edited one) and run `scripts/release patch`.
-- **A published release is bad:** never move or delete its tag. Fix on `main` and release a higher version. Installed copies pick it up within four hours. To restore the previous functions sooner, check out the previous tag and run `supabase functions deploy token polish --use-api`.
+Keep [backend changes](../supabase/README.md) additive and compatible with installed clients. Deploy functions after schema changes. Defer removals until older clients no longer need them. Auth configuration and secrets stay manual.
 
-## Not yet in place
-
-- **Apple Developer ID and notarization.** Without them a downloaded Mac app is blocked on first open until the user allows it in System Settings → Privacy & Security.
-- **Windows code signing.** SmartScreen warns on first run.
-- **A separate development backend.** Dev builds talk to the production backend, so a backend change can only be tried end to end after it's deployed.
+- Before any tag exists, restart with a fresh dispatch and approvals after checking state.
+- After a tag or draft exists, leave it intact. Inspect remote assets, migration history and deployed functions with authorization. Never retarget, overwrite or reuse a draft. Repair partial changes with a forward migration or compatible function fix, bump the patch version and seek fresh approval. Never reset production data.
+- After publication, ship a higher version. A production rollback requires its own approval. Verify the live feed and previous client compatibility before declaring recovery.
