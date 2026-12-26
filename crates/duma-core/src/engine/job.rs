@@ -65,6 +65,7 @@ enum Audio {
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
 pub(super) enum Ready {
+    Cancelled,
     Paste(String),
     Unchanged,
 }
@@ -113,7 +114,7 @@ impl<P: Ports> Job<P> {
         let ui = std::sync::Arc::clone(&self.snapshot.ui);
         let id = self.id;
         self.snapshot.ui = std::sync::Arc::new(move |event| {
-            if *current.borrow() == id {
+            if *current.borrow() == id || matches!(event, UiEvent::Formatting { .. }) {
                 ui(event);
             }
         });
@@ -177,7 +178,7 @@ impl<P: Ports> Job<P> {
             }
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
-            None => Ok(Outcome::Cancelled),
+            None | Some(Ok(Ready::Cancelled)) => Ok(Outcome::Cancelled),
         };
         let outcome = result.unwrap_or_else(|error| {
             if error.chain().len() > 1 {
@@ -315,6 +316,10 @@ impl<P: Ports> Job<P> {
                 if let Some(item) = &local {
                     text.clone_from(&item.text);
                 }
+                ensure!(
+                    raw || !text.contains(super::protected::PREFIX),
+                    "That result contains protected references. Use History on the original device."
+                );
                 if let Some(mut transcript) = run.transcript {
                     if let Some(item) = local {
                         transcript = item.original.unwrap_or(transcript);
@@ -431,14 +436,12 @@ impl<P: Ports> Job<P> {
                 "spell check"
             }
         );
+        let protected = super::protected::Protected::new(&source)?;
         if action == Action::SolveMath {
-            let output = math::finish(source.clone(), math::Mode::Selection, &mut self.evidence);
+            let output =
+                protected.finish(&protected.text, math::Mode::Selection, &mut self.evidence)?;
             self.evidence.insert("selection".into(), json!(source));
-            if output == source {
-                return Ok(Ready::Unchanged);
-            }
-            self.original = Some((focus, source));
-            return Ok(Ready::Paste(output));
+            return self.ready_edit(focus, source, output).await;
         }
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
@@ -462,10 +465,53 @@ impl<P: Ports> Job<P> {
             }
             output.clone_from(&source);
         }
-        let output = math::finish(output, math::Mode::Inline(solve), &mut self.evidence);
+        let cleaned = protected.corrected(&output)?;
+        let output = protected.finish(&cleaned, math::Mode::Inline(solve), &mut self.evidence)?;
+        self.ready_edit(focus, source, output).await
+    }
+
+    async fn ready_edit(
+        &mut self,
+        mut focus: Focus,
+        source: String,
+        output: String,
+    ) -> Result<Ready> {
         if output == source {
             return Ok(Ready::Unchanged);
         }
+        // AX and AppKit can block. The hotkey loop must still accept
+        // cancellation and a concurrent dictation during style projection.
+        let ports = self.ports.clone();
+        let settings = self.snapshot.settings.clone();
+        let (focus, source, output, ask) = tokio::task::spawn_blocking(move || {
+            let ask = if ports.preserves_format(&mut focus, &source, &output) {
+                false
+            } else {
+                let current = capture(&ports, &settings);
+                focus.replacement_block(&current, &source).is_none()
+                    && !settings.is_excluded(
+                        current.app.app_name.as_deref(),
+                        current.app.app_id.as_deref(),
+                    )
+            };
+            (focus, source, output, ask)
+        })
+        .await?;
+        if ask {
+            let allow = super::choice::ask(&self.snapshot.ui, self.id).await;
+            self.evidence.insert("plain_approved".into(), json!(allow));
+            if !allow {
+                return Ok(Ready::Cancelled);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let focus = {
+            let mut focus = focus;
+            if ask {
+                focus.allow_plain_replacement();
+            }
+            focus
+        };
         self.original = Some((focus, source));
         Ok(Ready::Paste(output))
     }
@@ -792,7 +838,13 @@ impl<P: Ports> Job<P> {
             }
         }
         self.mark("polish_sent");
-        let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        let mut body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        if mode == "spellcheck" {
+            let ranges = super::protected::ranges(text);
+            if !ranges.is_empty() {
+                body["literal_ranges"] = json!(ranges);
+            }
+        }
         self.mark("access_started");
         let result = self
             .snapshot

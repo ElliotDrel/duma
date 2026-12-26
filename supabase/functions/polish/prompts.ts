@@ -24,13 +24,20 @@ export function prompt(
   mode: "dictate" | "spellcheck",
   text: string,
   context: PromptContext,
+  masked = false,
 ) {
   if (mode === "spellcheck") {
+    let instructions = SPELL_CHECK_PROMPT;
+    if (masked) {
+      instructions +=
+        "\nKeep every supplied __DUMA_KEEP_n__ token exactly as written, once and in its original order. Never add tokens.";
+    }
+    if (context.math_mode === true) {
+      instructions +=
+        "\nPreserve all equations exactly, including blank answers. Never solve them.";
+    }
     return {
-      instructions: context.math_mode === true
-        ? SPELL_CHECK_PROMPT +
-          "\nPreserve all equations exactly, including blank answers. Never solve them."
-        : SPELL_CHECK_PROMPT,
+      instructions,
       input: `<text>\n${text}\n</text>`,
     };
   }

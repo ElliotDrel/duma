@@ -8,6 +8,8 @@ A signed-in user can read their own `runs`, which is what paste last needs.
 Production uses the [`openai_calls` migration](migrations/20261214020044_openai_calls.sql)
 with `polish` version 4 and `token` version 3. The optional `context.math_mode` flag
 asks polish to preserve unfinished equations for calculation on the desktop.
+Spell checks can include optional `literal_ranges`, ordered half-open UTF-16 offsets into the original plain selection. For valid ranges the function sends temporary markers to the model and restores each literal before writing the run result or answering the client. Invalid or reordered markers fail the request. The raw provider trace can contain markers. The run input and output remain readable by installed versions. Older servers ignore the extra field, so the desktop also checks the returned literals. No attributed editor data is part of this request.
+
 Traces start at deployment. Earlier runs
 retain their summaries. Signed-in users can read only their own traces.
 Pushing desktop changes to `main` does not deploy these functions.

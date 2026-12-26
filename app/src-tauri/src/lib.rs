@@ -519,9 +519,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Smoke {
         return Ok(());
     }
-    let interactive =
-        cfg!(target_os = "macos") && !std::env::args_os().any(|arg| arg == "--background");
-    if interactive
+    if interactive_launch(startup)
         || needs_mic
         || !status.signed_in
         || !status.accessibility_trusted
@@ -561,60 +559,92 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-/// Starts the desktop app or checks its startup path and exits.
-pub fn run() -> tauri::Result<()> {
+fn interactive_launch(startup: Startup) -> bool {
+    cfg!(target_os = "macos")
+        && startup == Startup::Normal
+        && !std::env::args_os().any(|arg| arg == "--background")
+}
+
+fn startup_mode(channel: Channel) -> std::io::Result<(Startup, Option<std::fs::File>)> {
     let startup = if std::env::args_os().any(|arg| arg == "--startup-smoke") {
         Startup::Smoke
     } else {
         Startup::Normal
     };
+    if startup == Startup::Smoke
+        && std::env::var_os("DUMA_DATA_DIR").is_none_or(|dir| dir.is_empty())
+    {
+        return Err(std::io::Error::other(
+            "Set DUMA_DATA_DIR to a disposable folder for smoke tests.",
+        ));
+    }
+    let instance = (channel == Channel::Dev || startup == Startup::Smoke)
+        .then(Paths::lock_dev_instance)
+        .transpose()?;
+    Ok((startup, instance))
+}
+
+fn start_app(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
+    let result = setup(app, startup);
+    if startup == Startup::Normal {
+        return result;
+    }
+    // Close WebView2 controllers before the process unloads their native windows.
+    #[cfg(windows)]
+    for window in app.webview_windows().into_values() {
+        window.as_ref().close()?;
+    }
+    match result {
+        Ok(()) => {
+            println!("Duma startup smoke passed (engine, overlay, main window)");
+            app.handle().exit(0);
+        }
+        Err(error) => {
+            eprintln!("Duma startup smoke failed: {error}");
+            app.handle().exit(1);
+        }
+    }
+    Ok(())
+}
+
+/// Starts the desktop app or checks its startup path and exits.
+pub fn run() -> tauri::Result<()> {
+    let channel = Channel::current();
+    let (startup, _instance) = startup_mode(channel)?;
     let mut context = tauri::generate_context!();
+    if channel == Channel::Dev {
+        context.set_default_window_icon(Some(tauri::include_image!("icons/dev.png")));
+    }
     // Set the identity before Tauri creates webview profiles or initializes plugins.
     let config = context.config_mut();
-    config.identifier = Channel::current().identifier(&config.identifier);
+    let identity = if startup == Startup::Smoke {
+        Channel::Dev
+    } else {
+        channel
+    };
+    config.identifier = identity.identifier(&config.identifier);
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
-    if startup == Startup::Normal {
+    if startup == Startup::Normal && channel == Channel::Prod {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|arg| arg == "--background") {
                 show_main(app);
             }
         }));
-        if Channel::current() == Channel::Prod {
-            let login = tauri_plugin_autostart::Builder::new();
-            #[cfg(target_os = "macos")]
-            let login = login.arg("--background");
-            builder = builder.plugin(login.build());
-        }
+        let login = tauri_plugin_autostart::Builder::new();
+        #[cfg(target_os = "macos")]
+        let login = login.arg("--background");
+        builder = builder.plugin(login.build());
     }
     #[cfg(target_os = "macos")]
-    let builder = builder.plugin(tauri_nspanel::init());
+    let builder = builder
+        .activate_ignoring_other_apps(interactive_launch(startup))
+        .plugin(tauri_nspanel::init());
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
-        .setup(move |app| {
-            let result = setup(app, startup);
-            if startup == Startup::Normal {
-                return result;
-            }
-            // Close WebView2 controllers before the process unloads their native windows.
-            #[cfg(windows)]
-            for window in app.webview_windows().into_values() {
-                window.as_ref().close()?;
-            }
-            match result {
-                Ok(()) => {
-                    println!("Duma startup smoke passed (engine, overlay, main window)");
-                    app.handle().exit(0);
-                }
-                Err(error) => {
-                    eprintln!("Duma startup smoke failed: {error}");
-                    app.handle().exit(1);
-                }
-            }
-            Ok(())
-        })
+        .setup(move |app| start_app(app, startup))
         .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![
             status,
@@ -628,6 +658,7 @@ pub fn run() -> tauri::Result<()> {
             open_attachment,
             feedback_pending,
             overlay::feedback_editor,
+            overlay::formatting_choice,
             missing_spell_inputs,
             recording_audio,
             retry_recording,
@@ -641,19 +672,29 @@ pub fn run() -> tauri::Result<()> {
             set_shortcut_mode,
             cancel_active,
         ])
-        .build(context)?
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { ref api, .. } = event
-                && finish_feedback(app)
-            {
-                api.prevent_exit();
+        .build(context)?;
+    // Tao activates the app before setup, so apply the smoke policy before run.
+    #[cfg(target_os = "macos")]
+    let mut app = app;
+    #[cfg(target_os = "macos")]
+    if startup == Startup::Smoke {
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    app.run(move |app, event| {
+        if let tauri::RunEvent::ExitRequested { ref api, .. } = event
+            && finish_feedback(app)
+        {
+            api.prevent_exit();
+        }
+        #[cfg(target_os = "macos")]
+        match event {
+            tauri::RunEvent::Ready if channel == Channel::Dev && startup == Startup::Normal => {
+                duma_core::platform::set_dock_icon(include_bytes!("../icons/dev.png"));
             }
-            #[cfg(target_os = "macos")]
-            match event {
-                tauri::RunEvent::Reopen { .. } => show_main(app),
-                tauri::RunEvent::Exit => duma_core::platform::globe::release(),
-                _ => {}
-            }
-        });
+            tauri::RunEvent::Reopen { .. } => show_main(app),
+            tauri::RunEvent::Exit => duma_core::platform::globe::release(),
+            _ => {}
+        }
+    });
     Ok(())
 }

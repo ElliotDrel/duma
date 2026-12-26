@@ -27,6 +27,8 @@ impl Focus {
     pub(crate) fn check_replacement(&self, source: &str) -> Result<()> {
         let field = self.field.as_ref().context("missing_original_field")?;
         ensure!(field.is_focused()?, "field_changed");
+        #[cfg(target_os = "macos")]
+        self.verify_formatting()?;
         let current = field.read()?;
         if let Some(reason) = self.state.replacement_block(&current, source) {
             anyhow::bail!(reason);

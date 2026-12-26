@@ -94,8 +94,20 @@ pub(super) fn read(
             Err(error) => ("copy_failed", Err(error.context(unreadable))),
         }
     };
+    let placeholder = state
+        .selected_text
+        .as_ref()
+        .is_some_and(|s| s.trim().is_empty() && !s.is_empty());
+    #[cfg(target_os = "macos")]
+    let focus = {
+        let mut focus = focus;
+        if source.is_ok() {
+            focus.capture_formatting();
+        }
+        focus
+    };
     let trace = json!({"method":method,"status":status,"copy":copy,
-        "placeholder":state.selected_text.as_ref().is_some_and(|s|s.trim().is_empty()&&!s.is_empty()),
+        "placeholder":placeholder,
         "length_utf16":source.as_deref().ok().map(duma_platform::utf16_len),
         "elapsed_ms":started.elapsed().as_millis()});
     Capture {
