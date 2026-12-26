@@ -406,33 +406,50 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn cancelled_dictation_keeps_partial_text_copy_only_on_both_devices() -> Result<()> {
+    check_polish_after_sync(
+        "cancelled",
+        json!({"text":"partial","error":"LOCAL_ONLY"}),
+        json!({"text":"complete"}),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn interrupted_polish_requires_a_verified_checkpoint_on_both_devices() -> Result<()> {
+    check_polish_after_sync(
+        "interrupted",
+        json!({"text":"partial"}),
+        json!({"text":"complete", "complete":true}),
+    )
+    .await
+}
+
+async fn check_polish_after_sync(status: &str, copy_only: Value, retryable: Value) -> Result<()> {
     let owner = Uuid::now_v7();
     let a = tempfile::tempdir()?;
     let b = tempfile::tempdir()?;
     let writer = profile(&a, owner);
     let reader = profile(&b, owner);
     let service = Service::default();
-    let legacy = Uuid::now_v7();
-    let verified = Uuid::now_v7();
-    for (id, transcript) in [
-        (legacy, json!({"text":"partial"})),
-        (verified, json!({"text":"complete", "complete":true})),
-    ] {
+    let partial = Uuid::now_v7();
+    let finished = Uuid::now_v7();
+    for (id, transcript) in [(partial, copy_only), (finished, retryable)] {
         let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
-            "run":{"action":"dictate","outcome":{"status":"interrupted"}},
+            "run":{"action":"dictate","outcome":{"status":status}},
             "evidence":{"transcript":transcript}});
         crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
     }
     exchange(&writer, owner, &login(owner), &service).await?;
     exchange(&reader, owner, &login(owner), &service).await?;
     for device in [&writer, &reader] {
-        let item = history::require_run(device, legacy)?;
+        let item = history::require_run(device, partial)?;
         assert_eq!(item.original.as_deref(), Some("partial"));
         assert_eq!(item.text_retry, None);
-        let item = history::require_run(device, verified)?;
+        let item = history::require_run(device, finished)?;
         assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
         assert!(!item.has_audio);
+        assert!(!item.eligible());
     }
     Ok(())
 }
