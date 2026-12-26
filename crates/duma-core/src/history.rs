@@ -251,6 +251,7 @@ fn failure_message(action: &str, outcome: &str, result: &Value) -> Option<String
         match result["stage"].as_str() {
             Some("microphone") => crate::engine::microphone_message(error).to_owned(),
             Some("delivery") => "Duma couldn’t insert the text.".into(),
+            Some("polish") if error.is_empty() => "AI polish failed.".into(),
             _ if error.is_empty() && action == "spell_check" => "Spell check failed.".into(),
             _ if error.is_empty() => "Transcription failed.".into(),
             _ => error.to_owned(),

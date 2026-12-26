@@ -408,7 +408,12 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
         });
         receive(&p, &[], &rows, Page::Complete)?;
         let reopened = profile(&dir, owner);
-        assert!(!history::require_run(&reopened, id)?.eligible());
+        let item = history::require_run(&reopened, id)?;
+        assert!(!item.eligible());
+        if status == "failed" && stage == "polish" {
+            assert_eq!(item.failure.as_deref(), Some("AI polish failed."));
+            assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        }
         if status == "failed" && stage == "delivery" {
             let original = tempfile::tempdir()?;
             let device = profile(&original, owner);

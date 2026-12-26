@@ -898,7 +898,7 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Polish;
         self.working("Cleaning up");
         let output = self
-            .clean(&spoken, &focus, before_cursor.as_deref(), Polish::Live)
+            .clean_live(&spoken, &focus, before_cursor.as_deref())
             .await;
         Ok(Ready::Paste(output))
     }
@@ -1035,14 +1035,13 @@ impl<P: Ports> Job<P> {
         (background, permit)
     }
 
-    async fn clean(
+    async fn clean_live(
         &mut self,
         spoken: &str,
         focus: &Focus,
         before_cursor: Option<&str>,
-        kind: Polish,
     ) -> String {
-        let _permit = self.polish_slot(kind).await;
+        let _permit = self.polish_slot(Polish::Live).await;
         // Match the live transcript's three-second completion budget. Waiting
         // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
@@ -1124,11 +1123,10 @@ impl<P: Ports> Job<P> {
             let outcome = if let Some(samples) = samples {
                 self.retry_audio(&focus, &samples).await
             } else {
-                self.retry_polish(
-                    &focus,
-                    item.original.context("No original transcript available.")?,
-                )
-                .await
+                let raw = item.original.context("No original transcript available.")?;
+                self.evidence
+                    .insert("transcript".into(), json!({"text": raw}));
+                self.retry_polish(&focus, raw.trim()).await
             };
             let outcome = match outcome {
                 Outcome::Retried { output_text } => {
@@ -1180,11 +1178,8 @@ impl<P: Ports> Job<P> {
         )
     }
 
-    async fn retry_polish(&mut self, focus: &Focus, raw: String) -> Outcome {
-        self.evidence
-            .insert("transcript".into(), json!({"text": raw}));
-        // A manual retry should report failure rather than silently use local cleanup.
-        let spoken = raw.trim();
+    // Both retry modes keep their original transcript and report polish failures.
+    async fn retry_polish(&mut self, focus: &Focus, spoken: &str) -> Outcome {
         let _permit = self.polish_slot(Polish::Background).await;
         match self.polish("dictate", spoken, focus, None).await {
             Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
@@ -1214,9 +1209,7 @@ impl<P: Ports> Job<P> {
         }
         drop(tx);
         match self.transcript(&mut live).await {
-            Ok(spoken) => Outcome::Retried {
-                output_text: self.clean(&spoken, focus, None, Polish::Background).await,
-            },
+            Ok(spoken) => self.retry_polish(focus, &spoken).await,
             Err(error) => Outcome::Failed {
                 stage: Stage::Transcription,
                 error: error.to_string(),
