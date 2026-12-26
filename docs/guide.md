@@ -6,7 +6,7 @@ Open-source voice typing for Mac and Windows. Hold a key, speak, release: polish
 
 Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. It saves recordings on this computer by default, including cancelled dictations. Turn off **Keep the audio of every dictation** under **Settings → Preferences** to stop. Duma’s backend receives the transcript or spell-check selection and calls OpenAI. Both send the app name. Dictation can also send the window title and text before the cursor when available. Duma omits both for excluded apps and known secure fields. The backend saves each request and result, and OpenAI stores the response. See [text storage](../supabase/README.md#text-storage).
 
-**Paste last** recovers the latest result. Duma checks local History to block cancelled and interrupted dictations. Another computer can still receive a server result before it learns about a cancellation. Offline it can recover eligible local results and your saved choices after restart. See the [architecture](architecture.md) for failure cases.
+**Paste last** recovers the latest result. Duma checks local History to block cancelled and interrupted dictations. The other computer can recover a result after the originating device uploads its final status. A model response alone cannot authorize recovery. Offline it can recover eligible local results and your saved choices after restart. See the [architecture](architecture.md) for failure cases.
 
 ## Install
 
@@ -35,6 +35,16 @@ While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show
 
 Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
+## Personal dictionary
+
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and syncs with this account. If two computers create conflicting shortcuts while offline, Duma keeps both spellings as hints and pauses conflicting replacements. Edit or remove the conflict to restore the remaining rule. If Duma cannot read it at sign-in, you can still write without dictionary hints or shortcuts.
+
+- **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. Recognition can vary.
+- **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Matching ignores case and skips links, code spans and equation tokens. For overlapping shortcuts, the longest match wins. A shortcut still works if cleanup times out. Duma keeps expansion rules out of model hints.
+- **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Editing a learned entry keeps the original spelling visible. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
+
+Open **Versions** in History to undo the dictionary step without another model request. Editing your dictionary later leaves earlier versions unchanged. Standalone selection math skips the dictionary.
+
 ## History and recovery
 
 **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.
@@ -53,13 +63,19 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 - **Retry spell check** checks the saved selection again. Duma leaves the current field alone.
 - **Retry from audio** transcribes and polishes the original recording on this device. Only this option sends the recording.
 
-Each retry uses paid AI and current settings, including the matching Math Mode switch. It saves a separate History entry without pasting or changing your preference. After a failed or cancelled original, copy the new text instead. Duma never retries automatically when you reconnect. If only insertion failed, copy the prepared result for free.
+Each retry uses paid AI, your current dictionary and the matching Math Mode setting. It saves a separate History entry without pasting or changing your preference. After a failed or cancelled original, copy the new text instead. Duma never retries automatically when you reconnect. If only insertion failed, copy the prepared result for free.
 
 Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
 
-**Use this version** saves the choice on this computer for History and Paste last. Copying or closing the preview leaves the choice alone. A retry stays separate until you choose it for its source. The original delivery, feedback and document stay unchanged. This takes no model call. Paste last raw dictation always uses the original transcript and skips spelling corrections.
+**Use this version** saves the choice locally for History and Paste last and queues it for the other computers on your account. Copying or closing the preview leaves the choice alone. A retry stays separate until you choose it for its source. The original delivery, feedback and document stay unchanged. This takes no model call. Paste last raw dictation always uses the original transcript and skips spelling corrections.
 
-Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
+Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** submits your note and its attachments. Duma backs up a draft locally every 15 seconds and on leaving the editor. The encoded feedback payload (note, rating, attachment metadata and chosen version) has a 1 MiB limit, separate from file contents. If it exceeds that limit, reduce the payload or keep it on this device. Choose **Keep local** to leave without submitting. Resume from History. If submission fails, **Discard** removes the local draft and keeps your previous rating. Older notes stay local until you choose **Done**. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
+
+### Sync across computers
+
+Open History to check for new results. Duma queues completed writing, failures, retries, version choices, ratings and both Math mode preferences under the account that created them. Sync runs in the background. Until sync finishes, another device may show an older result. Duma skips individual records it cannot read so other changes still arrive. A prepared result that failed to paste can be recovered on its original computer outside password fields. Repeated sync failures show a warning on all pages. Duma retries on its own, including after restarting. Offline, local results remain available.
+
+Only submitted notes and supported attachments travel with feedback. Duma checks PNG screenshots and UTF-8 text or Markdown files, up to 8 MiB combined per submission. Unsupported files and files beyond this limit stay on the computer where you attached them. Drafts, recordings, microphone choices and shortcut overrides stay local. Sync never calls a model or pastes a result.
 
 Signing out stops pending actions and hides your History, recordings, saved feedback and attachments in Duma. Sign back in with the same account on this computer to recover them. Your microphone, shortcuts, recording preference and excluded apps stay with the device. Duma removes the local credential first. It also requests server logout when it has an access token. Closing Duma or losing the connection may leave that server session active. Anyone with access to your computer account can still read local files directly.
 
@@ -75,7 +91,7 @@ The clock in History shows when Duma sent Paste and, where the app exposes the e
 
 On Mac, select text and press **⌘⌥M** by default to solve unfinished equations locally, even when signed out. **Solve math selection** leaves spelling and surrounding text alone. It spaces multiplication signs in equations it solves. For example, `teh total is 3*4=` becomes `teh total is 3 * 4=12`. If nothing can be solved, Duma skips the paste. Upgrades keep custom bindings. Rebind it in **Settings → Shortcuts** if you use that shortcut in Wispr Flow or for Minimize All Windows.
 
-Under **Settings → Preferences**, enable **Math mode for voice typing** or **Math mode for spell check** independently. Both start off. The usual AI cleanup runs first. Voice typing asks for spoken equations as symbols. Duma calculates locally as the last step, leaving raw transcripts intact. History highlights Math Mode answers in purple and keeps the solved result locally. The cloud saves the AI output before calculation, so **Paste last** on another device may return the unfinished equation.
+Under **Settings → Preferences**, enable **Math mode for voice typing** or **Math mode for spell check** independently. Both start off. The usual AI cleanup runs first. Voice typing asks for spoken equations as symbols. Duma calculates locally as the last step, leaving raw transcripts intact. History highlights Math Mode answers in purple and keeps the solved result locally. After the originating computer syncs, **Paste last** recovers the exact calculated result or your saved choice on another device.
 
 Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End arithmetic with `=` in prose, voice typing and spell check. Only **Solve math selection** can infer it when the whole selection is a calculation, for example `52,000 + 46,000` becomes `52,000 + 46,000 = 98,000`. Separate equations with prose, a semicolon or a new line. A single linear unknown can be a letter or a short uppercase name, as in `3250=1400+(CS+1140) -> CS=710`. Use explicit multiplication. Duma mirrors thousands separators, includes simplified fractions for non-integer division, rounds to five decimal places and marks repeating decimals with `...`.
 

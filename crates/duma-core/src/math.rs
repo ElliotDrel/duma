@@ -12,6 +12,18 @@ static SPAN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("math span")
 });
 
+// Versions may differ in unrelated prose, punctuation or digits. Only
+// equation spans are dependencies of the saved Math step.
+pub(crate) fn same_equations(first: &str, second: &str) -> bool {
+    fn equations(text: &str) -> impl Iterator<Item = String> + '_ {
+        SPAN.find_iter(text)
+            .map(|m| m.as_str())
+            .filter(|span| span.contains('='))
+            .map(|span| span.split_whitespace().collect())
+    }
+    equations(first).eq(equations(second))
+}
+
 /// Only an explicit selection gives us permission to infer a missing equals sign.
 /// Parse the entire selection so prose, phone numbers and dates stay untouched.
 pub(crate) fn solve_selection(text: &str) -> String {

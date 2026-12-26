@@ -5,7 +5,7 @@
   --muted: #65646e;
   --line: #e6e5ea;
   --accent: #ae421b;
-  --accent-ink: #fff;
+  --accent-ink: var(--bg);
   font-family: -apple-system, system-ui, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--ink);
@@ -202,3 +202,22 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .versions > small { display: block; margin-top: 8px; }
 .versions .row button { font-size: 13px; background: var(--bg); }
 .versions .row button:enabled { color: var(--accent); border-color: currentColor; }
+
+.dictionary p { color: var(--muted); line-height: 1.5; }
+.dictionary form { margin: 18px 0 24px; gap: 15px; padding: 16px; }
+.dictionary .modes { display: flex; flex-wrap: wrap; gap: 6px; }
+.dictionary .modes button { font-size: 13px; border-color: transparent; background: none; }
+.dictionary .modes [aria-pressed=true] { color: var(--accent); border-color: var(--line); background: var(--bg); }
+.dictionary .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px; }
+.dictionary label { font-size: 13px; }
+.dictionary label input { display: block; width: 100%; margin-top: 6px; font-size: 14px; }
+.dictionary .row { flex-wrap: wrap; }
+.dictionary form small { flex: 1 1 165px; }
+.dictionary .primary { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); min-width: 75px; }
+.dictionary h2 { margin: 0; }
+.dictionary .entry { border-top: 1px solid var(--line); padding: 13px 0; }
+.dictionary .entry:first-of-type, .dictionary fieldset > .row:first-of-type { margin-bottom: 14px; }
+.dictionary .entry > div { flex: 1 1 120px; overflow-wrap: anywhere; }
+.dictionary .entry strong { font-weight: 600; }
+.dictionary .entry small { margin-top: 3px; }
+.dictionary .entry button { font-size: 13px; }

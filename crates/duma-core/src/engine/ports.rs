@@ -14,6 +14,7 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> impl Future<Output = Transcript> + Send;
@@ -95,10 +96,11 @@ impl Ports for Native {
     async fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> Transcript {
-        let connection = match Connection::open(secret).await {
+        let connection = match Connection::open(secret, keywords).await {
             Ok(connection) => connection,
             Err(record) => return record,
         };

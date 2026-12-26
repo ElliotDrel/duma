@@ -21,7 +21,10 @@ const orphans = new Map<string, Rating>();
 
 // One listener for the whole History list. A save in the other window can
 // update a displayed rating, but must never replace a note being written.
-const receive = new Map<string, (feedback: Rating) => void>();
+const receive = new Map<string, (feedback: Rating | null, discarded?: boolean) => void>();
+void listen<{ epoch: string; id: string; feedback: Rating | null }>("duma://draft-discarded", ({ payload }) => {
+  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback, true);
+});
 void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-saved", ({ payload }) => {
   if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback);
 });
@@ -29,11 +32,12 @@ void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-sa
 type Props = {
   id: string;
   initial: Rating | null;
+  backupNote?: Rating | null;
   compact?: boolean;
   onEditing?: (editing: boolean) => void;
 };
 
-export function Feedback({ id, initial, compact = false, onEditing }: Props) {
+export function Feedback({ id, initial, backupNote, compact = false, onEditing }: Props) {
   const orphan = orphans.get(id);
   const [rating, setRating] = useState(orphan ?? initial);
   const [editing, setEditing] = useState(!!orphan);
@@ -42,8 +46,11 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
   const [fileError, setFileError] = useState("");
   const [attaching, setAttaching] = useState(false);
   const draft = useRef(orphan ?? initial);
+  const local = useRef(backupNote);
   const mounted = useRef(false);
   const saved = useRef(initial);
+  const committed = useRef(initial);
+  const submitted = useRef(false);
   const queued = useRef<Rating | null>(null);
   const writes = useRef<Promise<void> | null>(null);
   const chooser = useRef<HTMLInputElement>(null);
@@ -59,34 +66,45 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     guard(id, true);
   }
 
-  function save() {
+  function save(purpose: "draft" | "rating" | "submit" = "draft") {
     const next = draft.current;
-    if (!next || next === saved.current || next === queued.current) return writes.current;
+    const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
+    if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
+    if (purpose === "submit") submitted.current = false;
     queued.current = next;
     setStatus("Saving…");
     // Invoke immediately on a thumb click. Serialize only overlapping writes.
-    const write = () => api.feedback(id, next);
+    const write = () => api.feedback(id, next, purpose);
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
       if (ok) {
+        if (purpose === "submit") {
+          local.current = null;
+          committed.current = next;
+          submitted.current = true;
+        }
+        if (purpose === "rating") committed.current = { note: "", ...committed.current, helpful: next.helpful };
+        if (backedUp) local.current = next;
         saved.current = next;
         orphans.delete(id);
       }
-      if (queued.current !== next) return;
+      if (queued.current !== next || writes.current !== active) return;
       queued.current = null;
       writes.current = null;
       if (draft.current !== next) return;
-      if (ok && !uploading.current) guard(id, false);
-      setStatus(ok ? "Saved" : "Save failed");
+      if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
+      setStatus(ok ? (backedUp ? "Draft saved locally" : "Saved") : "Save failed");
     };
-    writes.current = request.then(() => finish(true), () => finish(false));
+    const active = request.then(() => finish(true), () => finish(false));
+    writes.current = active;
     return writes.current;
   }
 
   function edit(helpful: boolean) {
+    if (!editing && local.current) change({ ...local.current, helpful: rating?.helpful ?? helpful });
     if (draft.current?.helpful !== helpful) {
       change({ note: "", ...draft.current, helpful });
-      void save();
+      void save("rating");
     }
     setEditing(true);
     onEditing?.(true);
@@ -96,9 +114,22 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
 
   async function done() {
     if (uploading.current) return;
-    await save();
-    if (saved.current !== draft.current) return;
+    await save("submit");
+    if (!submitted.current || saved.current !== draft.current || queued.current) return;
     close();
+  }
+
+  async function discard() {
+    const current = draft.current;
+    if (!current || uploading.current) return;
+    await writes.current;
+    try {
+      await api.feedback(id, current, "discard", local.current ?? null);
+      if (draft.current !== current) return;
+      local.current = null;
+      saved.current = committed.current;
+      close();
+    } catch { setStatus("Save failed"); }
   }
 
   function close() {
@@ -118,7 +149,7 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     if (pending.has(id)) {
       setPrompt(true);
       void save();
-    } else if (compact) void done();
+    } else if (compact) close();
   });
   const backup = useEffectEvent(() => { void save(); });
 
@@ -148,9 +179,28 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
   }, [id]);
 
   useEffect(() => {
-    receive.set(id, next => {
+    if (editing || pending.has(id) || !initial) return;
+    draft.current = committed.current = saved.current = initial;
+    setRating(initial);
+  }, [initial]);
+
+  useEffect(() => {
+    receive.set(id, (next, discarded) => {
+      if (discarded) {
+        const previous = local.current;
+        const matchesBackup = previous && draft.current && previous.helpful === draft.current.helpful &&
+          previous.note === draft.current.note && previous.attachments === draft.current.attachments;
+        const untouched = !writes.current && !uploading.current && (draft.current === saved.current || matchesBackup);
+        local.current = null;
+        committed.current = next;
+        if (untouched) {
+          saved.current = next;
+          close();
+          return;
+        }
+      }
       if (pending.has(id)) return;
-      draft.current = saved.current = next;
+      draft.current = committed.current = saved.current = next;
       setRating(next);
     });
     return () => { receive.delete(id); };
@@ -208,14 +258,14 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     uploading.current = false;
     setAttaching(false);
     if (!mounted.current) return release();
-    guard(id, draft.current !== saved.current);
+    guard(id, pending.has(id) || draft.current !== saved.current);
     textarea.current?.focus();
   }
 
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">
       {rating && !editing && !compact && <button onClick={() => edit(rating.helpful)}>
-        {rating.note || rating.attachments?.length ? "Edit note" : "Add note"}
+        {local.current ? "Resume draft" : rating.note || rating.attachments?.length ? "Edit note" : "Add note"}
       </button>}
       {[true, false].map(helpful => {
         const label = helpful ? "Helpful" : "Needs work";
@@ -243,7 +293,8 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
           }
         }}
         onKeyDown={event => {
-          if (event.key === "Escape" || (event.key === "Enter" && (keyboard.mac ? event.metaKey : event.ctrlKey))) {
+          if (event.key === "Escape") { event.preventDefault(); leave(); return; }
+          if (event.key === "Enter" && (keyboard.mac ? event.metaKey : event.ctrlKey)) {
             event.preventDefault();
             void done();
           }
@@ -277,8 +328,9 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
       {prompt && <div className="feedback-prompt" role="alertdialog" aria-label="Finish feedback?">
         <strong>{status === "Save failed" ? "Couldn’t save feedback" : "Finish feedback?"}</strong>
         <div className="feedback-actions">
-          {status === "Save failed" && <button onClick={close}>Discard</button>}
+          {status === "Save failed" && <button onClick={discard}>Discard</button>}
           <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
+          <button onClick={async () => { await save(); if (saved.current === draft.current) close(); }}>Keep local</button>
           <button onClick={done} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
         </div>
       </div>}
