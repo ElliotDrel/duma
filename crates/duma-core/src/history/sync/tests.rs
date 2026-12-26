@@ -883,20 +883,22 @@ async fn missing_file_and_nul_stay_local_until_repaired_without_blocking_feedbac
     let missing = local(&paths)?;
     let nul = local(&paths)?;
     let mut note = Feedback {
+        version: Some(1),
         helpful: true,
         note: r"literal \u0000".into(),
         attachments: vec![],
     };
-    history::submit_feedback(&paths, good, &note, history::Submission::Note)?;
+    history::submit_feedback(&paths, good, &note, history::Submission::Note, None)?;
     note.note = "LOCAL_ONLY\0".into();
-    history::submit_feedback(&paths, nul, &note, history::Submission::Note)?;
-    let file = history::attach(&paths, missing, "note.txt", b"saved")?;
+    history::submit_feedback(&paths, nul, &note, history::Submission::Note, None)?;
+    let original = note.clone();
+    let file = history::attach(&paths, missing, note.version, "note.txt", b"saved")?;
     note.note = "With file".into();
     note.attachments.push(Attachment {
         id: file,
         name: "note.txt".into(),
     });
-    history::submit_feedback(&paths, missing, &note, history::Submission::Note)?;
+    history::submit_feedback(&paths, missing, &note, history::Submission::Note, None)?;
     let path = history::attachment(&paths, missing, file)?;
     fs::remove_file(&path)?;
 
@@ -922,7 +924,13 @@ async fn missing_file_and_nul_stay_local_until_repaired_without_blocking_feedbac
     fs::write(path, b"saved")?;
     note.attachments.clear();
     note.note = "repaired".into();
-    history::submit_feedback(&paths, nul, &note, history::Submission::Note)?;
+    history::submit_feedback(
+        &paths,
+        nul,
+        &note,
+        history::Submission::Note,
+        Some(&original),
+    )?;
     exchange(&paths, owner, &login(owner), &service).await?;
     assert!(pending(&paths)?.1.is_empty());
     assert_eq!(service.0.lock().unwrap().rows.len(), 6);
