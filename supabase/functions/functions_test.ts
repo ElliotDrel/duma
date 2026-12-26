@@ -1,41 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { exportJWK, generateKeyPair, SignJWT } from "npm:jose@6.2.0";
 import { endpoint } from "./_shared/api.ts";
 import { token } from "./token/handler.ts";
 import { polish } from "./polish/handler.ts";
 import { prompt } from "./polish/prompts.ts";
 
 const user = {
-  sub: "60000000-1111-4000-a000-000000000000",
+  id: "60000000-1111-4000-a000-000000000000",
   role: "authenticated",
-  is_anonymous: false,
 };
-const signer = await generateKeyPair("ES256");
-const rotated = await generateKeyPair("ES256");
-async function publicKeys(kid: string, pair: typeof signer) {
-  const jwk = await exportJWK(pair.publicKey);
-  return { keys: [{ ...jwk, kid, alg: "ES256", use: "sig" }] };
-}
-async function login(
-  { claims = {}, kid = "current", key = signer, ...options }: {
-    claims?: Record<string, unknown>;
-    kid?: string;
-    key?: typeof signer;
-    issuer?: string;
-    audience?: string;
-    expires?: string;
-  } = {},
-) {
-  const token = await new SignJWT({ ...user, ...claims })
-    .setProtectedHeader({ alg: "ES256", kid })
-    .setIssuer(options.issuer ?? "https://project.invalid/auth/v1")
-    .setAudience(options.audience ?? "authenticated")
-    .setExpirationTime(options.expires ?? "1h")
-    .sign(key.privateKey);
-  return `Bearer ${token}`;
-}
-const signedIn = await login();
 const run = {
   run_id: "01945df2-4021-7ee1-8d00-71db772820cc",
   mode: "dictate",
@@ -49,8 +22,8 @@ const run = {
 };
 const env: Record<string, string> = {
   SUPABASE_URL: "https://project.invalid",
+  SUPABASE_PUBLISHABLE_KEYS: JSON.stringify({ default: "fake-public" }),
   SUPABASE_SECRET_KEYS: JSON.stringify({ default: "fake-service" }),
-  SUPABASE_JWKS: JSON.stringify(await publicKeys("current", signer)),
   OPENAI_API_KEY: "fake-openai",
 };
 const success = {
@@ -79,14 +52,14 @@ async function invoke(action: typeof token | typeof polish, options: {
   body?: unknown;
   method?: string;
   auth?: string;
-  published?: Reply;
+  userResponse?: Reply;
   ai?: Reply;
   begin?: Reply;
   finish?: Reply;
+  onResponse?: () => void;
 } = {}) {
-  const calls: Call[] = [];
   const deferred: Promise<unknown>[] = [];
-  let saves = 0;
+  const calls: Call[] = [];
   const original = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const url = String(input);
@@ -96,21 +69,18 @@ async function invoke(action: typeof token | typeof polish, options: {
       headers: new Headers(init?.headers),
       body: init?.body ? JSON.parse(String(init.body)) : null,
     });
-    if (url.endsWith("/auth/v1/.well-known/jwks.json")) {
-      return Promise.resolve(
-        options.published?.() ?? Response.json({ keys: [] }),
-      );
+    if (url.endsWith("/auth/v1/user")) {
+      return Promise.resolve(options.userResponse?.() ?? Response.json(user));
     }
     if (url.endsWith("/rpc/save_openai_call")) {
-      const first = action === polish && saves++ === 0;
-      const reply = first ? options.begin : options.finish;
+      const reply = calls.length === 2 ? options.begin : options.finish;
       return Promise.resolve(reply?.() ?? Response.json(true));
     }
     return Promise.resolve(options.ai?.() ?? Response.json(success));
   };
   try {
     const {
-      auth = signedIn,
+      auth = "Bearer fake-user",
       method = "POST",
       body = action === polish ? run : undefined,
     } = options;
@@ -130,10 +100,9 @@ async function invoke(action: typeof token | typeof polish, options: {
       (name) => env[name],
       (work) => deferred.push(work),
     )(request);
-    const data = await response.json();
-    // The text is already on its way here. The runtime finishes the rest afterwards.
+    options.onResponse?.();
     await Promise.all(deferred);
-    return { status: response.status, data, calls };
+    return { status: response.status, data: await response.json(), calls };
   } finally {
     globalThis.fetch = original;
   }
@@ -174,21 +143,24 @@ Deno.test("token requests two hours of transcription with manual commits", async
   });
   assert.equal(status, 200);
   assert.deepEqual(data, secret);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].body.api_path, "realtime/client_secrets");
-  assert.deepEqual(calls[1].body.request_body, calls[0].body);
-  assert.deepEqual(calls[1].body.attempts[0].response, {
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].body.api_path, "realtime/client_secrets");
+  assert.deepEqual(calls[2].body.request_body, calls[1].body);
+  assert.deepEqual(calls[2].body.attempts[0].response, {
     expires_at: secret.expires_at,
     session: {},
   });
-  assert.doesNotMatch(JSON.stringify(calls[1].body), /fake-/);
-  assert.equal(calls[0].method, "POST");
+  assert.doesNotMatch(JSON.stringify(calls[2].body), /fake-/);
+  assert.equal(calls[0].url, "https://project.invalid/auth/v1/user");
+  assert.equal(calls[0].headers.get("authorization"), "Bearer fake-user");
+  assert.equal(calls[0].headers.get("apikey"), "fake-public");
+  assert.equal(calls[1].method, "POST");
   assert.equal(
-    calls[0].url,
+    calls[1].url,
     "https://api.openai.com/v1/realtime/client_secrets",
   );
-  assert.equal(calls[0].headers.get("authorization"), "Bearer fake-openai");
-  assert.deepEqual(calls[0].body, {
+  assert.equal(calls[1].headers.get("authorization"), "Bearer fake-openai");
+  assert.deepEqual(calls[1].body, {
     expires_after: { anchor: "created_at", seconds: 7200 },
     session: {
       type: "transcription",
@@ -203,12 +175,12 @@ Deno.test("token requests two hours of transcription with manual commits", async
   });
 });
 
-Deno.test("polish persists input, uses the Rust settings and merges timings", async () => {
+Deno.test("polish persists input first, uses the Rust settings and merges timings", async () => {
   const { status, data, calls } = await invoke(polish);
   assert.equal(status, 200);
   assert.deepEqual(oldFields(data), { text: "Clean.", model });
-  assert.equal(calls.length, 3);
-  const [start, ai, finish] = calls;
+  assert.equal(calls.length, 4);
+  const [, start, ai, finish] = calls;
   assert.equal(
     start.url,
     "https://project.invalid/rest/v1/rpc/save_openai_call",
@@ -217,7 +189,7 @@ Deno.test("polish persists input, uses the Rust settings and merges timings", as
     assert.equal(call.headers.get("apikey"), "fake-service");
     assert.equal(call.headers.has("authorization"), false);
   }
-  assert.equal(start.body.owner_id, user.sub);
+  assert.equal(start.body.owner_id, user.id);
   assert.equal(start.body.api_path, "responses");
   assert.deepEqual(start.body.request_body, ai.body);
   assert.deepEqual(start.body.attempts, []);
@@ -281,10 +253,10 @@ Deno.test("Rust prompt bytes and whitespace rules stay stable", async () => {
   });
   assert.equal(status, 200);
   assert.equal(
-    hash(calls[1].body.instructions),
+    hash(calls[2].body.instructions),
     "4100ecd387b3b572d2d481e8ebe949c4a8dda908153dc82a8610b3bdc44443e4",
   );
-  assert.equal(calls[1].body.input, "<text>\n  A\r\nB \n</text>");
+  assert.equal(calls[2].body.input, "<text>\n  A\r\nB \n</text>");
 });
 
 Deno.test("desktop spell check accepts app-only context and rejects blank selections", async () => {
@@ -297,22 +269,22 @@ Deno.test("desktop spell check accepts app-only context and rejects blank select
   };
   const result = await invoke(polish, { body });
   assert.equal(result.status, 200);
-  assert.equal(result.calls[0].body.run.app_name, "TextEdit");
-  assert.deepEqual(result.calls[0].body.run.stages, body.timings);
-  const { polish_ms } = result.calls[2].body.run.stages;
+  assert.equal(result.calls[1].body.run.app_name, "TextEdit");
+  assert.deepEqual(result.calls[1].body.run.stages, body.timings);
+  const { polish_ms } = result.calls[3].body.run.stages;
   assert.ok(Number.isInteger(polish_ms) && polish_ms >= 0);
-  assert.deepEqual(result.calls[2].body.run.stages, {
+  assert.deepEqual(result.calls[3].body.run.stages, {
     ...body.timings,
     polish_ms,
-    server_timings: result.calls[2].body.run.stages.server_timings,
+    server_timings: result.calls[3].body.run.stages.server_timings,
   });
-  assert.equal(result.calls[1].body.input, "<text>\n  helo world\r\n\n</text>");
+  assert.equal(result.calls[2].body.input, "<text>\n  helo world\r\n\n</text>");
 
   const blank = await invoke(polish, {
     body: { ...body, text: " \t\r\n\u0085\u2003" },
   });
   expectError(blank, 400, "bad_request");
-  assert.equal(blank.calls.length, 0);
+  assert.equal(blank.calls.length, 1);
 });
 
 Deno.test("validate before writing and count Unicode characters at both limits", async () => {
@@ -349,35 +321,81 @@ Deno.test("validate before writing and count Unicode characters at both limits",
   ) {
     const result = await invoke(polish, { body });
     expectError(result, 400, "bad_request");
-    assert.equal(result.calls.length, 0);
+    assert.equal(result.calls.length, 1);
   }
   expectError(await invoke(token, { body: {} }), 400, "bad_request");
 });
 
-Deno.test("another user's run is never overwritten", async () => {
+Deno.test("delayed ownership refusal and aborted claims never reach OpenAI or finish", async () => {
+  for (const denied of [true, false]) {
+    const result = await invoke(polish, {
+      begin: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (denied) return Response.json(false);
+        throw new DOMException("aborted", "TimeoutError");
+      },
+    });
+    if (denied) expectError(result, 400, "bad_request");
+    else expectError(result, 500, "internal");
+    assert.deepEqual(result.calls.map((call) => new URL(call.url).pathname), [
+      "/auth/v1/user",
+      "/rest/v1/rpc/save_openai_call",
+    ]);
+  }
+});
+
+Deno.test("only the final write can outlive the response", async () => {
+  const order: string[] = [];
+  const answered = Promise.withResolvers<void>();
+  const result = await invoke(polish, {
+    begin: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      order.push("claimed");
+      return Response.json(true);
+    },
+    ai: () => {
+      order.push("model");
+      return Response.json(success);
+    },
+    onResponse: () => {
+      order.push("response");
+      answered.resolve();
+    },
+    finish: async () => {
+      await answered.promise;
+      order.push("saved");
+      return Response.json(true);
+    },
+  });
+  assert.deepEqual(order, ["claimed", "model", "response", "saved"]);
+  const ms = result.data.server_timings.initial_db_ms;
+  assert.ok(ms > 0);
+  assert.equal(
+    result.calls.at(-1)!.body.run.stages.server_timings.initial_db_ms,
+    ms,
+  );
+});
+
+Deno.test("another user's run cannot be overwritten or sent to OpenAI", async () => {
   const result = await invoke(polish, {
     body: { ...run, user_id: "other" },
     begin: () => Response.json(false),
   });
   expectError(result, 400, "bad_request");
-  // The first write was refused, and there is no second one.
   assert.equal(result.calls.length, 2);
-  assert.equal(result.calls[0].body.owner_id, user.sub);
+  assert.equal(result.calls[1].body.owner_id, user.id);
 });
 
-Deno.test("a failed database write never costs the user their text", async () => {
+Deno.test("database failures stop processing without exposing details", async () => {
   const fail = () => new Response("private input", { status: 500 });
-  // The final record repeats the request, so a lost first write is still recorded.
-  const recovered = await invoke(polish, { begin: fail });
-  assert.equal(recovered.status, 200);
-  assert.deepEqual(oldFields(recovered.data), { text: "Clean.", model });
-  const [start, , finish] = recovered.calls;
-  assert.deepEqual(finish.body.request_body, start.body.request_body);
-  assert.equal(finish.body.run.source_text, run.text);
+  const result = await invoke(polish, { begin: fail });
+  expectError(result, 500, "internal");
+  assert.equal(result.calls.length, 2);
+  // The text was already produced: a failed final record still returns it.
   const kept = await invoke(polish, { finish: fail });
   assert.equal(kept.status, 200);
-  assert.equal(kept.calls.length, 4);
-  assert.deepEqual(kept.calls[2], kept.calls[3]);
+  assert.equal(kept.calls.length, 5);
+  assert.deepEqual(kept.calls[3], kept.calls[4]);
   assert.deepEqual(oldFields(kept.data), { text: "Clean.", model });
   // And a failed final record never replaces the real error.
   const both = await invoke(polish, {
@@ -385,43 +403,6 @@ Deno.test("a failed database write never costs the user their text", async () =>
     ai: () => new Response(null, { status: 401 }),
   });
   expectError(both, 502, "upstream");
-});
-
-Deno.test("the text never waits for either database write, and they stay in order", async () => {
-  const order: string[] = [];
-  let answered = () => {};
-  const response = new Promise<void>((resolve) => answered = resolve);
-  const original = globalThis.fetch;
-  globalThis.fetch = async (input) => {
-    if (!String(input).endsWith("/rpc/save_openai_call")) {
-      order.push("model");
-      return Response.json(success);
-    }
-    // No write finishes until the text has been returned.
-    await response;
-    order.push(order.includes("first write") ? "last write" : "first write");
-    return Response.json(true);
-  };
-  try {
-    const deferred: Promise<unknown>[] = [];
-    const request = new Request("https://function.invalid", {
-      method: "POST",
-      headers: { authorization: signedIn },
-      body: JSON.stringify(run),
-    });
-    const { status } = await endpoint(
-      polish,
-      (name) => env[name],
-      (work) => deferred.push(work),
-    )(request);
-    assert.equal(status, 200);
-    order.push("text");
-    answered();
-    await Promise.all(deferred);
-  } finally {
-    globalThis.fetch = original;
-  }
-  assert.deepEqual(order, ["model", "text", "first write", "last write"]);
 });
 
 Deno.test("a response that arrived is never sent to OpenAI twice", async () => {
@@ -441,37 +422,39 @@ for (const action of [token, polish]) {
     const missing = await invoke(action, { auth: "" });
     expectError(missing, 401, "unauthorized");
     assert.equal(missing.calls.length, 0);
-    for (
-      const auth of [
-        "Bearer not-a-token",
-        await login({ expires: "-1s" }),
-        await login({ issuer: "https://other.invalid/auth/v1" }),
-        await login({ audience: "other" }),
-        await login({ claims: { role: "anon" } }),
-        await login({ claims: { is_anonymous: true } }),
-        await login({ claims: { sub: undefined } }),
-        // A forged signature under the name of a real key.
-        await login({ key: rotated }),
-      ]
-    ) {
-      const result = await invoke(action, { auth });
-      expectError(result, 401, "unauthorized");
-      assert.equal(result.calls.length, 0);
-    }
-    // Only an unknown key name is worth asking Supabase about.
-    const unknown = await invoke(action, {
-      auth: await login({ key: rotated, kid: "forged" }),
-    });
-    expectError(unknown, 401, "unauthorized");
-    assert.deepEqual(unknown.calls.map(({ url }) => url), [
-      "https://project.invalid/auth/v1/.well-known/jwks.json",
-    ]);
-    expectError(await invoke(action, { method: "GET" }), 400, "bad_request");
-    // A warm-up needs no login and does no work.
+    expectError(
+      await invoke(action, {
+        userResponse: () => new Response(null, { status: 401 }),
+      }),
+      401,
+      "unauthorized",
+    );
+    expectError(
+      await invoke(action, {
+        userResponse: () => Response.json({ role: "anon" }),
+      }),
+      401,
+      "unauthorized",
+    );
+    expectError(
+      await invoke(action, {
+        userResponse: () => Response.json({ ...user, is_anonymous: true }),
+      }),
+      401,
+      "unauthorized",
+    );
+    expectError(
+      await invoke(action, {
+        userResponse: () => new Response(null, { status: 500 }),
+      }),
+      500,
+      "internal",
+    );
     const warm = await endpoint(action, () => undefined)(
       new Request("https://function.invalid", { method: "OPTIONS" }),
     );
     assert.equal(warm.status, 204);
+    expectError(await invoke(action, { method: "GET" }), 400, "bad_request");
   });
 
   Deno.test(`${action.name} sanitizes upstream errors and maps timeouts and rate limits`, async () => {
@@ -516,21 +499,6 @@ for (const action of [token, polish]) {
   });
 }
 
-Deno.test("a signing key rotated in later is accepted, and a key outage is not a bad login", async () => {
-  const auth = await login({ key: rotated, kid: "next" });
-  const keys = await publicKeys("next", rotated);
-  const accepted = await invoke(polish, {
-    auth,
-    published: () => Response.json(keys),
-  });
-  assert.equal(accepted.status, 200);
-  const outage = await invoke(polish, {
-    auth,
-    published: () => new Response(null, { status: 503 }),
-  });
-  expectError(outage, 500, "internal");
-});
-
 Deno.test("retry a transient model failure once between the two writes", async () => {
   let attempts = 0;
   const result = await invoke(polish, {
@@ -540,7 +508,7 @@ Deno.test("retry a transient model failure once between the two writes", async (
         : Response.json(success),
   });
   assert.equal(result.status, 200);
-  assert.equal(result.calls.length, 4);
+  assert.equal(result.calls.length, 5);
   assert.equal(attempts, 2);
   const records = result.calls.at(-1)!.body.attempts;
   assert.equal(records[0].status, 503);
@@ -596,6 +564,7 @@ Deno.test("successful polish reports numeric server timings without extra reques
   assert.deepEqual(
     result.calls.map((call) => new URL(call.url).pathname),
     [
+      "/auth/v1/user",
       "/rest/v1/rpc/save_openai_call",
       "/v1/responses",
       "/v1/responses",

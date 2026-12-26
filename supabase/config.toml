@@ -14,7 +14,7 @@ enabled = true
 client_id = "env(GOOGLE_CLIENT_ID)"
 secret = "env(GOOGLE_CLIENT_SECRET)"
 
-# Each handler verifies the bearer token before processing requests.
+# Each handler verifies the bearer token with Supabase Auth before processing requests.
 [functions.token]
 verify_jwt = false
 

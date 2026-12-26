@@ -77,15 +77,12 @@ export async function polish(request: Request, ctx: Context) {
     store: true,
   });
   const parseMs = since(parseStarted);
+  const saveStarted = performance.now();
+  // Only a confirmed ownership claim permits sending text to the provider.
+  await save(ctx, call, run);
+  const initialDbMs = since(saveStarted);
+
   const started = performance.now();
-  // Record the request while the model works. This serializes the call before any
-  // attempt is added to it. The text never waits for the write to settle.
-  const first: { ms?: number; error?: Failure } = {};
-  const recorded = save(ctx, call, run)
-    .catch((cause) => {
-      first.error = failure(cause);
-    })
-    .finally(() => first.ms = since(started));
   let output = null;
   let error = null;
   try {
@@ -99,36 +96,27 @@ export async function polish(request: Request, ctx: Context) {
     error = failure(cause);
   }
   const providerMs = since(started);
-  // Another user owns this run, and the database refuses to change it. Any other failed
-  // write must not cost the user text that is already here: the final record below
-  // carries the same request.
-  if (first.error?.code === "bad_request") throw first.error;
   const server_timings: Record<string, number> = {
     auth_ms: ctx.authMs,
     parse_ms: parseMs,
+    initial_db_ms: initialDbMs,
     provider_ms: providerMs,
   };
-  if (first.ms !== undefined) server_timings.initial_db_ms = first.ms;
   call.attempts.forEach((attempt, index) => {
     server_timings[`provider_attempt_${index + 1}_ms`] = attempt
       .elapsed_ms as number;
   });
-  // Sent only after the first write settles, so the result replaces the request. It
-  // never delays the text, replaces the real error or fails the request.
-  ctx.defer(recorded.then(() =>
-    finish(ctx, call, {
-      ...run,
-      result: output,
-      model_name: model,
-      error_code: error?.code ?? null,
-      stages: { ...timings, polish_ms: providerMs, server_timings },
-    })
-  ));
+  ctx.defer(finish(ctx, call, {
+    ...run,
+    result: output,
+    model_name: model,
+    error_code: error?.code ?? null,
+    stages: { ...timings, polish_ms: providerMs, server_timings },
+  }));
   if (error) throw error;
-  const total_ms = since(ctx.started);
   return {
     text: output,
     model,
-    server_timings: { ...server_timings, total_ms },
+    server_timings: { ...server_timings, total_ms: since(ctx.started) },
   };
 }

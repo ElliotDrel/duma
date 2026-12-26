@@ -12,34 +12,31 @@ Traces start at deployment. Earlier runs
 retain their summaries. Signed-in users can read only their own traces.
 Pushing desktop changes to `main` does not deploy these functions.
 
-`polish` saves the input and exact Responses request while it calls OpenAI
-with `store: true`, so the write adds no wait. The database refuses to change a run
-another user owns. The final write records the run summary and every attempt
+`polish` saves the input and exact Responses request before calling OpenAI
+with `store: true`. Only a confirmed save permits the provider call. A refusal,
+timeout or database outage stops the request. The [claim migration](migrations/20261226000000_claim_openai_call.sql)
+keeps a late initial write from replacing a completed run or its attempts.
+The final write records the run summary and every attempt
 in `openai_calls`, including timing, status, request and response IDs and the complete successful
 response with usage. Errors keep structured codes instead of messages that can
-echo credentials. That write starts once the text is ready, as a
-[background task](https://supabase.com/docs/guides/functions/background-tasks), and
-after the first write settles. The function retries a failed final write once with
+echo credentials. Both functions use `EdgeRuntime.waitUntil` for the final write
+so the response can return first. The function retries a failed final database write once with
 the same call ID. A persistent outage can leave the initial request without
-a result, or no record at all. The desktop still gets its text.
+a result. The desktop still gets its text.
 
 `token` records the transcription configuration, timings and safe session fields
 after requesting a short-lived secret. It never stores the secret, authorization
 headers or audio. Prefetched sessions can span runs. Deploy migrations before
 updating either function. Existing clients can ignore the optional `server_timings`
 field in successful `polish` responses. The final run write includes auth, parsing,
-initial database and provider timings in `runs.timings.server_timings`. The first
-write overlaps the provider call, so never add the two. The total handler time returns to
-the desktop in the same response. The final write is not timed, because nobody waits for
-it. There is no additional analytics request.
+initial database and provider timings in `runs.timings.server_timings`. The
+response includes total handler time but omits the deferred `final_db_ms`.
+History may briefly show an unfinished run. There is no additional analytics request.
 
-Both functions [verify the user JWT](https://supabase.com/docs/guides/auth/jwts) against
-the project's public signing keys, which the runtime injects as `SUPABASE_JWKS`. That
-normally takes no request. If a key isn't in that set, for example after a rotation, the
-function fetches the project's published set from Supabase Auth. A project whose current
-key is a legacy HS256 secret would reject every login, so check that before deploying. A
-signed-out session's token works until it expires, up to an hour, as it already does for
-reading `runs`. This happens in the handler so a failed check returns Duma's JSON error. Only database writes use the
+Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
+using the default publishable key for both legacy HS256 and asymmetric sessions.
+Only the empty `OPTIONS` warm-up skips authentication. A failed
+check returns Duma's JSON error. Only database writes use the
 [default secret key](https://supabase.com/docs/guides/functions/secrets).
 
 ## Offline checks
