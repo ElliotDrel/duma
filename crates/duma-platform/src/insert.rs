@@ -369,7 +369,11 @@ pub fn capture_selection_via_clipboard(
         changed
     );
     target.check_target().context(changed)?;
-    ensure!(!native::modifiers_down(), "modifier pressed during Copy");
+    if native::modifiers_down() {
+        wait_modifiers()?;
+        target.check_target().context(changed)?;
+        ensure!(!native::modifiers_down(), "modifier pressed during Copy");
+    }
     ensure!(
         clipboard_sequence() == before,
         "Clipboard changed before Copy."

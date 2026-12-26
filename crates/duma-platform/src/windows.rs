@@ -685,6 +685,11 @@ pub(crate) fn read_copy(
         // SAFETY: The clipboard is open and format is zero or the previous entry.
         format = unsafe { EnumClipboardFormats(format) };
         if format == 0 {
+            // SAFETY: Read the last error immediately after enumeration.
+            if unsafe { GetLastError() }.is_err() {
+                // Diagnostics must never bypass restoration of an owned copy.
+                trace.copied_types.insert("enumeration_failed");
+            }
             break;
         }
         trace.copied_types.insert(format_type(format));
