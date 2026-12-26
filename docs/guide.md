@@ -37,7 +37,7 @@ You can check a different selection or solve math while another check runs. Duma
 
 **Esc** cancels the visible formatting prompt first. Otherwise it cancels one action at a time, starting with live speech, then the newest pending dictation or paste, then the newest selection action. If Duma says too many actions are pending, wait for one to finish and try again. That last shortcut did not start a recording or request.
 
-The two most recent dictations and spell checks have their own feedback buttons. Hover over the pills to keep them visible. Click a result label to compare the original with the text prepared for delivery. Choose **Back** to rate either result. **Paste sent** means Duma could not confirm insertion. Older results remain in History.
+The two most recent dictations and spell checks have their own feedback buttons. Each new result stays visible for four seconds. Point at a result to keep it open without switching apps. After you move away, you have two seconds to return. Click a result label to compare the original with the text prepared for delivery. Choose **Back** to rate either result. **Paste sent** means Duma could not confirm insertion. Older results remain in History.
 
 During dictation, Duma follows Mac output changes and mutes supported devices. It restores sound when recording stops, before waiting for the transcript. An already-muted device stays muted.
 

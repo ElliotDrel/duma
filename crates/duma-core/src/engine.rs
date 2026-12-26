@@ -340,10 +340,20 @@ impl UiEvent {
             Self::Working { label } => (label.to_owned(), Level::Info),
             // Only a verified replacement may claim the paste happened.
             Self::Done {
-                paste_outcome: duma_platform::PasteOutcome::Confirmed,
+                action,
+                paste_outcome,
                 ..
-            } => (format!("{name} pasted"), Level::Info),
-            Self::Done { .. } => (format!("{name} sent"), Level::Info),
+            } => {
+                let confirmed = matches!(paste_outcome, duma_platform::PasteOutcome::Confirmed);
+                let label = if run_id.is_some() {
+                    let delivery = if confirmed { "pasted" } else { "sent" };
+                    format!("{action} {delivery}")
+                } else {
+                    let delivery = if confirmed { "Pasted" } else { "Paste sent" };
+                    format!("{action} · {delivery}")
+                };
+                (label, Level::Info)
+            }
             Self::Message { level, text } => (text, level),
             Self::Idle => (format!("{name} cancelled"), Level::Info),
             other => return other,

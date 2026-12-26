@@ -2718,7 +2718,7 @@ fn late_focus_after_cancel_preserves_only_permitted_audio_without_delaying_paste
         // Hold the original focus reply beyond the old post-stop cutoff.
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 1);
-        assert_eq!(secondary(&rig.finish()), Some("Text pasted"));
+        assert_eq!(secondary(&rig.finish()), Some("Paste last · Pasted"));
         assert_eq!(rig.fake.world().pastes[1].1, "Hello, world!");
         release.send(()).unwrap();
         assert!(matches!(rig.finish(), UiEvent::Idle));

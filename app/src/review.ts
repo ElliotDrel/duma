@@ -1,11 +1,13 @@
 import type { HistoryItem, Rating, UiEvent } from "./api";
 
 export type Result = { id: string; label: string };
-export type Stack = { results: Result[]; open?: string; hover?: string };
+export type Stack = { results: Result[]; open?: string; hover?: string; grace?: boolean };
 export type Change =
   | { type: "result"; result: Result }
-  | { type: "open" | "close" | "hover"; id: string }
-  | { type: "back" | "leave" | "expire" };
+  | { type: "open" | "close"; id: string }
+  | { type: "hover"; id: string; expected?: Stack }
+  | { type: "expire"; expected: Stack }
+  | { type: "back" | "leave" };
 
 export function completed(event: UiEvent): Result | undefined {
   if (event.type === "done" && event.run_id) {
@@ -16,13 +18,16 @@ export function completed(event: UiEvent): Result | undefined {
     return { id: event.run_id, label: event.label + " · Final" };
 }
 
-export function canExpire(stack: Stack, formatting: boolean) {
-  return stack.results.length > 0 && !stack.open && !stack.hover && !formatting;
+export function expiryDelay(stack: Stack, formatting: boolean) {
+  if (!stack.results.length || stack.open || stack.hover || formatting) return null;
+  return stack.grace ? 2000 : 4000;
 }
 
 // Keep a hovered target under the pointer. A note or diff owns its row until
 // closed. History retains everything beyond the two most recent results.
 export function changeStack(stack: Stack, change: Change): Stack {
+  // Ignore a timeout or native hit test that predates a newer result or pointer event.
+  if ("expected" in change && change.expected !== stack) return stack;
   switch (change.type) {
     case "result": {
       if (stack.results.some(r => r.id === change.result.id)) return stack;
@@ -32,13 +37,13 @@ export function changeStack(stack: Stack, change: Change): Stack {
         : [...stack.results, change.result];
       const pinned = stack.open ?? stack.hover;
       if (results.length > 2) results.splice(results[0].id === pinned ? 1 : 0, 1);
-      return { ...stack, results };
+      return { ...stack, results, grace: false };
     }
     case "open": return { ...stack, open: change.id, hover: undefined };
     case "back": return { results: stack.results };
     case "close": return { results: stack.results.filter(r => r.id !== change.id) };
-    case "hover": return { ...stack, hover: change.id };
-    case "leave": return { ...stack, hover: undefined };
+    case "hover": return stack.open || stack.hover === change.id ? stack : { ...stack, hover: change.id };
+    case "leave": return stack.hover ? { ...stack, hover: undefined, grace: true } : stack;
     case "expire": return stack.open || stack.hover ? stack : { results: [] };
   }
 }

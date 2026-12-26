@@ -548,7 +548,7 @@ fn math_shares_a_live_microphone_without_opening_a_second_one() {
     rig.press(Action::Dictate);
     rig.fake.world().selection = "2+2=".into();
     rig.press(Action::SolveMath);
-    rig.until(|event| secondary(event) == Some("Math pasted"));
+    rig.until(|event| secondary(event) == Some("Math · Pasted"));
     check_editor(&rig, "Notes:\n2+2=4", 1, CLIPBOARD);
     assert_eq!(rig.fake.world().recordings, 1);
     rig.release();
@@ -707,7 +707,7 @@ fn each_polish_slot_returns_on_cancellation() {
     // Standalone math never needs a slot.
     rig.fake.world().selection = "4+5=".into();
     rig.press(Action::SolveMath);
-    rig.until(|e| secondary(e) == Some("Math pasted"));
+    rig.until(|e| secondary(e) == Some("Math · Pasted"));
     assert_eq!(rig.fake.world().pastes.len(), 1);
     for _ in 0..MAX_POLISH {
         rig.press(Action::Cancel);
