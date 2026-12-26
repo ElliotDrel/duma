@@ -69,7 +69,7 @@ The local run records `evidence.math_status` as `disabled`, `rejected`, `no_equa
 
 **Versions.** Completed runs, successful retries and failed deliveries with prepared text record changed outputs in order under `evidence.steps`. Unchanged or cancelled attempts can omit this list. The immutable prepared result and delivery evidence remain distinct. An optional independent Math result is captured once when the original supports it. Both versions of a spell check protect links and code from the solver. Answer offsets refer to the restored text. History builds valid combinations from the snapshots. It never runs the solver or model during restoration. Older runs with missing steps expose only known endpoints.
 
-The profile's `history.sqlite3` stores a preferred run and enabled step mask per source run. Higher revision IDs win when choices arrive out of order. Existing raw preferences remain readable. A selected retry references its source by ID and inherits that source's place in recovery order. Copy and playback never update these preferences. The sync worker reconciles revisions without changing the source.
+The profile's `history.sqlite3` stores a preferred run and enabled step mask per source run. Higher revision IDs win when choices arrive out of order. First open installs the History and sync tables in one transaction, preserving existing raw preferences. Later opens read the schema version without taking a write lock. A selected retry references its source by ID and inherits that source's place in recovery order. Copy and playback never update these preferences. The sync worker reconciles revisions without changing the source.
 
 ### Account sync
 

@@ -538,6 +538,17 @@ impl Rig {
     fn new() -> Self {
         Self::start(tempfile::tempdir().unwrap())
     }
+    // Fake sync is off. Match startup on a signed-in device without fetching
+    // rows or charging schema creation to the shortcut under test.
+    fn with_history() -> Self {
+        let rig = Self::new();
+        history::sync::restore(
+            &rig.client().protected_paths().unwrap(),
+            &mut Settings::default(),
+        )
+        .unwrap();
+        rig
+    }
     fn start(dir: TempDir) -> Self {
         Self::configure(dir, |_| {})
     }
@@ -641,7 +652,10 @@ impl Rig {
         }
     }
     fn assert_pasted(&self, event: &UiEvent, expected: &str) {
-        assert!(matches!(event, UiEvent::Done { .. }));
+        assert!(
+            matches!(event, UiEvent::Done { .. }),
+            "expected paste, got {event:?}"
+        );
         assert_eq!(self.fake.world().pastes.last().unwrap().1, expected);
     }
     fn dictate(&self) -> UiEvent {
@@ -1104,7 +1118,7 @@ fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
 
 #[test]
 fn paste_raw_keeps_text_on_clipboard_in_the_current_app() {
-    let rig = Rig::new();
+    let rig = Rig::with_history();
     rig.fake.world().newest_dictation = Some(Uuid::now_v7());
     rig.fake.world().switch_to = Some("Mail".into());
     rig.press(Action::PasteRaw);
@@ -1864,7 +1878,7 @@ fn completed_cloud_edits_keep_local_expansions_and_solved_math() {
         ("dictate", "myemail", "writer@example.org"),
         ("solve_math", "2+2", "2+2=4"),
     ] {
-        let rig = Rig::new();
+        let rig = Rig::with_history();
         rig.fake.world().newest = Some(Ok(
             json!({"id":Uuid::now_v7(),"mode":action,"input":input,"output":output}),
         ));
@@ -1978,7 +1992,7 @@ async fn paste_last_uses_cached_result_while_cloud_validation_is_stalled() {
 
 #[test]
 fn paste_last_uses_cloud_after_restart() {
-    let rig = Rig::new();
+    let rig = Rig::with_history();
     rig.fake.world().newest = Some(Ok(cloud_dictation(
         Uuid::now_v7(),
         "Previous session",
@@ -4192,7 +4206,7 @@ async fn math_on_retry_preserves_raw_speech_and_never_pastes() {
 
 #[test]
 fn local_math_outranks_an_older_cloud_result() {
-    let rig = Rig::new();
+    let rig = Rig::with_history();
     rig.fake.world().newest = Some(Ok(cloud_dictation(
         Uuid::now_v7(),
         "Old result",
