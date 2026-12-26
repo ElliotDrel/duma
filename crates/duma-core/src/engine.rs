@@ -718,8 +718,9 @@ impl State {
         self.epoch = uuid::Uuid::now_v7();
         self.owner = self.session.account().owner;
         self.paths = self.device.scoped(self.owner);
-        self.load_profile();
+        // Drain the previous recorder before looking for interrupted work.
         queue.reset().await;
+        self.load_profile();
         self.shortcut_mode = ShortcutMode::Global;
         self.bind(ports, Mode::Idle);
         (self.ui)(UiEvent::AccountChanged);
