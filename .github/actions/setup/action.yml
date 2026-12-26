@@ -12,10 +12,9 @@ runs:
       run: |
         rustup toolchain install
         for target in ${{ inputs.rust-targets }}; do rustup target add "$target"; done
+    # A PR reads main's cache. If it changes dependencies, its first run saves its own copy, so
+    # later pushes don't rebuild them. GitHub keeps that copy private to the PR.
     - uses: Swatinem/rust-cache@v2
-      with:
-        # PR runs read main's cache but never write their own.
-        save-if: ${{ github.ref == 'refs/heads/main' }}
     - uses: pnpm/action-setup@v5
       with:
         package_json_file: app/package.json

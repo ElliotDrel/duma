@@ -31,14 +31,15 @@ app() {
 }
 
 rust() {
-  # The Tauri crate embeds app/dist at compile time.
+  # custom-protocol is the shipped configuration: the Tauri crate embeds app/dist at compile time.
+  # Smoke uses the same feature, so it reuses this build instead of recompiling Tauri.
   [ -f app/dist/index.html ] || app
   step "rust: fmt"
   cargo fmt --all --check
   step "rust: clippy"
-  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets --features duma/custom-protocol -- -D warnings
   step "rust: test"
-  cargo test --workspace
+  cargo test --workspace --features duma/custom-protocol
 }
 
 functions() {

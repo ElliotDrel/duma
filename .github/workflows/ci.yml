@@ -36,6 +36,9 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Nobody attaches a debugger here. Skipping debug info makes builds and the cache smaller.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup
@@ -46,9 +49,9 @@ jobs:
         timeout-minutes: 15
 
   # A signed, installable Mac test build of every main commit. PRs never see the signing secrets.
+  # Runs beside `check`, which the commit already passed on its PR; `ci` still fails if either does.
   package-mac:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: check
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
