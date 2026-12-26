@@ -42,14 +42,14 @@ static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn append(path: &std::path::Path, line: &Value) -> std::io::Result<std::fs::File> {
     let mut record = format!("{line}\n");
-    let _guard = APPEND
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .open(path)?;
+    let _guard = APPEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if file.metadata()?.len() > 0 {
         // Never concatenate a new event with a record torn by a prior crash.
         file.seek(SeekFrom::End(-1))?;
