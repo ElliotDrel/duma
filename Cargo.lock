@@ -1139,6 +1139,7 @@ dependencies = [
  "objc2-foundation",
  "serde",
  "windows 0.62.2",
+ "windows-version",
 ]
 
 [[package]]
