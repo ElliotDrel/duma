@@ -42,6 +42,8 @@ struct World {
     before: String,
     selection: String,
     copied: Option<String>,
+    read_failure: Option<String>,
+    copies: usize,
     /// Holds Copy on its own thread until the test releases it.
     held_copy: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     app: String,
@@ -263,6 +265,10 @@ impl Ports for Fake {
     fn read(&self, focus: &mut Focus) {
         let mut w = self.world();
         w.reads += 1;
+        if let Some(error) = &w.read_failure {
+            focus.read_error = Some(error.clone());
+            return;
+        }
         focus.state = FieldState {
             text: Some(format!("{}{}", w.before, w.selection)),
             selection: Some((
@@ -276,7 +282,11 @@ impl Ports for Fake {
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
-    fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
+    fn copy_selection(
+        &self,
+        target: &Focus,
+        trace: &mut duma_platform::CopyTrace,
+    ) -> Result<Option<String>> {
         assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
         let held = self.world().held_copy.take();
         if let Some((entered, resume)) = held {
@@ -285,6 +295,8 @@ impl Ports for Fake {
         }
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
+        w.copies += 1;
+        trace.restored = true;
         Ok(w.copied.take())
     }
     #[expect(
@@ -611,6 +623,8 @@ fn spell_check_replaces_selection() {
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "  helo world\r\n");
     let run = &rig.runs()[0];
+    assert_eq!(rig.fake.world().copies, 0);
+    assert_eq!(run["evidence"]["capture"]["method"], "accessibility");
     assert_eq!(run["evidence"]["server_timings"]["provider_ms"], 17);
     let t = &run["timings"];
     assert_eq!(
@@ -2539,4 +2553,48 @@ fn bare_arithmetic_requires_the_selection_shortcut() {
     rig.press(Action::SolveMath);
     rig.assert_pasted(&rig.finish(), "52,000 + 46,000 = 98,000");
     rig.assert_pasted(&rig.dictate(), " 52,000 + 46,000");
+}
+
+#[test]
+fn selection_failures_are_distinct_and_private() {
+    for (error, status) in [
+        ("not responding", "timeout"),
+        ("unavailable", "read_failed"),
+        ("", "empty"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().before = "unrelated-secret".into();
+        if !error.is_empty() {
+            rig.fake.world().read_failure = Some(error.into());
+        }
+        rig.press(Action::SolveMath);
+        rig.finish();
+        let run = &rig.runs()[0];
+        assert_eq!(run["evidence"]["capture"]["status"], status);
+        assert!(!run.to_string().contains("unrelated-secret"));
+        assert!(!run.to_string().contains("sensitive-title"));
+        assert_eq!(rig.fake.world().copies, 0);
+    }
+}
+
+#[test]
+fn math_trace_distinguishes_disabled_unsupported_and_solved() {
+    for (enabled, input, count) in [
+        (false, "1+1=", None),
+        (true, "1^2=", Some(0)),
+        (true, "1+1=; 3+4=", Some(2)),
+    ] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_spell_check = enabled;
+        rig.engine.set_settings(settings).unwrap();
+        rig.fake.world().selection = input.into();
+        rig.fake.world().answer = input.into();
+        rig.press(Action::SpellCheck);
+        rig.finish();
+        let run = &rig.runs()[0];
+        assert_eq!(run["settings"]["math_spell_check"], enabled);
+        assert_eq!(run["settings"]["math_dictation"], false);
+        assert_eq!(run["evidence"]["solver"]["matched_ranges"], json!(count));
+    }
 }

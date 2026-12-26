@@ -163,7 +163,7 @@ impl Element {
         let type_id = unsafe { AXUIElementGetTypeID() };
         Ok(self
             .copy_typed(attribute, type_id)?
-            .map(|v| Self(v.cast_mut().cast())))
+            .and_then(|v| Self::with_timeout(v.cast_mut().cast())))
     }
 
     fn string(&self, attribute: &str) -> Result<Option<String>, Unresponsive> {
@@ -292,6 +292,11 @@ impl FieldHandle {
         })
     }
 
+    /// Opaque and local to this process. Never log an AX description or pointer.
+    pub fn capture_id(&self) -> u64 {
+        self.0.id
+    }
+
     /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         self.with_element(Element::read)
@@ -363,6 +368,7 @@ impl AxWorker {
         let attempts = if just_enabled { 4 } else { 2 };
         let mut element = None;
         for attempt in 0..attempts {
+            focus.lookup_retries = attempt;
             match app.element(kAXFocusedUIElementAttribute) {
                 Ok(Some(found)) => {
                     focus.lookup = if attempt == 0 { "app" } else { "app_retry" };
@@ -388,11 +394,15 @@ impl AxWorker {
             focus.lookup = "system_wide";
             Element::system_wide()?
                 .element(kAXFocusedUIElementAttribute)
-                .ok()
-                .flatten()
+                .unwrap_or_else(|_| {
+                    focus.lookup = "ax_cannot_complete";
+                    None
+                })
         });
         let Some(element) = element else {
-            focus.lookup = "no_focused_field";
+            if focus.lookup != "ax_cannot_complete" {
+                focus.lookup = "no_focused_field";
+            }
             return focus;
         };
         if frontmost_pid() != Some(pid) {
@@ -605,15 +615,14 @@ impl ClipboardSnapshot {
                     let mut entries = Vec::new();
                     for kind in &*item.types() {
                         let name = kind.to_string();
-                        // A file promise has no bytes to copy, so it is left out of the backup.
                         if name.contains("promise") {
-                            continue;
+                            bail!("clipboard contains a file promise");
                         }
                         if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
                             bail!("clipboard too large to back up ({total} bytes)");
                         }
                         let Some(data) = item.dataForType(&kind) else {
-                            continue;
+                            bail!("clipboard format unavailable");
                         };
                         if started.elapsed().as_millis() > 250
                             || data.len() > 64 * 1024 * 1024 - total
@@ -623,6 +632,9 @@ impl ClipboardSnapshot {
                         let bytes = data.to_vec();
                         total += bytes.len();
                         entries.push((name, bytes));
+                    }
+                    if entries.is_empty() {
+                        bail!("empty clipboard item");
                     }
                     items.push(entries);
                 }
@@ -646,7 +658,10 @@ impl ClipboardSnapshot {
             if clipboard_sequence() != sequence {
                 return Ok(false);
             }
-            board.clearContents();
+            let cleared = board.clearContents();
+            if board.changeCount() != cleared {
+                return Ok(false);
+            }
             write_objects(&board, &objects)?;
             Ok(true)
         })
@@ -659,7 +674,7 @@ impl ClipboardSnapshot {
             for (kind, bytes) in entries {
                 let data = NSData::with_bytes(bytes);
                 if !item.setData_forType(&data, &NSString::from_str(kind)) {
-                    bail!("clipboard format {kind} could not be prepared for restore");
+                    bail!("clipboard format could not be prepared for restore");
                 }
             }
             objects.push(ProtocolObject::from_retained(item));
@@ -717,7 +732,12 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
                 cleared.set(board.clearContents());
                 Ok(())
             },
-            || write_objects(&board, &array),
+            || {
+                if board.changeCount() != cleared.get() {
+                    bail!("clipboard changed before write");
+                }
+                write_objects(&board, &array)
+            },
             || {
                 if board.changeCount() != cleared.get() {
                     bail!("the clipboard changed after it was cleared");
@@ -725,6 +745,10 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
                 write_objects(&board, &rollback)
             },
         )?;
-        Ok(clipboard_sequence())
+        let ours = u64::try_from(cleared.get())?;
+        if clipboard_sequence() != ours {
+            bail!("Clipboard changed during write.");
+        }
+        Ok(ours)
     })
 }

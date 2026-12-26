@@ -227,9 +227,7 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
 /// Send once and only confirm an exact replacement of the last observed selection.
 pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<InsertReport> {
     let started = Instant::now();
-    let _guard = CLIPBOARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_clipboard();
     let clipboard_wait_ms = crate::duration_ms(started.elapsed());
     let mut report = InsertReport {
         method: "clipboard_paste",
@@ -293,16 +291,37 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
     Ok(report)
 }
 
+pub(crate) fn lock_clipboard() -> std::sync::MutexGuard<'static, ()> {
+    CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CopyTrace {
+    pub sent: bool,
+    pub backup_formats: usize,
+    pub plain_text: Option<bool>,
+    pub restored: bool,
+    pub changed_by_other: bool,
+}
+
+fn stable_copy(before: u64, observed: u64, current: u64) -> bool {
+    observed == before.wrapping_add(1) && observed == current
+}
+
 /// Reads the selection by sending Ctrl/Cmd+C, for fields that do not expose text to accessibility APIs.
 /// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
-pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>> {
-    let _guard = CLIPBOARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+pub fn capture_selection_via_clipboard(
+    target: &Focus,
+    trace: &mut CopyTrace,
+) -> Result<Option<String>> {
+    let _guard = lock_clipboard();
     wait_modifiers()?;
-    let backup = save_clipboard()?;
     let before = clipboard_sequence();
+    let backup = save_clipboard()?;
+    trace.backup_formats = backup.format_count();
     let changed = "The selection changed. Select the text again.";
     ensure!(
         target.state.selection.is_some_and(|(_, len)| len > 0),
@@ -313,33 +332,52 @@ pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>>
         clipboard_sequence() == before,
         "Clipboard changed before Copy."
     );
-    if let Err(error) = native::send_shortcut(Shortcut::Copy) {
-        // A shortcut that failed part way may still have copied, so put the clipboard back.
-        let sequence = clipboard_sequence();
-        if sequence != before {
-            backup.restore_if_current(sequence)?;
-        }
-        return Err(error);
-    }
+    native::send_shortcut(Shortcut::Copy)?;
+    trace.sent = true;
     let started = Instant::now();
     while started.elapsed() < COPY_TIMEOUT {
-        if clipboard_sequence() != before {
+        let observed = clipboard_sequence();
+        if observed != before {
             sleep(Duration::from_millis(10));
+            // Never adopt the latest generation as ours. Another Copy can land
+            // during rendering, including during the text read itself.
             let copied = clipboard_text();
-            // An app that renders its copy lazily advances the sequence again when the text is
-            // read, so the number that identifies the copied data is the one after the read.
-            backup.restore_if_current(clipboard_sequence())?;
+            if !stable_copy(before, observed, clipboard_sequence()) {
+                trace.changed_by_other = true;
+                bail!("Clipboard changed during Copy.");
+            }
+            trace.plain_text = Some(copied.is_some());
+            trace.restored = backup.restore_if_current(observed)?;
+            trace.changed_by_other = !trace.restored;
+            ensure!(trace.restored, "Clipboard changed before restoration.");
             target.check_target().context(changed)?;
+            if let Some(ref text) = copied {
+                ensure!(
+                    target
+                        .state
+                        .selection
+                        .is_some_and(|(_, n)| n == crate::utf16_len(text)),
+                    "Copy length did not match the selected range."
+                );
+            }
             return Ok(copied.filter(|t| !t.is_empty()));
         }
         sleep(Duration::from_millis(5));
     }
-    Ok(None)
+    bail!("Copy timed out.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_must_own_one_stable_generation() {
+        assert!(stable_copy(4, 5, 5));
+        assert!(!stable_copy(4, 6, 6));
+        assert!(!stable_copy(4, 5, 6));
+        assert!(!stable_copy(4, 4, 4));
+    }
 
     #[test]
     fn only_an_exact_return_to_the_original_selection_recovers_drift() {

@@ -1,6 +1,7 @@
 //! One owner handles both hotkeys and UI commands, including while a job is pending.
 mod job;
 mod ports;
+mod selection;
 #[cfg(test)]
 mod tests;
 

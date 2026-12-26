@@ -27,7 +27,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 pub use insert::{
-    ClipboardAfter, InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text,
+    ClipboardAfter, CopyTrace, InsertReport, PasteOutcome, capture_selection_via_clipboard,
+    insert_text,
 };
 use native::ClipboardSnapshot;
 pub use native::{
@@ -66,6 +67,18 @@ pub struct FieldState {
     pub selected_text: Option<String>,
 }
 
+impl FieldState {
+    /// Returns only exact UTF-16 boundaries, never a clamped or split surrogate.
+    pub fn range_text(&self) -> Option<&str> {
+        let text = self.text.as_deref()?;
+        let (start, len) = self.selection?;
+        let left = utf16_to_byte(text, start);
+        let right = utf16_to_byte(text, start.checked_add(len)?);
+        let selected = &text[left..right];
+        (utf16_len(&text[..left]) == start && utf16_len(selected) == len).then_some(selected)
+    }
+}
+
 /// Static facts about the focused field.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct FieldInfo {
@@ -80,6 +93,7 @@ pub struct FieldInfo {
 pub struct Focus {
     /// How the field was identified, without recording its contents.
     pub lookup: &'static str,
+    pub lookup_retries: usize,
     pub read_error: Option<String>,
     /// Foreground application details.
     pub app: AppContext,
@@ -93,6 +107,7 @@ pub struct Focus {
 
 /// Replaces the clipboard contents with plain text.
 pub fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
+    let _guard = insert::lock_clipboard();
     let backup = save_clipboard()?;
     native::set_clipboard_text(text, &backup)?;
     Ok(())
