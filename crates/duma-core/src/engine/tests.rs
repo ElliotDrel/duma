@@ -86,7 +86,7 @@ struct World {
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
-    missing_selection: bool,
+    missing_selection: Option<Uuid>,
     /// Holds the next polish request until the test fails it.
     release_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     held_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<Error>)>,
@@ -261,8 +261,8 @@ impl Backend for Fake {
             {
                 assert!(body.is_none());
                 let id = path.split_once("in.(").unwrap().1.trim_end_matches(')');
-                assert!(Uuid::parse_str(id).is_ok());
-                if w.missing_selection {
+                let id = Uuid::parse_str(id).unwrap();
+                if w.missing_selection == Some(id) {
                     return Ok(json!([]));
                 }
                 Ok(json!([{"id":id,"input":"  teh original\r\n"}]))
@@ -927,7 +927,7 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[&id], "  teh original\r\n");
     let id = Uuid::parse_str(&id).unwrap();
-    rig.fake.world().missing_selection = true;
+    rig.fake.world().missing_selection = Some(id);
     assert!(
         rig.engine
             .retry_recording(id, RetryMode::SpellCheck)
@@ -935,7 +935,7 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
             .is_err()
     );
     assert_eq!(rig.fake.world().requests.len(), 1);
-    rig.fake.world().missing_selection = false;
+    rig.fake.world().missing_selection = None;
     rig.fake.world().answer = "  the original\r\n".into();
     let result = rig
         .engine

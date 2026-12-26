@@ -854,6 +854,30 @@ impl State {
         Ok(())
     }
 
+    fn start_retry(
+        &self,
+        id: uuid::Uuid,
+        retry_mode: RetryMode,
+        reply: oneshot::Sender<Result<uuid::Uuid>>,
+        ports: &impl Ports,
+    ) {
+        if let Some(warning) = &self.settings_warning {
+            let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
+            return;
+        }
+        // A second webview or reopened History must not queue a second paid request.
+        let Ok(retrying) = Arc::clone(&self.retrying).try_lock_owned() else {
+            let _ = reply.send(Err(anyhow::anyhow!("A History retry is already running.")));
+            return;
+        };
+        let job = Job::new(Instant::now(), self, ports.clone());
+        tokio::spawn(async move {
+            let result = job.retry(id, retry_mode).await;
+            drop(retrying);
+            let _ = reply.send(result);
+        });
+    }
+
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
             Event::Scoped(..) => unreachable!(),
@@ -876,23 +900,7 @@ impl State {
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
             }
-            Event::Retry(id, retry_mode, reply) => {
-                if let Some(warning) = &self.settings_warning {
-                    let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
-                    return;
-                }
-                // A second webview or reopened History must not queue a second paid request.
-                let Ok(retrying) = Arc::clone(&self.retrying).try_lock_owned() else {
-                    let _ = reply.send(Err(anyhow::anyhow!("A History retry is already running.")));
-                    return;
-                };
-                let job = Job::new(Instant::now(), self, ports.clone());
-                tokio::spawn(async move {
-                    let result = job.retry(id, retry_mode).await;
-                    drop(retrying);
-                    let _ = reply.send(result);
-                });
-            }
+            Event::Retry(id, mode, reply) => self.start_retry(id, mode, reply, ports),
             Event::SpellInputs(ids, reply) => {
                 let session = Arc::clone(&self.session);
                 let backend = ports.backend().clone();
