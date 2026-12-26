@@ -1,13 +1,29 @@
 name: CI
 
+# Every PR and every push to main run the same checks as `scripts/check`.
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: true
+        description: Require Windows for a combined release and skip private packaging.
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # A new push to a PR replaces its old run. Main commits never share a group, so each one gets a build.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   functions:
@@ -17,66 +33,47 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      - run: deno fmt --check supabase/functions
-      - run: deno lint supabase/functions
-      - run: deno test supabase/functions
+      - run: scripts/check functions
 
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '["windows-latest","macos-latest"]' || '["macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
+  check-mac:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: scripts/check app rust
+        timeout-minutes: 45
+      # Its own step so a hung startup fails in minutes, not at the 45-minute cap.
+      - run: scripts/check smoke-built
+        timeout-minutes: 15
 
-      # Installs the version and components pinned in rust-toolchain.toml.
-      - name: Install pinned Rust tools
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+  check-windows:
+    runs-on: windows-latest
+    # Advisory during Mac development. Reusable release CI must pass on both platforms.
+    continue-on-error: ${{ !inputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: scripts/check app rust
+        timeout-minutes: 45
+      - run: scripts/check smoke-built
+        timeout-minutes: 15
 
-      - uses: pnpm/action-setup@v5
-        with:
-          package_json_file: app/package.json
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
-
-      # The Tauri crate embeds app/dist at compile time, so the frontend builds first.
-      - name: Frontend typecheck + build
+  # A signed, installable Mac test build of every main commit. PRs never see the signing secrets.
+  package-mac:
+    if: ${{ !inputs.release && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    needs: [check-mac, functions]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      - run: pnpm install --frozen-lockfile
         working-directory: app
-        run: |
-          pnpm install --frozen-lockfile
-          node --test tests/*.test.mjs
-          pnpm build
-
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test --workspace
-
-      # Embed both pages so startup never depends on a Vite server.
-      - name: Build desktop app
-        run: cargo build -p duma --features custom-protocol
-      - name: Smoke test tray and windows
-        timeout-minutes: 2
-        env:
-          DUMA_DATA_DIR: ${{ runner.temp }}/duma-startup-smoke
-        run: ./target/debug/duma --startup-smoke
-
       - name: Import the Mac signing identity
-        if: runner.os == 'macOS' && github.ref == 'refs/heads/main'
         env:
           DUMA_MAC_P12: ${{ secrets.DUMA_MAC_P12 }}
           DUMA_MAC_P12_PASSWORD: ${{ secrets.DUMA_MAC_P12_PASSWORD }}
         run: bash .github/sign-mac.sh
-
       - name: Package and smoke-test the Mac app
-        if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
         working-directory: app
         timeout-minutes: 30
         env:
@@ -90,13 +87,24 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
           trap 'hdiutil detach "$volume"' EXIT
           test "$(readlink "$volume/Applications")" = /Applications
-          app="$volume/Duma.app"
-          bash ../.github/verify-mac.sh "$app"
+          bash ../.github/verify-mac.sh "$volume/Duma.app"
           "$volume/Duma.app/Contents/MacOS/duma" --startup-smoke
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/')
         with:
           name: Duma-mac-${{ github.sha }}
           path: ${{ runner.temp }}/Duma.dmg
           if-no-files-found: error
           retention-days: 7
+
+  # The one check to require, so jobs can be added or split freely.
+  ci:
+    if: always()
+    needs: [functions, check-mac, package-mac]
+    runs-on: ubuntu-latest
+    steps:
+      # List what may pass. A job that never got a runner reports neither failure nor cancelled.
+      - name: A required job did not succeed
+        if: needs.functions.result != 'success' || needs.check-mac.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.package-mac.result)
+        run: |
+          echo '${{ toJSON(needs.*.result) }}'
+          exit 1
