@@ -474,13 +474,21 @@ impl Engine {
         let (events, rx) = unbounded_channel();
         let ports = connect(&events, &ui)?;
         let refresh = match startup {
-            Startup::Normal => ports.backend().load().unwrap_or_else(|error| {
-                ui(UiEvent::message(
-                    Level::Error,
-                    error.message("Couldn't restore sign-in."),
-                ));
-                None
-            }),
+            Startup::Normal => {
+                let started = Instant::now();
+                let credentials = ports.backend().load();
+                log.event(
+                    "credential_read",
+                    json!({"elapsed_ms":started.elapsed().as_millis(), "success":credentials.is_ok()}),
+                );
+                credentials.unwrap_or_else(|error| {
+                    ui(UiEvent::message(
+                        Level::Error,
+                        error.message("Couldn't restore sign-in."),
+                    ));
+                    None
+                })
+            }
             Startup::Smoke => None,
         };
         let session = Session::new(refresh);
@@ -534,6 +542,8 @@ impl Engine {
 
     /// Serialize a short synchronous operation with revocation. Do not call back into the engine.
     pub fn with_profile<T>(&self, work: impl FnOnce(&Paths) -> Result<T>) -> Result<T> {
+        // History, attachments and feedback must complete before the updater can exit.
+        let _activity = self.settings_activity()?;
         let profile = self.profile()?;
         let _lease = profile.session.lease(Some(profile.owner))?;
         work(&profile.paths)

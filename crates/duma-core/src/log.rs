@@ -183,6 +183,11 @@ impl log::Log for EventLog {
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        // The updater's raw transport errors may include signed redirect URLs.
+        // The shell records a bounded failure reason and stage separately.
+        if record.target().starts_with("tauri_plugin_updater::") {
+            return;
+        }
         self.event(
             "diagnostic",
             json!({

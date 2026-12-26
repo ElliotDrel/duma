@@ -4,6 +4,7 @@ mod overlay;
 mod update;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use duma_core::dictionary::{Change, Dictionary};
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
@@ -206,10 +207,13 @@ async fn open_attachment(
         .map_err(err)
 }
 
-static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SAVED: u8 = 0;
+const EDITING: u8 = 1;
+const HIDDEN_DRAFT: u8 = 2;
+static MAIN_PENDING: AtomicU8 = AtomicU8::new(SAVED);
+static OVERLAY_PENDING: AtomicU8 = AtomicU8::new(SAVED);
 
-fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
+fn pending_for(label: &str) -> &'static AtomicU8 {
     if label == "overlay" {
         &OVERLAY_PENDING
     } else {
@@ -228,10 +232,18 @@ fn feedback_pending(
     engine: State<'_, Engine>,
     window: tauri::WebviewWindow,
     pending: bool,
+    orphaned: bool,
 ) {
     let engine = engine.scoped(epoch);
     let _ = engine.with_profile(|_| {
-        pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+        let state = if pending {
+            EDITING
+        } else if orphaned {
+            HIDDEN_DRAFT
+        } else {
+            SAVED
+        };
+        pending_for(window.label()).store(state, Ordering::SeqCst);
         Ok(())
     });
 }
@@ -239,7 +251,42 @@ fn feedback_pending(
 fn pending_feedback() -> Option<&'static str> {
     ["overlay", "main"]
         .into_iter()
-        .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
+        .find(|label| pending_for(label).load(Ordering::SeqCst) == EDITING)
+}
+
+// Only an editor still on screen can handle a manual Quit prompt. Failed
+// saves in hidden History rows also block unattended restarts.
+fn unsaved_feedback() -> bool {
+    [&MAIN_PENDING, &OVERLAY_PENDING]
+        .iter()
+        .any(|state| state.load(Ordering::SeqCst) != SAVED)
+}
+
+// A new document has a new JS draft registry. Hiding a window or unmounting
+// a History row does not reload the document, so those drafts still count.
+fn clear_feedback_session(label: &str) {
+    pending_for(label).store(SAVED, Ordering::SeqCst);
+}
+
+#[test]
+fn hidden_drafts_block_an_update_without_prompting_an_unmounted_editor() {
+    for label in ["main", "overlay"] {
+        let draft = pending_for(label);
+        draft.store(EDITING, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), Some(label));
+        assert!(unsaved_feedback(), "visible draft");
+        draft.store(HIDDEN_DRAFT, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), None);
+        assert!(unsaved_feedback(), "hidden draft");
+        draft.store(SAVED, Ordering::SeqCst);
+        assert!(!unsaved_feedback(), "saved");
+    }
+    MAIN_PENDING.store(HIDDEN_DRAFT, Ordering::SeqCst);
+    OVERLAY_PENDING.store(EDITING, Ordering::SeqCst);
+    clear_feedback_session("main");
+    assert_eq!(pending_feedback(), Some("overlay"));
+    clear_feedback_session("overlay");
+    assert!(!unsaved_feedback(), "both documents reloaded");
 }
 
 fn prompt_feedback(app: &AppHandle, label: &str) {
@@ -422,15 +469,34 @@ fn show_main(app: &AppHandle) {
     open_page(app, "history");
 }
 
-fn open_page(app: &AppHandle, page: &str) {
-    if let Some(window) = app.get_webview_window("main") {
+// Acquire the shared guard on the UI thread, where the show actually runs.
+// A queued tray click or overlay callback cannot reopen a hidden window after
+// the updater takes its exclusive reservation.
+fn show_if_running(app: &AppHandle, show: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(engine) = handle.try_state::<Engine>() else {
+            return;
+        };
+        let Ok(_activity) = engine.settings_activity() else {
+            return;
+        };
+        show(&handle);
+    });
+}
+
+fn open_page(app: &AppHandle, page: &'static str) {
+    show_if_running(app, move |app| {
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
         let _ = window.emit("duma://page", page);
         #[cfg(target_os = "macos")]
         let _ = app.show();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-    }
+    });
 }
 
 fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -476,7 +542,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         if startup == Startup::Normal {
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
-                    pending_for(label).store(false, std::sync::atomic::Ordering::SeqCst);
+                    clear_feedback_session(label);
                 }
                 overlay::on_event(&ui_handle, &UiEvent::Idle);
                 overlay::close(&ui_handle);
@@ -564,7 +630,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     // Closing the window leaves the shortcuts active.
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
+        if pending_for(window.label()).load(Ordering::SeqCst) == EDITING {
             prompt_feedback(window.app_handle(), window.label());
             return;
         }
@@ -664,6 +730,14 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| start_app(app, startup))
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                clear_feedback_session(webview.label());
+                if webview.label() == "overlay" && overlay::editing() {
+                    overlay::close(webview.app_handle());
+                }
+            }
+        })
         .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![
             status,
@@ -672,6 +746,7 @@ pub fn run() -> tauri::Result<()> {
             dictionary,
             recent_history,
             reveal_folder,
+            update::release_notes,
             set_version,
             save_feedback,
             attach_feedback,
