@@ -7,11 +7,11 @@ use duma_openai::transcribe;
 use duma_platform::{Focus, InsertReport};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::ports::Ports;
+use super::ports::{Ports, Recorder};
 use super::protected::{self, alternate_math};
 use super::recording::{self, Capture, Chunks};
 use super::selection::{self, capture};
@@ -65,10 +65,17 @@ enum Audio {
 
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
+#[derive(Clone, Copy)]
+enum Polish {
+    Live,
+    Background,
+}
+
 pub(super) enum Ready {
     Cancelled,
     Paste(String),
     Unchanged,
+    Conflict(selection::Conflict),
 }
 
 #[derive(Default)]
@@ -94,6 +101,7 @@ pub(super) struct Job<P> {
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
     audio: Audio,
+    claim: Option<std::sync::Arc<selection::Claim>>,
     capture: Option<Capture>,
     dictionary: std::sync::Arc<crate::dictionary::Dictionary>,
     steps: Vec<(&'static str, String)>,
@@ -117,8 +125,14 @@ impl<P: Ports> Job<P> {
             dictionary: state.dictionary.snapshot(),
             steps: vec![],
             original: None,
+            claim: None,
             evidence: serde_json::Map::new(),
         }
+    }
+
+    pub(super) fn admitted(&mut self, pending: usize) {
+        self.evidence
+            .insert("pending_at_start".into(), json!(pending));
     }
 
     pub(super) fn mark(&mut self, name: &'static str) {
@@ -173,9 +187,9 @@ impl<P: Ports> Job<P> {
         action: Action,
         result: Option<Result<Ready>>,
         last: &mut Last,
-    ) -> Outcome {
+    ) -> Result<Outcome, selection::Conflict> {
         if !self.current() {
-            return Outcome::Cancelled;
+            return Ok(Outcome::Cancelled);
         }
         self.mark("delivery_started");
         let result = match result {
@@ -221,11 +235,12 @@ impl<P: Ports> Job<P> {
                     delivery,
                 })
             }
+            Some(Ok(Ready::Conflict(conflict))) => return Err(conflict),
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
             None | Some(Ok(Ready::Cancelled)) => Ok(Outcome::Cancelled),
         };
-        result.unwrap_or_else(|error| {
+        Ok(result.unwrap_or_else(|error| {
             if error.chain().len() > 1 {
                 self.evidence
                     .insert("cause".into(), json!(format!("{error:#}")));
@@ -236,10 +251,18 @@ impl<P: Ports> Job<P> {
                 stage: self.stage,
                 error: error.to_string(),
             }
-        })
+        }))
     }
 
-    pub(super) async fn finish(mut self, action: Action, outcome: Outcome) -> UiEvent {
+    pub(super) async fn finish(
+        mut self,
+        action: Action,
+        result: Result<Outcome, selection::Conflict>,
+    ) -> UiEvent {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(conflict) => return self.conflict(action, &conflict),
+        };
         self.finish_capture().await;
         self.log(action, &outcome);
         if matches!(action, Action::Dictate | Action::SpellCheck) {
@@ -274,6 +297,42 @@ impl<P: Ports> Job<P> {
                 run_id: matches!(action, Action::Dictate | Action::SpellCheck).then_some(self.id),
                 paste_outcome: delivery.paste_outcome,
             },
+        }
+    }
+
+    fn conflict(&self, action: Action, conflict: &selection::Conflict) -> UiEvent {
+        match conflict {
+            selection::Conflict::Duplicate(id) => {
+                self.snapshot.log.event(
+                    "selection_duplicate",
+                    json!({
+                        "run_id":self.id, "duplicate_of":id, "action":action
+                    }),
+                );
+                UiEvent::message(Level::Info, format!("{} already requested", action.label()))
+            }
+            selection::Conflict::SelectionChanged(id) => {
+                self.snapshot.log.event(
+                    "selection_changed",
+                    json!({"run_id":self.id, "compared_with":id, "action":action}),
+                );
+                UiEvent::message(
+                    Level::Warning,
+                    "Could not confirm the selection. Check the selected text and try again.",
+                )
+            }
+            selection::Conflict::Unverified(id) => {
+                self.snapshot.log.event(
+                    "selection_unverified",
+                    json!({
+                        "run_id":self.id, "compared_with":id, "action":action
+                    }),
+                );
+                UiEvent::message(
+                    Level::Warning,
+                    "Could not verify the field. Try again after the other check finishes.",
+                )
+            }
         }
     }
 
@@ -584,7 +643,10 @@ impl<P: Ports> Job<P> {
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
         let session = std::sync::Arc::clone(&self.snapshot.session);
+        let claims = std::sync::Arc::clone(&self.snapshot.claims);
+        let id = self.id;
         let (
+            claim,
             selection::Capture {
                 focus,
                 focused,
@@ -594,10 +656,23 @@ impl<P: Ports> Job<P> {
             steps,
         ) = tokio::task::spawn_blocking(move || {
             let mut steps = duma_platform::ClipboardTimings::new();
-            let selection = selection::read(&desktop, &settings, &session, &mut steps);
-            (selection, steps)
+            let selection = selection::read(&desktop, action, &settings, &session, &mut steps);
+            let claim = selection.source.as_deref().ok().map(|source| {
+                claims.reserve(&desktop, id, action, &selection.focus, source, || {
+                    !session.account().revoked
+                        && selection
+                            .focus
+                            .replacement_block(&capture(&desktop, &settings), source)
+                            .is_none()
+                })
+            });
+            (claim, selection, steps)
         })
         .await?;
+        self.claim = match claim.transpose() {
+            Ok(claim) => claim,
+            Err(conflict) => return Ok(Ready::Conflict(conflict)),
+        };
         if !steps.is_empty() {
             self.evidence.insert("copy_timings".into(), json!(steps));
         }
@@ -609,16 +684,6 @@ impl<P: Ports> Job<P> {
             .insert("selection_source".into(), trace["method"].clone());
         self.evidence.insert("capture".into(), trace);
         let source = source?;
-        ensure!(!source.trim().is_empty(), "Select some text first.");
-        ensure!(
-            source.chars().count() <= 20_000,
-            "That selection is too long to {}.",
-            if action == Action::SolveMath {
-                "solve"
-            } else {
-                "spell check"
-            }
-        );
         let protected = protected::Protected::new(&source)?;
         if action == Action::SolveMath {
             let output =
@@ -644,7 +709,10 @@ impl<P: Ports> Job<P> {
         // the user cancels the request while it is still running.
         self.evidence
             .insert("input_equals".into(), json!(source.matches('=').count()));
-        let result = self.polish("spellcheck", source, focus, None).await;
+        let result = {
+            let _permit = self.polish_slot(Polish::Background).await;
+            self.polish("spellcheck", source, focus, None).await
+        };
         self.evidence.insert("spell_input".into(), json!(source));
         let solve = self.math_enabled(Action::SpellCheck);
         let result = result.and_then(|output| {
@@ -785,11 +853,16 @@ impl<P: Ports> Job<P> {
             json!(self.snapshot.settings.microphone.is_some()),
         );
         self.mark("mic_opening");
-        let stop = self
-            .ports
-            .record(self.snapshot.settings.microphone.take(), chunks)
-            .inspect_err(|_| self.mark("mic_open_failed"))
-            .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
+        let recorder = Recorder::open(
+            &self.snapshot.microphone,
+            &self.ports,
+            self.snapshot.settings.microphone.take(),
+            chunks,
+            &release,
+        )
+        .await
+        .inspect_err(|_| self.mark("mic_open_failed"))
+        .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
         let mut live = self.start_live(rx);
@@ -799,7 +872,9 @@ impl<P: Ports> Job<P> {
                 .insert("key_released", at.duration_since(self.at).as_millis());
         }
         self.mark("mic_stopping");
-        let (samples, stats) = stop().inspect_err(|_| self.mark("mic_stop_failed"))?;
+        let (samples, stats) = recorder
+            .stop()
+            .inspect_err(|_| self.mark("mic_stop_failed"))?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
@@ -819,7 +894,9 @@ impl<P: Ports> Job<P> {
         self.note_focus(&focus);
         self.stage = Stage::Polish;
         self.working("Cleaning up");
-        let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
+        let output = self
+            .clean(&spoken, &focus, before_cursor.as_deref(), Polish::Live)
+            .await;
         Ok(Ready::Paste(output))
     }
 
@@ -931,7 +1008,38 @@ impl<P: Ports> Job<P> {
         output
     }
 
-    async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
+    // Start the polish deadline only after the request has a slot.
+    async fn polish_slot(
+        &mut self,
+        kind: Polish,
+    ) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
+        self.mark("polish_queued");
+        // Queue slow checks and retries before they can consume the last live slot.
+        let background = match kind {
+            Polish::Live => None,
+            Polish::Background => Some(
+                std::sync::Arc::clone(&self.snapshot.background_slots)
+                    .acquire_owned()
+                    .await
+                    .expect("the background queue is never closed"),
+            ),
+        };
+        let permit = std::sync::Arc::clone(&self.snapshot.polish_slots)
+            .acquire_owned()
+            .await
+            .expect("the polish queue is never closed");
+        self.mark("polish_admitted");
+        (background, permit)
+    }
+
+    async fn clean(
+        &mut self,
+        spoken: &str,
+        focus: &Focus,
+        before_cursor: Option<&str>,
+        kind: Polish,
+    ) -> String {
+        let _permit = self.polish_slot(kind).await;
         // Match the live transcript's three-second completion budget. Waiting
         // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
@@ -1074,6 +1182,7 @@ impl<P: Ports> Job<P> {
             .insert("transcript".into(), json!({"text": raw}));
         // A manual retry should report failure rather than silently use local cleanup.
         let spoken = raw.trim();
+        let _permit = self.polish_slot(Polish::Background).await;
         match self.polish("dictate", spoken, focus, None).await {
             Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
                 Ok(()) => Outcome::Retried { output_text },
@@ -1103,7 +1212,7 @@ impl<P: Ports> Job<P> {
         drop(tx);
         match self.transcript(&mut live).await {
             Ok(spoken) => Outcome::Retried {
-                output_text: self.clean(&spoken, focus, None).await,
+                output_text: self.clean(&spoken, focus, None, Polish::Background).await,
             },
             Err(error) => Outcome::Failed {
                 stage: Stage::Transcription,
