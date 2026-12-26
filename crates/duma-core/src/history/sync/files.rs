@@ -1,8 +1,9 @@
 //! Only submitted feedback can reference files. Never enumerate the feedback tree.
 use super::{Feedback, Paths, Result, Row, Uuid, Value, ensure, fs, json};
-use crate::history::{attachment, attachment_dir};
+use crate::history::{attachment_dir, attachment_files, named_attachment};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
+    borrow::Cow,
     io::{Cursor, ErrorKind, Write},
     path::{Path, PathBuf},
 };
@@ -12,6 +13,10 @@ const MAX: usize = 8 * 1024 * 1024;
 // Check the container, not just a suffix or the PNG signature. Reject trailing
 // streams, arbitrary private chunks, text payloads and animation.
 pub(super) fn permitted(name: &str, bytes: &[u8]) -> bool {
+    matches!(upload(name, bytes), Some(Cow::Borrowed(_)))
+}
+
+fn upload<'a>(name: &str, bytes: &'a [u8]) -> Option<Cow<'a, [u8]>> {
     let stem = name
         .split('.')
         .next()
@@ -31,7 +36,7 @@ pub(super) fn permitted(name: &str, bytes: &[u8]) -> bool {
         || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name)
         || bytes.len() > MAX
     {
-        return false;
+        return None;
     }
     let extension = Path::new(name)
         .extension()
@@ -39,43 +44,56 @@ pub(super) fn permitted(name: &str, bytes: &[u8]) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     if matches!(extension.as_str(), "txt" | "md") {
-        return std::str::from_utf8(bytes)
+        return (std::str::from_utf8(bytes)
             .is_ok_and(|s| s.chars().all(|c| !c.is_control() || c.is_whitespace()))
             && !bytes.starts_with(b"RIFF")
             && !bytes.starts_with(b"ID3")
             && !bytes.starts_with(b"OggS")
-            && !bytes.starts_with(b"fLaC");
+            && !bytes.starts_with(b"fLaC"))
+        .then_some(Cow::Borrowed(bytes));
     }
     if extension != "png" || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return false;
+        return None;
     }
-    let mut rest = &bytes[8..];
-    while let Some(header) = rest.get(..8) {
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let Some(next) = usize::try_from(len)
-            .ok()
-            .and_then(|n| n.checked_add(12))
-            .and_then(|n| rest.get(n..))
-        else {
-            return false;
-        };
-        match &header[4..] {
-            b"IEND" if next.is_empty() && len == 0 => break,
-            b"IHDR" | b"PLTE" | b"IDAT" | b"tRNS" | b"gAMA" | b"pHYs" | b"sRGB" | b"cHRM"
-            | b"iCCP" | b"sBIT" | b"bKGD" => rest = next,
-            _ => return false,
+    // Keep pixel and colour data byte-for-byte. Remove screenshot metadata
+    // on upload only. Never accept an unscreened remote copy on download.
+    let mut clean = Vec::new();
+    let mut keep_from = 0;
+    let mut offset = 8;
+    loop {
+        let header = bytes.get(offset..offset + 8)?;
+        let len = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let end = (offset + 12).checked_add(usize::try_from(len).ok()?)?;
+        if end > bytes.len() {
+            return None;
         }
+        match &header[4..] {
+            b"IEND" if end == bytes.len() && len == 0 => break,
+            b"IHDR" | b"PLTE" | b"IDAT" | b"tRNS" | b"gAMA" | b"pHYs" | b"sRGB" | b"cHRM"
+            | b"iCCP" | b"sBIT" | b"bKGD" => {}
+            b"eXIf" | b"iTXt" | b"iDOT" | b"tEXt" | b"zTXt" | b"tIME" => {
+                clean.extend_from_slice(&bytes[keep_from..offset]);
+                keep_from = end;
+            }
+            _ => return None,
+        }
+        offset = end;
     }
-    let Ok(mut reader) = png::Decoder::new(Cursor::new(bytes)).read_info() else {
-        return false;
+    let screened = if keep_from == 0 {
+        Cow::Borrowed(bytes)
+    } else {
+        clean.extend_from_slice(&bytes[keep_from..]);
+        Cow::Owned(clean)
     };
-    let Some(size) = reader
+    let mut reader = png::Decoder::new(Cursor::new(screened.as_ref()))
+        .read_info()
+        .ok()?;
+    let size = reader
         .output_buffer_size()
-        .filter(|n| *n <= 128 * 1024 * 1024)
-    else {
-        return false;
-    };
-    reader.next_frame(&mut vec![0; size]).is_ok() && reader.finish().is_ok()
+        .filter(|n| *n <= 128 * 1024 * 1024)?;
+    reader.next_frame(&mut vec![0; size]).ok()?;
+    reader.finish().ok()?;
+    Some(screened)
 }
 
 pub(super) fn pack(paths: &Paths, row: &mut Row) -> Result<()> {
@@ -84,16 +102,14 @@ pub(super) fn pack(paths: &Paths, row: &mut Row) -> Result<()> {
     let mut kept = vec![];
     let mut files = json!({});
     for file in feedback.attachments {
-        let path = attachment(paths, row.id, file.id)?;
-        ensure!(
-            path.file_name().and_then(|s| s.to_str()) == Some(file.name.as_str()),
-            "invalid attachment"
-        );
+        let path = named_attachment(paths, row.id, &file)?;
         if path.metadata()?.len() > u64::try_from(MAX - used)? {
             continue;
         }
         let bytes = fs::read(path)?;
-        if permitted(&file.name, &bytes) && bytes.len() <= MAX - used {
+        if let Some(bytes) = upload(&file.name, &bytes)
+            && bytes.len() <= MAX - used
+        {
             used += bytes.len();
             files[file.id.to_string()] = json!(STANDARD.encode(bytes));
             kept.push(file);
@@ -140,14 +156,14 @@ impl Incoming {
                 Err(e) => return Err(e.into()),
             }
         }
-        // History opens the first directory entry. Reuse only an exact match.
-        let mut entries = fs::read_dir(dir)?;
+        // Ignore thumbnail indexes, just as History does.
+        let mut entries = attachment_files(dir)?;
         if let Some(entry) = entries.next().transpose()? {
             return Ok(entries.next().transpose()?.is_none()
                 && entry.file_name() == name
                 && entry.file_type()?.is_file()
-                && entry.metadata()?.len() == u64::try_from(bytes.len())?
-                && fs::read(entry.path())? == bytes);
+                && entry.metadata()?.len() <= u64::try_from(MAX)?
+                && upload(name, &fs::read(entry.path())?).as_deref() == Some(bytes));
         }
 
         // Stage beside the directory so even a crash cannot expose a partial
@@ -223,4 +239,61 @@ pub(super) fn unpack(
     data["feedback"] = json!(feedback);
     data.as_object_mut().map(|map| map.remove("files"));
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_metadata_is_stripped_only_for_upload() {
+        let mut image = vec![];
+        let mut encoder = png::Encoder::new(&mut image, 2, 1).write_header().unwrap();
+        encoder.write_image_data(&[1, 2]).unwrap();
+        encoder.finish().unwrap();
+        let mut shot = image.clone();
+        // Synthetic eXIf, iTXt and iDOT between IHDR and IDAT.
+        shot.splice(33..33, STANDARD.decode("AAAADmVYSWZJSSoACAAAAAAAAAAAAG/KXEcAAAARaVRYdFRpdGxlAAAAAABwcml2YXRlPWbA/wAAABxpRE9UAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEIWCdA=").unwrap());
+        assert_eq!(
+            upload("Screen Shot.png", &shot).as_deref(),
+            Some(image.as_slice())
+        );
+        assert!(!permitted("Screen Shot.png", &shot));
+        assert!(permitted("Screen Shot.png", &image));
+        shot.extend_from_slice(b"extra");
+        assert!(upload("Screen Shot.png", &shot).is_none());
+    }
+
+    #[test]
+    fn desktop_indexes_are_not_feedback_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        let run = Uuid::now_v7();
+        let id = Uuid::now_v7();
+        let folder = attachment_dir(&paths, run, id);
+        fs::create_dir_all(&folder).unwrap();
+        for name in [".DS_Store", "Thumbs.db"] {
+            fs::write(folder.join(name), b"private").unwrap();
+        }
+        fs::write(folder.join("note.txt"), b"test").unwrap();
+        let mut row = Row {
+            id: run,
+            kind: "feedback".into(),
+            revision: Uuid::now_v7(),
+            seq: 0,
+            data: json!({"feedback":{"note":"","helpful":true,"attachments":[{"name":"note.txt","id":id}]}}),
+        };
+        pack(&paths, &mut row).unwrap();
+        assert_eq!(
+            row.data["files"],
+            json!({(id.to_string()):STANDARD.encode("test")})
+        );
+        assert!(
+            Incoming::default()
+                .install(&paths, &folder, "note.txt", b"test")
+                .unwrap()
+        );
+    }
 }

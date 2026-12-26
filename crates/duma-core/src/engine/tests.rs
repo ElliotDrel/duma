@@ -41,6 +41,7 @@ fn stored(owner: Uuid, refresh: &str) -> String {
 struct World {
     owner: Uuid,
     held_sync: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
+    sync_rows: Vec<Value>,
     bindings: Vec<(String, String)>,
     listener: Listener,
     keychain: Option<String>,
@@ -190,7 +191,9 @@ impl Backend for Fake {
                 entered.send(()).unwrap();
                 let _ = release.await;
             }
-            return Ok(json!({"owner":self.world().owner,"rows":[],"more":false}));
+            let mut w = self.world();
+            let rows = std::mem::take(&mut w.sync_rows);
+            return Ok(json!({"owner":w.owner,"rows":rows,"more":false}));
         }
         // A concurrent request may refresh access before this reply arrives.
         if !path.starts_with("/auth/v1/token?") {
@@ -1775,6 +1778,78 @@ fn paste_last_uses_newer_cloud_run() {
     rig.warm_cloud_dictation("Cloud", "cloud");
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "cloud");
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "Cloud");
+}
+
+#[test]
+fn newer_synced_history_respects_pending_recovery_and_local_start_order() {
+    let rig = Rig::new();
+    rig.fake.world().unverified = true;
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.fake.world().unverified = false;
+    rig.warm_cloud_dictation("Cloud", "cloud");
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+
+    // A newer local shortcut finished without replacing either slot.
+    rig.fake.world().selection = "unchanged".into();
+    rig.fake.world().answer = "unchanged".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    for (action, text) in [
+        (Action::PasteLast, "Hello, world!"),
+        (Action::PasteRaw, "hello world"),
+    ] {
+        rig.press(action);
+        rig.assert_pasted(&rig.finish(), text);
+    }
+}
+
+#[test]
+fn both_shortcuts_use_newer_synced_history_while_latest_is_stalled() {
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.held_sync = Some((entered, wait));
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    let paths = rig.client().protected_paths().unwrap();
+    let id = Uuid::now_v7();
+    let row = cloud_dictation(id, " two plus two ", " 2+2=4 ");
+    let mut run = terminal_response(&json!({}), &row)[0]["records"][0].take();
+    run["seq"] = json!(1);
+    run["data"]["evidence"]["steps"] = json!([["AI polish", " 2+2= "], ["Math", " 2+2=4 "]]);
+    let choice = json!({"kind":"choice","id":id,"revision":Uuid::now_v7(),"seq":2,
+        "data":{"run":id,"edits":1}});
+    rig.fake.world().sync_rows = vec![run, choice];
+    release.send(()).unwrap();
+    rig.until(|event| matches!(event, UiEvent::Synced));
+    assert_eq!(history::require_run(&paths, id).unwrap().selected, Some(1));
+
+    // The ordinary sync page is committed. Neither a live reply nor a log
+    // flush can supply this result while the shortcuts run.
+    let (block, blocked) = mpsc::channel();
+    rig.fake.world().blocked = Some((Block::Latest, block));
+    let resume = rig.engine.log.pause();
+    for (action, text) in [
+        (Action::PasteRaw, " two plus two "),
+        (Action::PasteLast, " 2+2= "),
+    ] {
+        rig.press(action);
+        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+        rig.assert_pasted(&rig.finish(), text);
+    }
+    history::set_version(&paths, id, Version::Polished).unwrap();
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), " 2+2=4 ");
+    drop(resume);
+    for run in &rig.runs()[1..] {
+        assert_eq!(run["evidence"]["source_run_id"], json!(id));
+        assert!(run["timings"]["newest_timeout"].is_number());
+    }
 }
 
 #[tokio::test]
@@ -2529,9 +2604,13 @@ fn a7_recheck_exclusions_when_focus_changes_before_paste() {
 enum Block {
     Live,
     Model,
+    Latest,
 }
 impl Fake {
     async fn wait_for_server(&self, path: &str) -> Result<Option<String>, Error> {
+        if path == "/rest/v1/rpc/latest_writing" {
+            self.pause(Block::Latest).await;
+        }
         if path == "/functions/v1/token" {
             let wait = self.world().secret_wait.take();
             if let Some((started, resume)) = wait {
