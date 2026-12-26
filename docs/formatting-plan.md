@@ -4,7 +4,7 @@
 
 ## How to preserve a selection
 
-Duma’s [selection reader](../crates/duma-core/src/engine/job.rs#L72-L106) and [Mac paste path](../crates/duma-platform/src/macos.rs#L685-L716) work with strings. Restoring the clipboard protects its previous owner. It cannot recover the document’s discarded styles.
+Duma’s [selection reader](../crates/duma-core/src/engine/job.rs#L72-L106) and [insertion and verification path](../crates/duma-platform/src/insert.rs#L227-L297) work with strings. Restoring the clipboard protects its previous owner. It cannot recover the document’s discarded styles.
 
 1. **Measure first.** Inspect available Mac pasteboard types and Accessibility ranges in disposable editors. Compare a native edit of only the changed range with ordinary paste. Avoid a forced Copy on the plain path. Abort safely if the clipboard cannot be protected.
 2. **Protect literal content.** Use Universal Spell Check’s [formatting rules](https://github.com/ElliotDrel/Universal-Spell-Check/blob/4f744a8a76eada8bf3e3cbd8cc530386d9861877/docs/formatting.md) and [validation](https://github.com/ElliotDrel/Universal-Spell-Check/blob/4f744a8a76eada8bf3e3cbd8cc530386d9861877/rust/src/core.rs#L121-L145). Protect URLs, paths, identifiers and references before correction. Reject missing or duplicated placeholders. Restore exact tabs, trailing spaces and intentional breaks. Exercise [non-chaining aliases](https://github.com/ElliotDrel/Universal-Spell-Check/blob/4f744a8a76eada8bf3e3cbd8cc530386d9861877/rust/src/core.rs#L149-L219) with the [dictionary](vision.md#personal-dictionary).
@@ -30,6 +30,6 @@ Start with [replay](https://github.com/ElliotDrel/Universal-Spell-Check/blob/4f7
 
 ## Evidence for sign-off
 
-Replay failures before native tests. In each approved unsent editor, inspect the rendered result and copy it back. Compare exact text, structure, styles and destinations. Check that one Undo restores the original and the clipboard survives. Include focus movement during correction and during the fallback prompt, a failed clipboard backup, large edits and ambiguous repeated words.
+Replay failures before native tests. In each approved unsent editor, inspect the rendered result and verify the original clipboard contents before copying the result back. Compare exact text, structure, styles and destinations. Check that one Undo restores the original. Include focus movement during correction and during the fallback prompt, a failed clipboard backup, large edits and ambiguous repeated words.
 
 Record app and version, method, fallback reason, confirmation and missing coverage. Compare median and p95 shortcut-to-insertion times with plain delivery. A sent paste alone cannot establish success. Add each new failure to replay before fixing it. Keep private documents and screenshots out of repository fixtures.
