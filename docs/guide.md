@@ -90,7 +90,7 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
-Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
+Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma downloads newer stable releases, verifies the package and signed version, then waits for ten quiet seconds after writing or leaving Settings. Sign-in, microphone tests, History writes, edits to Settings, an open feedback pill or unsaved feedback also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Open **Settings** and choose **Release notes** beside the version to see what changed. Dev builds never auto-update.
 
 **Production remains on hold.** Complete the [release setup and disposable rehearsal](releasing.md) with separate authorization before rollout. Public launch is a separate decision.
 

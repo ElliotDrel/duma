@@ -1272,6 +1272,34 @@ fn credentials_stay_out_of_logs_settings_and_status() {
 }
 
 #[test]
+fn device_log_times_credentials_and_omits_sensitive_updater_diagnostics() {
+    let rig = Rig::new();
+    ::log::Log::log(
+        &rig.engine.log,
+        &::log::Record::builder()
+            .target("tauri_plugin_updater::updater")
+            .args(format_args!("synthetic-redirect-token"))
+            .build(),
+    );
+    rig.engine.log.flush().recv().unwrap();
+    let mut timed = 0;
+    for entry in std::fs::read_dir(rig.dir.path().join("device-logs")).unwrap() {
+        let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!lines.contains("synthetic-redirect-token"));
+        assert!(!lines.contains("fake-credential"));
+        for line in lines.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            if event["event"] == "credential_read" {
+                assert!(event["elapsed_ms"].is_u64());
+                assert_eq!(event["success"], true);
+                timed += 1;
+            }
+        }
+    }
+    assert_eq!(timed, 1);
+}
+
+#[test]
 fn smoke_never_reads_a_saved_credential() {
     let fake = Fake::default();
     fake.world().keychain = Some("test-credential".into());
@@ -1845,6 +1873,7 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
             .is_err()
     );
     assert!(engine.settings_activity().is_err());
+    assert!(engine.with_profile(|_| Ok(())).is_err());
     // The status reply is ordered after all three presses.
     assert!(engine.status().unwrap().signed_in);
     assert_eq!(rig.fake.world().recordings, 0);
@@ -1853,6 +1882,28 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
     drop(restart);
     engine.set_settings(engine.settings().unwrap()).unwrap();
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+}
+
+#[test]
+fn restart_waits_for_history_writes_and_their_data_survives_a_failed_install() {
+    let rig = Rig::new();
+    let engine = &rig.engine;
+    engine
+        .with_profile(|paths| {
+            assert!(
+                engine.activity.try_write().is_err(),
+                "writing a feedback draft"
+            );
+            std::fs::write(paths.root.join("draft"), "saved")?;
+            Ok(())
+        })
+        .unwrap();
+    let reservation = rig.reserve_restart().unwrap();
+    drop(reservation);
+    let draft = engine
+        .with_profile(|paths| Ok(std::fs::read_to_string(paths.root.join("draft"))?))
+        .unwrap();
+    assert_eq!(draft, "saved");
 }
 
 #[test]

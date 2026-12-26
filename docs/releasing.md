@@ -33,3 +33,12 @@ Keep [backend changes](../supabase/README.md) additive and compatible with insta
 - Before any tag exists, restart with a fresh dispatch and approvals after checking state.
 - After a tag or draft exists, leave it intact. Inspect remote assets, migration history and deployed functions with authorization. Never retarget, overwrite or reuse a draft. Repair partial changes with a forward migration or compatible function fix, bump the patch version and seek fresh approval. Never reset production data.
 - After publication, ship a higher version. A production rollback requires its own approval. Verify the live feed and previous client compatibility before declaring recovery.
+
+### Mac update rehearsal
+
+Use an authorized isolated Mac profile and two approved builds from the same signing identity. Require consent in the app before using new permissions, expanding collection or applying an irreversible migration. If a change cannot wait for consent, keep it off the automatic update feed. Publishing a version never grants consent for a writer.
+
+1. On both bundles run `codesign --verify --strict "$app"` and compare `codesign -d -r- "$app" 2>&1`, entitlements, identifier and certificate. A matching leaf certificate alone did not prevent a [previous Keychain prompt](https://github.com/ElliotDrel/duma/issues/40).
+2. Start with an empty profile. Verify sign-in, microphone and Accessibility access, then dictate and check a selection. Record the version and the `credential_read.elapsed_ms` device event separately from `engine_started`. The timing covers startup credential retrieval, including the local sign-out check. Never copy credentials into evidence.
+3. Exercise offline, missing-manifest, bad-signature and interrupted-download cases against a disposable feed. Inspect `update_failed.stage` and `error` under `device-logs/`. Keep writing. Interrupt the installer in the disposable profile, verify the installed path and launch the surviving signed bundle. If automatic restoration failed, preserve `previous_app` and seek approval before restoring it. Never reset the profile.
+4. With a valid update waiting, verify no restart during capture, pending insertion, sign-in, a Settings edit or unsaved feedback in either window. Finish the work. After restart verify the new version, login, permissions, shortcuts, recordings, preferences, feedback and History. Repeat dictation and spell check. Open **Release notes** from Settings.

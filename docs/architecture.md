@@ -59,6 +59,12 @@ The current build has no personal dictionary, threads, voice edits, presets, und
 - **Feedback.** Save a rating immediately on click. Sync the temporary file, rename it and sync its directory before reporting success on Mac. Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. The pill and History share a feedback editor. Save notes on Done, on leaving and every 15 seconds while dirty. Attachments live in `feedback/{run_id}/{attachment_id}/`. Duma does not upload feedback or use it to update the model automatically.
 - **Credentials.** The OpenAI API key stays on the backend. Duma keeps session credentials out of Settings and logs.
 
+## Stable updates
+
+Only a normal production launch starts the updater. Every four hours the desktop checks the GitHub release feed and accepts only newer stable versions and the matching [release artifact](releasing.md). The feed and package each have a five-minute timeout. Tauri verifies both the bytes and signed version before installation. It downloads in the background and keeps the package in memory. If work continues until the next check, it discards the download and checks the feed again.
+
+The engine grants an exclusive restart reservation only when idle. Profile edits, settings, sign-in and mic tests hold a shared reservation while they run. The updater checks the main window, feedback editor and pending feedback both before and after reserving. A failed feedback draft still in memory blocks automatic restart even when its History row is hidden. A failed install releases the reservation. If Tauri reports the old bundle could not be restored, Duma logs the backup path and stops automatic attempts for that process. See [recovery](releasing.md#mac-update-rehearsal).
+
 ## Diagnosing a recent miss
 
 Start with `accounts/{user_id}/logs/duma-YYYY-MM-DD.jsonl` for a signed-in run or `unowned/logs/duma-YYYY-MM-DD.jsonl` for signed-out math. Check the file near the reported time. Match `shortcut_pressed` and `run_completed` by `run_id`, and use the process ID to find `engine_started` for the macOS version and signed build revision. A start without completion can indicate an interruption. Check the channel-level `device-logs/` folder for a nearby `panic` record.

@@ -120,6 +120,10 @@ pub(super) fn feedback_editor(
     }
 }
 
+pub(super) fn editing() -> bool {
+    EDITING.load(Ordering::SeqCst)
+}
+
 pub(super) fn show_editor(app: &AppHandle) {
     EDITING.store(true, Ordering::SeqCst);
     show(app, Some(EDITOR));

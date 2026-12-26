@@ -4,6 +4,7 @@ mod overlay;
 mod update;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::history;
@@ -188,10 +189,13 @@ async fn open_attachment(
         .map_err(err)
 }
 
-static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SAVED: u8 = 0;
+const EDITING: u8 = 1;
+const HIDDEN_DRAFT: u8 = 2;
+static MAIN_PENDING: AtomicU8 = AtomicU8::new(SAVED);
+static OVERLAY_PENDING: AtomicU8 = AtomicU8::new(SAVED);
 
-fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
+fn pending_for(label: &str) -> &'static AtomicU8 {
     if label == "overlay" {
         &OVERLAY_PENDING
     } else {
@@ -210,10 +214,18 @@ fn feedback_pending(
     engine: State<'_, Engine>,
     window: tauri::WebviewWindow,
     pending: bool,
+    orphaned: bool,
 ) {
     let engine = engine.scoped(epoch);
     let _ = engine.with_profile(|_| {
-        pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+        let state = if pending {
+            EDITING
+        } else if orphaned {
+            HIDDEN_DRAFT
+        } else {
+            SAVED
+        };
+        pending_for(window.label()).store(state, Ordering::SeqCst);
         Ok(())
     });
 }
@@ -221,7 +233,30 @@ fn feedback_pending(
 fn pending_feedback() -> Option<&'static str> {
     ["overlay", "main"]
         .into_iter()
-        .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
+        .find(|label| pending_for(label).load(Ordering::SeqCst) == EDITING)
+}
+
+// Only an editor still on screen can handle a manual Quit prompt. Failed
+// saves in hidden History rows also block unattended restarts.
+fn unsaved_feedback() -> bool {
+    [&MAIN_PENDING, &OVERLAY_PENDING]
+        .iter()
+        .any(|state| state.load(Ordering::SeqCst) != SAVED)
+}
+
+#[test]
+fn hidden_drafts_block_an_update_without_prompting_an_unmounted_editor() {
+    for label in ["main", "overlay"] {
+        let draft = pending_for(label);
+        draft.store(EDITING, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), Some(label));
+        assert!(unsaved_feedback(), "visible draft");
+        draft.store(HIDDEN_DRAFT, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), None);
+        assert!(unsaved_feedback(), "hidden draft");
+        draft.store(SAVED, Ordering::SeqCst);
+        assert!(!unsaved_feedback(), "saved");
+    }
 }
 
 fn prompt_feedback(app: &AppHandle, label: &str) {
@@ -457,7 +492,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         if startup == Startup::Normal {
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
-                    pending_for(label).store(false, std::sync::atomic::Ordering::SeqCst);
+                    pending_for(label).store(SAVED, Ordering::SeqCst);
                 }
                 overlay::on_event(&ui_handle, &UiEvent::Idle);
                 overlay::close(&ui_handle);
@@ -547,7 +582,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     // Closing the window leaves the shortcuts active.
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
+        if pending_for(window.label()).load(Ordering::SeqCst) == EDITING {
             prompt_feedback(window.app_handle(), window.label());
             return;
         }
@@ -622,6 +657,7 @@ pub fn run() -> tauri::Result<()> {
             save_settings,
             recent_history,
             reveal_folder,
+            update::release_notes,
             set_version,
             save_feedback,
             attach_feedback,
