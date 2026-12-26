@@ -5,7 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
 export type Attachment = { id: string; name: string };
-export type Rating = { helpful: boolean; note: string; attachments?: Attachment[] };
+export type Rating = { version?: number; helpful: boolean; note: string; attachments?: Attachment[] };
 
 export type HistoryItem = {
   id: string;
@@ -60,8 +60,8 @@ export type Status = {
 export type UiEvent =
   | { type: "listening" | "hands_free" }
   | { type: "working"; label: string }
-  | { type: "secondary"; label: string; level: "info" | "warning" | "error"; working: boolean }
-  | { type: "done"; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
+  | { type: "secondary"; run_id: string | null; label: string; level: "info" | "warning" | "error"; working: boolean }
+  | { type: "done"; action: string; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
@@ -109,6 +109,7 @@ export const api = {
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
+  feedbackResult: (id: string) => invoke<HistoryItem>("feedback_result", { id }),
   feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard", expected?: Rating | null) => invoke<void>("save_feedback", { id, feedback, purpose, expected }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),

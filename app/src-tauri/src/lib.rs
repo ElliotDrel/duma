@@ -118,6 +118,19 @@ async fn recent_history(
 }
 
 #[tauri::command]
+async fn feedback_result(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+) -> CommandResult<history::HistoryItem> {
+    let engine = engine.scoped(epoch);
+    engine.flush_log();
+    engine
+        .with_profile(|paths| history::require_run(paths, id).map_err(Into::into))
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn set_version(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
@@ -705,6 +718,7 @@ pub fn run() -> tauri::Result<()> {
             reveal_folder,
             set_version,
             save_feedback,
+            feedback_result,
             attach_feedback,
             open_attachment,
             feedback_pending,

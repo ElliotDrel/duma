@@ -32,13 +32,16 @@ void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-sa
 type Props = {
   id: string;
   initial: Rating | null;
+  version?: number;
   backupNote?: Rating | null;
   compact?: boolean;
   onEditing?: (editing: boolean) => void;
 };
 
-export function Feedback({ id, initial, backupNote, compact = false, onEditing }: Props) {
-  const orphan = orphans.get(id);
+export function Feedback({ id, version, initial, backupNote, compact = false, onEditing }: Props) {
+  const orphanKey = id + ":" + (version ?? "final");
+  const orphan = orphans.get(orphanKey);
+  const [shortcut, setShortcut] = useState("");
   const [rating, setRating] = useState(orphan ?? initial);
   const [editing, setEditing] = useState(!!orphan);
   const [prompt, setPrompt] = useState(false);
@@ -83,10 +86,10 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
           committed.current = next;
           submitted.current = true;
         }
-        if (purpose === "rating") committed.current = { note: "", ...committed.current, helpful: next.helpful };
+        if (purpose === "rating") committed.current = { note: "", ...committed.current, version: next.version, helpful: next.helpful };
         if (backedUp) local.current = next;
         saved.current = next;
-        orphans.delete(id);
+        orphans.delete(orphanKey);
       }
       if (queued.current !== next || writes.current !== active) return;
       queued.current = null;
@@ -101,11 +104,14 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   }
 
   function edit(helpful: boolean) {
-    if (!editing && local.current) change({ ...local.current, helpful: rating?.helpful ?? helpful });
+    if (!editing && local.current) change({ ...local.current, version, helpful: rating?.helpful ?? helpful });
     if (draft.current?.helpful !== helpful) {
-      change({ note: "", ...draft.current, helpful });
+      change({ note: "", ...draft.current, version, helpful });
       void save("rating");
     }
+    if (!helpful) void api.settings().then(settings => {
+      setShortcut(keyboard.display(settings.hotkeys.dictate));
+    }).catch(() => setShortcut(""));
     setEditing(true);
     onEditing?.(true);
     setPrompt(false);
@@ -114,6 +120,12 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
 
   async function done() {
     if (uploading.current) return;
+    // A quick dismissal of the optional note must never replace a previously
+    // submitted correction with the pill's empty editor.
+    if (compact && !draft.current?.note && !draft.current?.attachments?.length && !local.current) {
+      await writes.current;
+      if (saved.current === draft.current) { close(); return; }
+    }
     await save("submit");
     if (!submitted.current || saved.current !== draft.current || queued.current) return;
     close();
@@ -137,7 +149,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     setRating(saved.current);
     setStatus("Saved");
     setFileError("");
-    orphans.delete(id);
+    orphans.delete(orphanKey);
     guard(id, false);
     setPrompt(false);
     setEditing(false);
@@ -157,11 +169,11 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   // `orphans` and drop the guard once the last save and upload have settled.
   function release() {
     if (mounted.current || uploading.current) return;
-    if (draft.current && draft.current !== saved.current) orphans.set(id, draft.current);
+    if (draft.current && draft.current !== saved.current) orphans.set(orphanKey, draft.current);
     guard(id, false);
   }
   const adopt = useEffectEvent(() => {
-    if (!orphans.delete(id)) return;
+    if (!orphans.delete(orphanKey)) return;
     guard(id, true);
     onEditing?.(true);
   });
@@ -179,13 +191,21 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   }, [id]);
 
   useEffect(() => {
-    if (editing || pending.has(id) || !initial) return;
+    if (editing || pending.has(id)) return;
+    local.current = backupNote;
     draft.current = committed.current = saved.current = initial;
     setRating(initial);
-  }, [initial]);
+  }, [initial, backupNote]);
 
   useEffect(() => {
     receive.set(id, (next, discarded) => {
+      if (next && next.version !== version) {
+        if (!editing && !pending.has(id)) {
+          committed.current = draft.current = saved.current = null;
+          setRating(null);
+        }
+        return;
+      }
       if (discarded) {
         const previous = local.current;
         const matchesBackup = previous && draft.current && previous.helpful === draft.current.helpful &&
@@ -204,7 +224,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       setRating(next);
     });
     return () => { receive.delete(id); };
-  }, [id]);
+  }, [id, editing, version]);
 
   useEffect(() => {
     if (!editing) return;
@@ -221,10 +241,6 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     });
     const outside = (event: MouseEvent) => {
       if (root.current?.contains(event.target as Node)) return;
-      if (pending.has(id)) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
       leave();
     };
     window.addEventListener("blur", leave);
@@ -264,8 +280,8 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
 
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">
-      {rating && !editing && !compact && <button onClick={() => edit(rating.helpful)}>
-        {local.current ? "Resume draft" : rating.note || rating.attachments?.length ? "Edit note" : "Add note"}
+      {(rating || local.current) && !editing && !compact && <button onClick={() => edit((rating ?? local.current)!.helpful)}>
+        {local.current ? "Resume draft" : rating?.note || rating?.attachments?.length ? "Edit note" : "Add note"}
       </button>}
       {[true, false].map(helpful => {
         const label = helpful ? "Helpful" : "Needs work";
@@ -282,8 +298,11 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       })}
     </div>
     {editing && rating && <div className="feedback-note">
+      {!rating.helpful && <label className="correction-hint">
+        Optional correction or explanation{shortcut && <> · Hold <kbd>{shortcut}</kbd> to dictate</>}
+      </label>}
       <textarea autoFocus ref={textarea} rows={3} aria-label="Feedback note" value={rating.note}
-        placeholder={rating.helpful ? "What did Duma get right?" : "What should Duma have written?"}
+        placeholder={rating.helpful ? "What did Duma get right?" : "What should Duma have written, or what went wrong?"}
         onChange={event => change({ ...rating, note: event.target.value })}
         onPaste={event => {
           const images = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));

@@ -29,6 +29,13 @@
   color: var(--ink);
   white-space: normal;
 }
+.correction-hint {
+  display: block;
+  color: var(--muted);
+  font: 12px/1.4 system-ui;
+  margin-bottom: 6px;
+}
+.correction-hint kbd { color: var(--ink); font: inherit; font-weight: 600; }
 .feedback-note textarea {
   display: block;
   box-sizing: border-box;

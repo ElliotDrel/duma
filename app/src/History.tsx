@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
 import { Feedback } from "./Feedback";
+import { forVersion, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
 import { api, onUiEvent, type HistoryItem } from "./api";
@@ -67,7 +68,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const open = preview !== undefined;
   const prepared = item.variants.length - 1;
   const preferred = item.selected ?? prepared;
-  const chosen = preview ?? preferred;
+  const [reviewing, setReviewing] = useState<number>();
+  const chosen = reviewing ?? preview ?? preferred;
   const raw = !!item.stages.length && chosen === 0;
   const alternative = chosen !== prepared;
   const [saving, setSaving] = useState(false);
@@ -84,6 +86,10 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const changed = !stopped && !item.failure && original != null && original !== final;
   const source = (transcriptOnly || raw || view === "original") && original != null;
   const finalSide = alternative ? "version" : "final";
+  const version = viewedVersion(item, chosen, source);
+  const rated = forVersion(item.feedback, version, prepared);
+  const draft = forVersion(item.draft, version, prepared);
+  const other = (!draft && item.draft) || (!rated && item.feedback);
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
@@ -144,7 +150,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         aria-pressed={active} onClick={() => play(item.id)}>
         <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
       </button>}
-      {changed && !raw && <select aria-label="Comparison view" value={view}
+      {changed && !raw && <select aria-label="Comparison view" value={view} disabled={reviewing !== undefined}
         onChange={event => { setView(event.target.value); setExpanded(false); }}>
         <option value="inline">Inline diff</option>
         <option value="split">Side by side</option>
@@ -187,7 +193,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           onClick={() => retry(item.id, "polish")}>{retryMode === "polish" ? "Polishing…" : "Retry polish"}</button>}
         {(item.outcome === "retried" ? item.can_choose_retry :
           (!!item.stages.length || item.selected == null) && !item.failure && !stopped && item.outcome !== "unchanged") &&
-          <button className="versions-toggle" aria-expanded={open} disabled={saving}
+          <button className="versions-toggle" aria-expanded={open} disabled={saving || reviewing !== undefined}
             onClick={() => { setPreview(open ? undefined : preferred); setView(open ? "inline" : "final"); setSaveFailed(false); }}>
             {open ? "Close versions" : "Versions"}
           </button>}
@@ -197,6 +203,11 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
           Source result
         </button>}
+        {other && other.version != null && item.variants[other.version] != null &&
+          <button className="versions-toggle" disabled={reviewing !== undefined} onClick={() => {
+            setPreview(other.version);
+            setView("final");
+          }}>{other === item.draft ? "View draft version" : "View rated version"}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
         {!spell && !item.has_audio && <span>No recording here. Playback and audio retry require a saved recording on the original device.</span>}
@@ -207,10 +218,14 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      <Feedback id={item.id} initial={item.feedback} backupNote={item.draft} />
+      <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft}
+        onEditing={open => {
+          setReviewing(open ? chosen : undefined);
+          if (!open) void refresh();
+        }} />
     </div>
     {open && <div className="versions">
-      {!!item.stages.length && <fieldset disabled={saving}>
+      {!!item.stages.length && <fieldset disabled={saving || reviewing !== undefined}>
         <legend>Include changes</legend>
         {item.stages.map((name, index) => {
           const bit = 1 << index;

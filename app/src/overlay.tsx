@@ -1,71 +1,114 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-import { invoke, onUiEvent, startSession, type UiEvent } from "./api";
+import { api, invoke, onUiEvent, startSession, type HistoryItem, type UiEvent } from "./api";
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
+import { proseDiff } from "./proseDiff";
+import { changeStack, completed } from "./review";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
 
-type Done = Extract<UiEvent, { type: "done" }>;
+function Comparison({ id, close }: { id: string; close: () => void }) {
+  const [item, setItem] = useState<HistoryItem | null>();
+  useEffect(() => {
+    let active = true;
+    void api.feedbackResult(id).then(row => {
+      if (active) setItem(row.id === id ? row : null);
+    }, () => { if (active) setItem(null); });
+    return () => { active = false; };
+  }, [id]);
+  // Compare against the delivered version, even if a later choice changed Paste last.
+  const parts = useMemo(() => item?.original != null ? proseDiff(item.original, item.text) : [], [item]);
+  return <div className="result-comparison">
+    <button onClick={close} autoFocus onKeyDown={e => { if (e.key === "Escape") close(); }}>Close</button>
+    <strong>Changes</strong>
+    <p>{item === undefined ? "Loading…" : !item ? "Result unavailable. Check History." :
+      item.original == null ? item.text : parts.map((p, i) => p.removed
+        ? <del key={i}>{p.value}</del> : p.added ? <ins key={i}>{p.value}</ins> : p.value)}</p>
+  </div>;
+}
 
 function Overlay() {
   const [levels, setLevels] = useState(quiet);
-  // `event` always tracks the engine; `review` pins the result whose note is open
-  // so new events update the status line without remounting the editor.
   const [event, setEvent] = useState<UiEvent>({ type: "idle" });
   const [secondary, setSecondary] = useState<Extract<UiEvent, { type: "secondary" }> | null>(null);
-  const [review, setReview] = useState<Done | null>(null);
-  const editing = useRef(false);
-  function edit(open: boolean, result: Done) {
-    editing.current = open;
-    void invoke("feedback_editor", { editing: open }).then(() => {
-      if (open && editing.current && !document.activeElement?.matches("textarea"))
+  const [stack, dispatch] = useReducer(changeStack, { results: [] });
+  const [compare, setCompare] = useState(false);
+  const editing = !!stack.open;
+  const status = secondary ?? (event.type === "idle" ? null : event);
+  const rows = editing ? 1 : stack.results.length ? stack.results.length + Number(!!status) : 0;
+  const active = useRef(false);
+
+  useEffect(() => {
+    if (!rows && !active.current) return;
+    active.current = !!rows;
+    void invoke("feedback_editor", { editing, rows }).then(() => {
+      if (editing && !document.activeElement?.matches("textarea"))
         document.querySelector("textarea")?.focus();
     });
-    if (open) return setReview(old => old?.run_id === result.run_id ? old : result);
-    setReview(null);
-    // Mirror native `close`: only an active recording or run survives; the result,
-    // and any message or newer result that arrived while editing, are finished.
-    setEvent(current => ["listening", "hands_free", "working"].includes(current.type)
-      ? current : { type: "idle" });
-  }
+  }, [editing, rows]);
+
+  useEffect(() => {
+    if (!stack.results.length || stack.open || stack.hover) return;
+    const timer = window.setTimeout(() => dispatch({ type: "expire" }), 4000);
+    return () => window.clearTimeout(timer);
+  }, [stack]);
+
   useEffect(() => {
     let dismiss: number | undefined;
-    const unlisten = onUiEvent((next) => {
+    const unlisten = onUiEvent(next => {
+      const result = completed(next);
+      if (result) dispatch({ type: "result", result });
       if (next.type === "secondary") {
         window.clearTimeout(dismiss);
-        setSecondary(next);
-        if (!next.working) dismiss = window.setTimeout(() => setSecondary(null), 2500);
+        setSecondary(result ? null : next);
+        if (!next.working && !result) dismiss = window.setTimeout(() => setSecondary(null), 2500);
         return;
       }
       if (next.type === "done" || next.type === "idle" || next.type === "message") setSecondary(null);
       if (next.type === "listening" || next.type === "hands_free") setLevels(quiet);
-      setEvent(next);
+      setEvent(result ? { type: "idle" } : next);
     });
     const meter = listen<number>("duma-level", ({ payload }) => setLevels(old => [...old.slice(1), payload]));
     return () => { window.clearTimeout(dismiss); void unlisten.then(f => f()); void meter.then(f => f()); };
   }, []);
 
-  const result = review ?? (event.type === "done" ? event : null);
-  const status = secondary ?? (event === review ? null : event);
-  if (!review && event.type === "idle") return null;
-  const tone = (shown: UiEvent | null) => shown?.type === "message" || shown?.type === "secondary" ? shown.level : shown?.type ?? "idle";
-  return (
+  const tone = (shown: UiEvent) => shown.type === "message" || shown.type === "secondary" ? shown.level : shown.type;
+  if (!stack.results.length) return event.type === "idle" ? null : (
     <div className="stage">
-      {secondary && !review && !result && <div className={`pill secondary ${tone(secondary)}`} role="status">
+      {secondary && <div className={`pill secondary ${tone(secondary)}`} role="status">
         <Status event={secondary} levels={levels} />
       </div>}
-      <div className={`pill ${tone(review ?? event)}`} role="status">
-        {review ? status && status.type !== "idle" &&
-          <div className={`live ${tone(status)}`} aria-live="polite"><Status event={status} levels={levels} /></div>
-          : <Status event={event} levels={levels} />}
-        {result?.run_id &&
-          <Feedback key={result.run_id} id={result.run_id} initial={null} compact onEditing={open => edit(open, result)} />}
-      </div>
+      <div className={`pill ${tone(event)}`} role="status"><Status event={event} levels={levels} /></div>
     </div>
   );
+  return <div className="stage reviewing">
+    {!editing && status && <div className={`pill live-status ${tone(status)}`} role="status">
+      <Status event={status} levels={levels} />
+    </div>}
+    {stack.results.map(({ id, label }) => {
+      const current = stack.open === id;
+      const close = () => { setCompare(false); dispatch({ type: "close", id }); };
+      return <div key={id} className="pill done" hidden={editing && !current}
+        onMouseEnter={() => dispatch({ type: "hover", id })} onMouseLeave={() => dispatch({ type: "leave" })}>
+        {current && !status && stack.results.length > 1 && <div className="live done" role="status">
+          {stack.results.find(r => r.id !== id)?.label}
+        </div>}
+        {current && status && <div className={`live ${tone(status)}`} role="status"><Status event={status} levels={levels} /></div>}
+        {!current && <button className="result" title="Show changes" onClick={() => {
+          setCompare(true);
+          dispatch({ type: "open", id });
+        }}>{label}</button>}
+        {current && compare ? <Comparison id={id} close={close} /> :
+          <Feedback id={id} initial={null} compact onEditing={open => {
+            if (open) dispatch({ type: "open", id });
+            else close();
+          }} />}
+      </div>;
+    })}
+  </div>;
 }
 
 function Status({ event, levels }: { event: UiEvent; levels: number[] }) {

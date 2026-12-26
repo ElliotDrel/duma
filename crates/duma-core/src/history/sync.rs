@@ -74,7 +74,8 @@ pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
 fn submitted_in(db: &Connection, id: Uuid) -> Result<Option<Feedback>> {
     let previous: Option<String> = db
         .query_row(
-            "SELECT json_extract(data,'$.feedback') FROM writing WHERE kind='feedback' AND id=?1",
+            "SELECT json_set(json_extract(data,'$.feedback'),'$.version',json_extract(data,'$.version'))
+             FROM writing WHERE kind='feedback' AND id=?1",
             [id.to_string()],
             |r| r.get(0),
         )
@@ -149,11 +150,10 @@ pub(super) fn submit(
     paths: &Paths,
     id: Uuid,
     feedback: &Feedback,
-    version: Option<usize>,
     draft: Option<&Feedback>,
     purpose: super::Submission,
 ) -> Result<()> {
-    let data = json!({"feedback":feedback,"version":version});
+    let data = json!({"feedback":feedback,"version":feedback.version});
     // Leave room for Base64, JSON escaping and the request envelope.
     ensure!(
         data.to_string().len() <= 1024 * 1024,
@@ -259,7 +259,8 @@ pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result
     }
     let db = open(paths)?;
     let mut q = db.prepare(
-        "SELECT json_extract(data,'$.feedback') FROM writing WHERE kind='feedback' AND id=?1",
+        "SELECT json_set(json_extract(data,'$.feedback'),'$.version',json_extract(data,'$.version'))
+             FROM writing WHERE kind='feedback' AND id=?1",
     )?;
     let mut drafts = db.prepare("SELECT data FROM drafts WHERE id=?1 AND submitted=0")?;
     for item in items {

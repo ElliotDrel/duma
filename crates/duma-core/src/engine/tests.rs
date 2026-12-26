@@ -1659,6 +1659,8 @@ fn spell_check_starts_and_pastes_while_fn_is_held() {
         matches!(&seen[0], UiEvent::Secondary { working: true, label, .. } if label == "Spell check")
     );
     assert_eq!(secondary(seen.last().unwrap()), Some("Spelling pasted"));
+    let spelling = serde_json::to_value(seen.last().unwrap()).unwrap();
+    assert_eq!(spelling["run_id"], rig.runs()[0]["run_id"]);
     assert!(seen.iter().all(|e| secondary(e).is_some()), "{seen:?}");
     {
         let w = rig.fake.world();
@@ -1709,6 +1711,8 @@ fn dictation_starts_and_finishes_while_a_spell_check_runs() {
         }
     ));
     assert_eq!(secondary(seen.last().unwrap()), Some("Dictation pasted"));
+    let dictation = serde_json::to_value(seen.last().unwrap()).unwrap();
+    assert_eq!(dictation["run_id"], rig.runs()[0]["run_id"]);
     assert_eq!(rig.fake.world().pastes.len(), 1);
     // The check still runs, so the engine is busy and Escape stays bound.
     assert!(rig.engine.status().unwrap().busy);
@@ -1830,6 +1834,8 @@ fn a_stalled_copy_never_blocks_the_microphone_shortcut() {
     resume.send(()).unwrap();
     let seen = rig.until(secondary_result);
     assert_eq!(secondary(seen.last().unwrap()), Some("Spelling pasted"));
+    let spelling = serde_json::to_value(seen.last().unwrap()).unwrap();
+    assert_eq!(spelling["run_id"], rig.runs()[0]["run_id"]);
     rig.release();
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.fake.world().pastes.len(), 2);
@@ -3219,6 +3225,7 @@ async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
     let wav = history::audio(&paths, &id.to_string()).unwrap();
     let file = history::attach(&paths, id, "note.png", b"synthetic").unwrap();
     let feedback = history::Feedback {
+        version: None,
         helpful: true,
         note: "private".into(),
         attachments: vec![history::Attachment {
@@ -3530,6 +3537,7 @@ fn versions_undo_independent_steps_and_survive_offline_beyond_the_first_page() {
     assert_eq!(item.stages, ["AI polish", "Cursor spacing", "Math"]);
     let paths = rig.client().protected_paths().unwrap();
     let rating = history::Feedback {
+        version: None,
         helpful: true,
         note: "keep".into(),
         attachments: vec![],

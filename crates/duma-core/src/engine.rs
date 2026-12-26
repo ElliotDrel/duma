@@ -245,6 +245,7 @@ pub enum UiEvent {
         label: &'static str,
     },
     Done {
+        action: &'static str,
         run_id: Option<uuid::Uuid>,
         paste_outcome: duma_platform::PasteOutcome,
     },
@@ -252,8 +253,9 @@ pub enum UiEvent {
         level: Level,
         text: String,
     },
-    /// Small click-through status above the primary action.
+    /// A completed secondary result keeps its own feedback target.
     Secondary {
+        run_id: Option<uuid::Uuid>,
         working: bool,
         label: String,
         level: Level,
@@ -284,6 +286,10 @@ impl UiEvent {
     }
 
     fn secondary(self, name: &str) -> Self {
+        let run_id = match &self {
+            Self::Done { run_id, .. } => *run_id,
+            _ => None,
+        };
         let working = matches!(self, Self::Working { .. });
         let (label, level) = match self {
             Self::Working { label } => (label.to_owned(), Level::Info),
@@ -298,6 +304,7 @@ impl UiEvent {
             other => return other,
         };
         Self::Secondary {
+            run_id,
             label,
             level,
             working,
@@ -1475,6 +1482,7 @@ impl Queue {
     ) {
         if action == Action::SolveMath && mode == Mode::Active {
             (state.ui)(UiEvent::Secondary {
+                run_id: None,
                 working: false,
                 label: "Finish the current action before solving math.".into(),
                 level: Level::Info,
@@ -1486,6 +1494,7 @@ impl Queue {
         if action == Action::SpellCheck && self.check.is_some() {
             state.log.event("spell_check_busy", json!({}));
             (state.ui)(UiEvent::Secondary {
+                run_id: None,
                 working: true,
                 label: "Spell check already running".into(),
                 level: Level::Info,

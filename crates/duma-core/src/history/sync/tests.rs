@@ -139,6 +139,7 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     assert!(!super::files::permitted("fake.png", &trailing));
     let _ = history::attach(&writer, id, "abandoned.png", &image)?;
     let mut note = Feedback {
+        version: Some(1),
         helpful: false,
         note: "LOCAL_ONLY".into(),
         attachments: vec![
@@ -165,10 +166,12 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     assert!(!remote.has_audio && remote.draft.is_none());
     let rating = remote.feedback.unwrap();
     assert!(!rating.helpful && rating.note.is_empty() && rating.attachments.is_empty());
+    assert_eq!(rating.version, Some(1));
+    // The writer switches versions before finishing the original correction.
+    history::set_version(&writer, id, Version::Raw)?;
     note.note = "Use four".into();
     history::submit_feedback(&writer, id, &note, history::Submission::Note)?;
     assert!(history::require_run(&writer, id)?.draft.is_none());
-    history::set_version(&writer, id, Version::Raw)?;
     let config = Settings {
         math_dictation: true,
         ..Settings::default()
@@ -197,6 +200,8 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     assert_eq!(history::preferred(&reader, &item)?.1, "two plus two");
     let feedback = item.feedback.unwrap();
     assert_eq!(feedback.note, "Use four");
+    assert_eq!(feedback.version, Some(1));
+    assert_eq!(item.selected, Some(0));
     assert_eq!(feedback.attachments.len(), 1);
     assert_eq!(fs::read(history::attachment(&reader, id, shot)?)?, image);
     assert!(history::attachment(&reader, id, disguised).is_err());
@@ -414,12 +419,49 @@ fn reject_incomplete_attachment_set_without_leaving_an_orphan() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let p = profile(&root, Uuid::now_v7());
+    let id = local(&p)?;
+    history::set_version(&p, id, Version::Raw)?;
+    let mut vote = Feedback {
+        version: None,
+        helpful: false,
+        note: String::new(),
+        attachments: vec![],
+    };
+    let saved = history::submit_feedback(&p, id, &vote, history::Submission::Rating)?;
+    assert_eq!(saved.version, Some(1));
+    vote.note = "Use four".into();
+    history::backup_feedback(&p, id, &vote)?;
+    let mut preview = Feedback {
+        version: Some(0),
+        helpful: true,
+        note: String::new(),
+        attachments: vec![],
+    };
+    history::submit_feedback(&p, id, &preview, history::Submission::Rating)?;
+    assert!(history::backup_feedback(&p, id, &preview).is_err());
+    assert!(history::submit_feedback(&p, id, &preview, history::Submission::Note).is_err());
+    let item = history::require_run(&p, id)?;
+    assert_eq!(item.feedback, Some(preview.clone()));
+    assert_eq!(item.draft.as_ref().unwrap().version, Some(1));
+    assert_eq!(item.draft.unwrap().note, "Use four");
+    preview.version = Some(15);
+    assert!(history::submit_feedback(&p, id, &preview, history::Submission::Rating).is_err());
+    history::discard_draft(&p, id, Some(&vote))?;
+    assert!(history::require_run(&p, id)?.draft.is_none());
+    Ok(())
+}
+
 fn rate_with_draft(writer: &Paths, id: Uuid, note: &Feedback) -> Result<()> {
     // The thumb can change before the first timer backup.
     history::backup_feedback(
         writer,
         id,
         &Feedback {
+            version: Some(1),
             helpful: true,
             note: "prior backup".into(),
             attachments: vec![],
@@ -467,6 +509,7 @@ fn discard_requires_the_same_draft_and_keeps_submitted_attachments() -> Result<(
     let keep = history::attach(&p, id, "saved.txt", b"saved")?;
     let drop_id = history::attach(&p, id, "draft.txt", b"draft")?;
     let saved = Feedback {
+        version: Some(1),
         helpful: true,
         note: "submitted".into(),
         attachments: vec![Attachment {

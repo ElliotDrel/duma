@@ -1,0 +1,48 @@
+import type { HistoryItem, Rating, UiEvent } from "./api";
+
+export type Result = { id: string; label: string };
+export type Stack = { results: Result[]; open?: string; hover?: string };
+export type Change =
+  | { type: "result"; result: Result }
+  | { type: "open" | "close" | "hover"; id: string }
+  | { type: "leave" | "expire" };
+
+export function completed(event: UiEvent): Result | undefined {
+  if (event.type === "done" && event.run_id) {
+    const delivery = event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent";
+    return { id: event.run_id, label: `${event.action} · Final · ${delivery}` };
+  }
+  if (event.type === "secondary" && event.run_id)
+    return { id: event.run_id, label: event.label + " · Final" };
+}
+
+// Keep a hovered target under the pointer. A note or diff owns its row until
+// closed. History retains everything beyond the two most recent results.
+export function changeStack(stack: Stack, change: Change): Stack {
+  switch (change.type) {
+    case "result": {
+      if (stack.results.some(r => r.id === change.result.id)) return stack;
+      // The native window grows upward. Insert above a hovered bottom row.
+      const results = stack.hover === stack.results.at(-1)?.id && stack.hover
+        ? [change.result, stack.results.at(-1)!]
+        : [...stack.results, change.result];
+      const pinned = stack.open ?? stack.hover;
+      if (results.length > 2) results.splice(results[0].id === pinned ? 1 : 0, 1);
+      return { ...stack, results };
+    }
+    case "open": return { ...stack, open: change.id, hover: undefined };
+    case "close": return { results: stack.results.filter(r => r.id !== change.id) };
+    case "hover": return { ...stack, hover: change.id };
+    case "leave": return { ...stack, hover: undefined };
+    case "expire": return stack.open || stack.hover ? stack : { results: [] };
+  }
+}
+
+export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: number, original: boolean) {
+  if (!item.variants.length) return undefined;
+  return original ? 0 : chosen;
+}
+
+export function forVersion(value: Rating | null | undefined, version: number | undefined, prepared: number) {
+  return value && (value.version ?? prepared) === (version ?? prepared) ? value : null;
+}
