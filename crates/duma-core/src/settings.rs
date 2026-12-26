@@ -85,6 +85,15 @@ struct Device {
     capture: Option<Capture>,
 }
 
+// Only files written before shortcuts could be cleared need the empty Math repair.
+#[derive(Deserialize, Serialize)]
+struct SavedSettings<T> {
+    #[serde(default)]
+    shortcuts_version: u8,
+    #[serde(flatten)]
+    settings: T,
+}
+
 impl Settings {
     pub(crate) fn profile(
         device: &crate::paths::Paths,
@@ -99,14 +108,14 @@ impl Settings {
             Ok(settings) => (settings, None),
             Err(error) => (Self::default(), Some(error.to_string())),
         };
-        if let Err(error) = settings.apply_device(device) {
-            // Pause capture without replacing the valid account preferences on repair.
+        let warning = match (warning, settings.apply_device(device)) {
+            (warning, Ok(())) => warning,
+            (Some(account), Err(error)) => Some(format!("{account} {error}")),
+            (None, Err(error)) => Some(error.to_string()),
+        };
+        if warning.is_some() {
+            // Repairing another preference must never opt the user into audio retention.
             settings.capture.save_audio = false;
-            let message = match warning {
-                Some(account) => format!("{account} {error}"),
-                None => error.to_string(),
-            };
-            return (settings, Some(message));
         }
         (settings, warning)
     }
@@ -120,7 +129,11 @@ impl Settings {
         };
         if path.try_exists()? {
             let bytes = std::fs::read(&path)?;
-            let Ok(prefs) = serde_json::from_slice::<Device>(&bytes) else {
+            let Ok(SavedSettings {
+                shortcuts_version,
+                settings: prefs,
+            }) = serde_json::from_slice::<SavedSettings<Device>>(&bytes)
+            else {
                 let backup = Self::preserve(&path, &bytes)?;
                 anyhow::bail!(
                     "Invalid device settings. A copy is in {}.",
@@ -133,7 +146,7 @@ impl Settings {
             self.microphone = prefs.microphone;
             self.show_menu_bar_icon = prefs.show_menu_bar_icon;
             if let Some(mut keys) = prefs.hotkeys {
-                if keys.solve_math.is_empty() {
+                if shortcuts_version == 0 && keys.solve_math.is_empty() {
                     keys.solve_math = Hotkeys::default().solve_math;
                 }
                 self.hotkeys = keys;
@@ -154,7 +167,13 @@ impl Settings {
             capture: Some(self.capture.clone()),
         };
         let tmp = device.root.join("device.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&prefs)?)?;
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&SavedSettings {
+                shortcuts_version: 1,
+                settings: prefs,
+            })?,
+        )?;
         // Stage shared choices first but never publish them on a failed account save.
         let path = paths.settings();
         let previous = std::fs::read(&path)?;
@@ -179,9 +198,13 @@ impl Settings {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Ok(mut settings) = serde_json::from_slice::<Self>(&bytes) {
+        if let Ok(SavedSettings {
+            shortcuts_version,
+            mut settings,
+        }) = serde_json::from_slice::<SavedSettings<Self>>(&bytes)
+        {
             // The first Math Mode build saved an empty string on upgrades.
-            if settings.hotkeys.solve_math.is_empty() {
+            if shortcuts_version == 0 && settings.hotkeys.solve_math.is_empty() {
                 settings.hotkeys.solve_math = Hotkeys::default().solve_math;
             }
             return Ok(settings);
@@ -209,7 +232,11 @@ impl Settings {
     /// Atomic write: a crash mid-save never leaves a truncated file.
     pub fn save(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let saved = SavedSettings {
+            shortcuts_version: 1,
+            settings: self,
+        };
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(tmp, path)?;
         Ok(())
     }
@@ -275,6 +302,71 @@ mod tests {
         let other = device.scoped(Some(uuid::Uuid::now_v7()));
         other.ensure().unwrap();
         assert_eq!(Settings::profile(&device, &other).0.capture, before.capture);
+    }
+
+    #[test]
+    fn clearing_math_survives_device_migration_and_account_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = crate::paths::Paths {
+            root: dir.path().to_owned(),
+        };
+        let owner = device.scoped(Some(uuid::Uuid::now_v7()));
+        let other = device.scoped(Some(uuid::Uuid::now_v7()));
+        std::fs::write(device.settings(), br#"{"hotkeys":{"solve_math":""}}"#).unwrap();
+        let (mut prefs, warning) = Settings::profile(&device, &owner);
+        assert!(warning.is_none());
+        assert_eq!(prefs.hotkeys.solve_math, Hotkeys::default().solve_math);
+        prefs.hotkeys.solve_math.clear();
+        prefs.save_profile(&device, &owner).unwrap();
+        for account in [&owner, &other] {
+            let (prefs, warning) = Settings::profile(&device, account);
+            assert!(warning.is_none());
+            assert_eq!(prefs.hotkeys.solve_math, "");
+        }
+    }
+
+    #[test]
+    fn damaged_profile_without_device_overrides_never_opts_into_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = crate::paths::Paths {
+            root: dir.path().to_owned(),
+        };
+        let owner = device.scoped(Some(uuid::Uuid::now_v7()));
+        owner.ensure().unwrap();
+        std::fs::write(owner.settings(), b"{broken").unwrap();
+        let (mut prefs, warning) = Settings::profile(&device, &owner);
+        assert!(warning.is_some());
+        assert!(!prefs.capture.save_audio);
+        prefs.math_spell_check = true;
+        prefs.save_profile(&device, &owner).unwrap();
+        let (repaired, warning) = Settings::profile(&device, &owner);
+        assert!(warning.is_none());
+        assert!(repaired.math_spell_check);
+        assert!(!repaired.capture.save_audio);
+    }
+
+    #[test]
+    fn missing_fields_get_defaults_but_explicit_removals_survive_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hotkeys":{"dictate":"Ctrl+K"},"microphone":"test"}"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.hotkeys.solve_math, Hotkeys::default().solve_math);
+        assert_eq!(settings.hotkeys.dictate, "Ctrl+K");
+        settings.hotkeys.solve_math.clear();
+        settings.hotkeys.dictate.clear();
+        settings.hotkeys.spell_check.clear();
+        settings.hotkeys.cancel.clear();
+        settings.hotkeys.paste_last.clear();
+        settings.hotkeys.paste_raw.clear();
+        settings.save(&path).unwrap();
+        let restored = Settings::load(&path).unwrap();
+        assert_eq!(restored, settings);
+        assert_eq!(restored.hotkeys.bindings(crate::engine::Mode::Active), []);
     }
 
     #[test]

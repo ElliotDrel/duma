@@ -2,7 +2,7 @@ import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status } from "./api";
-import { labels, Shortcut } from "./Shortcut";
+import { core, labels, Shortcut, type CoreAction } from "./Shortcut";
 import { keyboard } from "./keyboard";
 import { History, Sidebar, type Page } from "./History";
 
@@ -31,6 +31,15 @@ function useLoad<T>(name: string, request: () => Promise<T>) {
 
 export function App() {
   const [page, setPage] = useState<Page | null>(null);
+  const [target, setTarget] = useState<CoreAction | null>(null);
+  const [cancelError, setCancelError] = useState("");
+  useEffect(() => {
+    if (!target) return;
+    const button = document.getElementById(`shortcut-${target}`);
+    button?.scrollIntoView({ block: "center" });
+    button?.focus({ preventScroll: true });
+    setTarget(null);
+  }, [target]);
   const { value: status, load: refresh, retry: statusRetry, failed: statusFailed } = useLoad("status", api.status);
   const { value: settings, setValue, load: reload, retry: settingsRetry } = useLoad("settings", api.settings);
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
@@ -62,6 +71,7 @@ export function App() {
   useEffect(() => {
     const events = onUiEvent(event => {
       if (event.type === "listening") setActivity("Listening");
+      setCancelError("");
       if (event.type === "hands_free") setActivity("Hands-free");
       if (event.type === "working") setActivity(event.label);
       if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
@@ -125,7 +135,10 @@ export function App() {
   const denied = permission === "denied";
   const prompt = permission === "prompt";
   const micReady = !inputRetry && !denied && !prompt && !!selected && !micError;
-  const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.length && !!hotkeys.dictate;
+  const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.some(([name]) => name in core);
+  const problems = (Object.keys(core) as CoreAction[]).filter(action =>
+    status.missing_shortcuts.includes(action) || status.shortcut_errors.some(([name]) => name === action));
+  const missing = problems.every(action => status.missing_shortcuts.includes(action));
   const setup = !status.signed_in || !micReady || !shortcutsReady;
 
   const current = !status.signed_in ? "settings" : page ?? (setup ? "settings" : "history");
@@ -174,6 +187,18 @@ export function App() {
   return (
     <div className="shell">
       <Sidebar page={current} change={setPage} disabled={testing} signedIn={status.signed_in} />
+      <div className="workspace">
+      {problems.length > 0 && <div className="shortcut-warning" role="status">
+        <strong>{missing ? (problems.length === 1 ? "Missing shortcut" : "Missing shortcuts") : "Shortcut unavailable"}</strong>
+        {problems.map(action => <button key={action} disabled={testing} onClick={() => {
+          setPage("settings");
+          setTarget(action);
+        }}>{status.missing_shortcuts.includes(action) ? "Set" : "Fix"} {core[action]} shortcut</button>)}
+      </div>}
+      {(status.busy || !!activity) && <div className="run-controls">
+        <button onClick={() => void api.cancelActive().catch(reason => setCancelError(String(reason)))}>Cancel current action</button>
+        {cancelError && <span role="alert" className="error">{cancelError}</span>}
+      </div>}
       {current === "history" ? (
         <History shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
           openSettings={() => setPage("settings")} />
@@ -185,11 +210,12 @@ export function App() {
       {retry}
       {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
       <section className="guide" role="status">
-        <strong>{activity || (setup ? "Get ready to dictate" : "Ready to dictate")}</strong>
+        <strong>{activity || (setup ? "Get ready to dictate" : hotkeys.dictate ? "Ready to dictate" : "Dictate shortcut off")}</strong>
         <p>{!status.signed_in ? "Sign in with Google. Duma will bring you back here." :
           !micReady ? "Choose a microphone and allow access." :
           !status.accessibility_trusted ? "Enable Duma in System Settings → Privacy & Security → Accessibility. Shortcuts connect automatically." :
           !shortcutsReady ? "Check the shortcut settings below." :
+          !hotkeys.dictate ? "You can still use your other shortcuts." :
           <>Hold <kbd>{display(hotkeys.dictate)}</kbd> while you speak, then release to paste.
             {hotkeys.dictate === "Fn" && <> For hands-free, double-tap <kbd>Fn</kbd> or press <kbd>Fn Space</kbd>. Tap <kbd>Fn</kbd> to finish.</>}</>}</p>
       </section>
@@ -203,13 +229,13 @@ export function App() {
             <Step title="Accessibility" done={status.accessibility_trusted}>
               {!status.accessibility_trusted && <>
                 <small>Allow Duma to read the selected text and paste at your cursor.</small>
-                <button onClick={() => void api.requestAccessibility().catch(e => setActivity(String(e)))}>Open Accessibility settings</button>
+                <button onClick={() => void api.requestAccessibility().catch(e => setNotice(String(e)))}>Open Accessibility settings</button>
               </>}
             </Step>
             <Step title="Shortcuts" done={shortcutsReady}>
               {!status.accessibility_trusted ? <small>Waiting for Accessibility access</small> :
                 !status.listener_running ? <small role="alert" className="error">Shortcuts are offline. Retrying automatically…</small> :
-                !hotkeys.dictate ? <small role="alert" className="error">Set a dictation shortcut below.</small> :
+                !hotkeys.dictate || problems.includes("dictate") ? <small>Listener connected</small> :
                 <small>Connected · Hold {display(hotkeys.dictate)} to dictate</small>}
               {status.shortcut_errors.map(([name, reason]) =>
                 <small className="error" key={name}>{labels[name]} · {reason}</small>)}
@@ -217,7 +243,10 @@ export function App() {
           </>}
         </section>
 
-        <h2>Shortcuts</h2>
+        <div className="row shortcut-heading">
+          <h2>Shortcuts</h2>
+          <button onClick={() => save({ ...settings, hotkeys: status.default_hotkeys })}>Reset shortcuts to defaults</button>
+        </div>
         <section className="card">
           {(["dictate", "spell_check", "solve_math", "paste_last", "paste_raw", "cancel"] as const).map((action) => (
             <Shortcut key={action} action={action} value={hotkeys[action]}
@@ -268,6 +297,7 @@ export function App() {
       </footer>
       {folderError && <small className="error" role="alert">{folderError}</small>}
       </main>}
+      </div>
     </div>
   );
 }

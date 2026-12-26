@@ -9,6 +9,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod replay;
+
 #[derive(Default)]
 struct Listener {
     errors: Vec<(String, String)>,
@@ -46,6 +48,9 @@ struct World {
     reads: usize,
     observed: usize,
     clipboard: String,
+    inserted_override: Option<String>,
+    read_error: Option<String>,
+    polish_gate: Option<replay::Gate>,
     unverified: bool,
     before: String,
     selection: String,
@@ -112,9 +117,7 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        if path == "/functions/v1/polish" {
-            self.wait_for_model().await?;
-        }
+        let reply = self.wait_for_model(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             self.wait_for_refresh().await;
         }
@@ -168,7 +171,8 @@ impl Backend for Fake {
                 if let Some(error) = w.model_error {
                     return Err(error);
                 }
-                let mut response = json!({"text":w.answer, "model":"server-model"});
+                let mut response =
+                    json!({"text":reply.as_ref().unwrap_or(&w.answer), "model":"server-model"});
                 // Exercise new and old server responses.
                 if w.requests.last().unwrap()["mode"] == "spellcheck" {
                     response["server_timings"] = json!({"provider_ms": 17});
@@ -279,6 +283,10 @@ impl Ports for Fake {
     fn read(&self, focus: &mut Focus) {
         let mut w = self.world();
         w.reads += 1;
+        if let Some(error) = &w.read_error {
+            focus.read_error = Some(error.clone());
+            return;
+        }
         focus.state = FieldState {
             text: Some(format!("{}{}", w.before, w.selection)),
             selection: Some((
@@ -292,7 +300,11 @@ impl Ports for Fake {
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
-    fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
+    fn copy_selection(
+        &self,
+        target: &Focus,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<Option<String>> {
         assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
         let held = self.world().held_copy.take();
         if let Some((entered, resume)) = held {
@@ -301,6 +313,7 @@ impl Ports for Fake {
         }
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
+        steps.insert("copy_wait_ms", 9);
         Ok(w.copied.take())
     }
     #[expect(
@@ -319,9 +332,11 @@ impl Ports for Fake {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
+            steps.insert("backup_ms", 7);
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
         }
         let app = w.app.clone();
@@ -329,13 +344,23 @@ impl Ports for Fake {
             w.observed += 1;
             assert_eq!(target.app.app_name.as_ref(), Some(&app));
         }
-        if after == duma_platform::ClipboardAfter::Keep {
-            w.clipboard = text.into();
-        }
+        let saved = std::mem::replace(&mut w.clipboard, text.into());
         w.pastes.push((app, text.into()));
-        w.before.push_str(text);
+        let inserted = w
+            .inserted_override
+            .take()
+            .unwrap_or_else(|| w.clipboard.clone());
+        w.before.push_str(&inserted);
         w.selection.clear();
+        if after == duma_platform::ClipboardAfter::Restore {
+            w.clipboard = saved;
+        }
         Ok(InsertReport {
+            observation: if w.unverified {
+                "other_change"
+            } else {
+                "exact_replacement"
+            },
             paste_outcome: if w.unverified {
                 PasteOutcome::Unverified
             } else {
@@ -670,6 +695,7 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
+    assert_eq!(rig.runs()[0]["evidence"]["copy_timings"]["copy_wait_ms"], 9);
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
@@ -934,6 +960,7 @@ fn k4_readable_field_supplies_polish_context_and_smart_spacing() {
     rig.dictate();
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["context"]["before_cursor"], "Intro");
+    assert!(!rig.runs()[0].to_string().contains("Intro"));
     assert_eq!(w.requests[0]["mode"], "dictate");
     assert_eq!(w.requests[0]["run_id"], rig.runs()[0]["run_id"]);
     assert_eq!(w.pastes[0].1, " Hello, world!");
@@ -1120,6 +1147,12 @@ fn backup_failure_explains_why_nothing_was_pasted() {
         matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so Duma left it untouched")
     );
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    let run = &rig.runs()[0];
+    assert_eq!(
+        run["evidence"]["failed_paste_timings"],
+        json!({"backup_ms": 7})
+    );
+    assert!(run["timings"].get("press_to_paste_ms").is_none());
 }
 
 #[test]
@@ -1901,14 +1934,21 @@ enum Block {
     Model,
 }
 impl Fake {
-    async fn wait_for_model(&self) -> Result<(), Error> {
+    async fn wait_for_model(&self, path: &str) -> Result<Option<String>, Error> {
+        if path != "/functions/v1/polish" {
+            return Ok(None);
+        }
         self.pause(Block::Model).await;
         let held = self.world().held_polish.take();
         if let Some((entered, fail)) = held {
             entered.send(()).unwrap();
             return Err(fail.await.unwrap());
         }
-        Ok(())
+        let gate = self.world().polish_gate.take();
+        match gate {
+            Some(gate) => Ok(Some(gate.respond().await)),
+            None => Ok(None),
+        }
     }
 
     async fn pause(&self, stage: Block) {
@@ -2033,6 +2073,17 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     );
     cancel(&rig);
     assert_unlisted(&rig);
+    let id = serde_json::from_value(rig.runs()[0]["run_id"].clone()).unwrap();
+    let paths = rig.client().protected_paths().unwrap();
+    let stopped = history::find(&paths, id).unwrap().unwrap();
+    assert_eq!(stopped.action, "spell_check");
+    assert_eq!(stopped.outcome, "cancelled");
+    assert_eq!(stopped.original, None);
+    rig.fake.world().blocked = None;
+    rig.fake.world().newest = Some(Ok((id, "late spelling".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
@@ -2067,6 +2118,7 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         let report = &rig.runs()[0]["run"]["outcome"]["delivery"];
         assert_eq!(report["paste_outcome"], expected);
         let run = &rig.runs()[0];
+        assert!(run["evidence"].get("field_context").is_none());
         let times = &run["timings"];
         let started = times["paste_started"].as_u64().unwrap();
         let released = times["key_released"].as_u64().unwrap();
@@ -2083,6 +2135,8 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
             "job_started",
             "socket_started",
             "prepared",
+            "delivery_queued",
+            "delivery_lock_started",
             "delivery_started",
             "http_started",
         ] {
@@ -2215,6 +2269,89 @@ fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
     settings.hotkeys.cancel = "Escape".into();
     rig.engine.set_settings(settings).unwrap();
     assert_eq!(rig.engine.status().unwrap().shortcut_errors, []);
+}
+
+#[test]
+fn startup_with_unbound_core_shortcuts_keeps_other_keys_and_recovers_individually() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.hotkeys.dictate.clear();
+    settings.hotkeys.spell_check.clear();
+    settings.save(&dir.path().join("settings.json")).unwrap();
+    let rig = Rig::start(dir);
+    let status = rig.engine.status().unwrap();
+    assert_eq!(status.missing_shortcuts, [DICTATE, SPELL_CHECK]);
+    assert_eq!(status.shortcut_errors, []);
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+
+    settings.hotkeys.dictate = "Ctrl+K".into();
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        [SPELL_CHECK]
+    );
+    settings.hotkeys.spell_check = "Ctrl+J".into();
+    rig.engine.set_settings(settings).unwrap();
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn clearing_shortcuts_releases_keys_and_reset_preserves_preferences() {
+    let rig = Rig::with_fn();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.capture.save_audio = false;
+    settings.hotkeys.dictate.clear();
+    settings.hotkeys.solve_math.clear();
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+    assert!(
+        rig.fake
+            .world()
+            .bindings
+            .iter()
+            .any(|(name, _)| name == SPELL_CHECK)
+    );
+    let status = rig.engine.status().unwrap();
+    assert_eq!(status.shortcut_errors, []);
+    assert_eq!(status.missing_shortcuts, [DICTATE]);
+    assert_eq!(status.default_hotkeys, Channel::current().hotkeys());
+    settings.hotkeys = status.default_hotkeys;
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.settings().unwrap(), settings);
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+}
+
+#[test]
+fn cancel_from_window_after_unbinding_cancel_during_recording() {
+    let rig = Rig::new();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    let mut settings = rig.engine.settings().unwrap();
+    settings.hotkeys.cancel.clear();
+    rig.engine.set_settings(settings).unwrap();
+    assert!(
+        !rig.fake
+            .world()
+            .bindings
+            .iter()
+            .any(|(name, _)| name == CANCEL)
+    );
+    rig.engine.cancel_active().unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().pastes, []);
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
 }
 
 #[test]
@@ -3112,6 +3249,11 @@ async fn retry_is_only_used_after_explicit_choice_and_never_changes_raw() {
     let row = history::require_run(&paths, retry).unwrap();
     assert_eq!(row.source_run_id, Some(source));
     assert_eq!(row.selected, None);
+    assert!(row.can_copy_version(&row.text));
+    assert!(!row.can_copy_version("not a stored version"));
+    let mut copy_only = row;
+    copy_only.can_choose_retry = false;
+    assert!(!copy_only.can_copy_version(&copy_only.text));
     rig.fake.world().newest = Some(Ok((retry, "unselected retry".into())));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
@@ -3150,6 +3292,36 @@ fn cancelled_and_secure_results_cannot_be_selected_even_with_a_cloud_answer() {
         }
     }
     assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn recover_server_completion_only_after_a_model_failure() {
+    for (stage, secure, retry, allowed) in [
+        ("polish", false, false, true),
+        ("polish", true, false, false),
+        ("polish", false, true, false),
+        ("delivery", false, false, false),
+    ] {
+        let rig = Rig::new();
+        let paths = rig.client().protected_paths().unwrap();
+        let id = Uuid::now_v7();
+        let row = json!({"event":"run_completed", "run_id":id, "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"failed","stage":stage,"error":"timed out"}},
+            "evidence":{"source_run_id":retry.then(Uuid::now_v7), "target":{"secure":secure},
+                        "transcript":{"text":"hello"}}});
+        std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), row.to_string()).unwrap();
+        rig.fake.world().newest = Some(Ok((id, "Hello!".into())));
+        rig.fake.world().newest_dictation = Some(id);
+        for (action, expected) in [(Action::PasteLast, "Hello!"), (Action::PasteRaw, "hello")] {
+            rig.press(action);
+            if allowed {
+                rig.assert_pasted(&rig.finish(), expected);
+            } else {
+                assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+                assert_eq!(rig.fake.world().pastes.len(), 0);
+            }
+        }
+    }
 }
 
 #[test]

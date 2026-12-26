@@ -59,6 +59,13 @@ impl HistoryItem {
         self.raw = self.action == "dictate" && self.selected == Some(0) && self.variants.len() > 1;
     }
 
+    /// Match the History version picker. A copy-only retry may expose its
+    /// original or final text but cannot supply arbitrary intermediate edits.
+    pub fn can_copy_version(&self, text: &str) -> bool {
+        (self.eligible() || self.outcome == "retried" && self.can_choose_retry)
+            && self.variants.iter().flatten().any(|value| value == text)
+    }
+
     pub fn variant(&self, edits: usize) -> Option<&str> {
         self.variants.get(edits)?.as_deref()
     }
