@@ -632,10 +632,10 @@ impl<P: Ports> Job<P> {
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
-        // Allow the provider's six-second dictation window plus transport time.
-        // Drop the request on expiry. Only this job can prepare a paste.
+        // Match the live transcript's three-second completion budget. Waiting
+        // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
-        match tokio::time::timeout(Duration::from_secs(8), polish).await {
+        match tokio::time::timeout(Duration::from_secs(3), polish).await {
             Ok(Ok(cleaned)) => match text::dictation_guard(spoken, &cleaned) {
                 Ok(()) => return cleaned,
                 Err(reason) => {
