@@ -117,17 +117,16 @@ fn arithmetic(text: &str) -> bool {
     text.contains('=') || BARE.is_match(text)
 }
 
-// Expand only unambiguous negatives. "cant", "wont" and "well" are words too.
-fn normalize(text: &str) -> Vec<String> {
+fn expand_symbols(text: &str) -> String {
     use std::sync::LazyLock;
     static GROUPED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b[0-9]{1,3}(?:,[0-9]{3})+\b").expect("grouped number")
     });
     static DECIMAL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"([0-9]+)\.([0-9]+)").expect("decimal"));
-    let grouped = GROUPED.replace_all(text, |m: &regex::Captures<'_>| m[0].replace(',', ""));
     static DOLLARS: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\$([0-9]+(?:\.[0-9]+)?)").expect("dollar amount"));
+    let grouped = GROUPED.replace_all(text, |m: &regex::Captures<'_>| m[0].replace(',', ""));
     let currency = DOLLARS.replace_all(&grouped, " $1 dollars ");
     let mut text = DECIMAL.replace_all(&currency, "$1 point $2").into_owned();
     if arithmetic(&text) {
@@ -147,8 +146,13 @@ fn normalize(text: &str) -> Vec<String> {
             text = text.replace(symbol, spoken);
         }
     }
+    text
+}
+
+// Expand only unambiguous negatives. "cant", "wont" and "well" are words too.
+fn normalize(text: &str) -> Vec<String> {
     let mut normalized = Vec::new();
-    let words = words(&text);
+    let words = words(&expand_symbols(text));
     let mut rest = words.as_slice();
     while let Some((word, tail)) = rest.split_first() {
         if let Some((value, used)) = amount(rest) {
