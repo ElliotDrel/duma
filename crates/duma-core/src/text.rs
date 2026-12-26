@@ -163,13 +163,19 @@ fn normalize(text: &str) -> Vec<String> {
                 rest = &tail[1..];
                 continue;
             }
-            "negative"
-                if tail.first().is_some_and(|next| {
-                    next.starts_with(char::is_numeric) || spoken_number(next).is_some()
-                }) =>
-            {
-                normalized.push("minus".into());
-                continue;
+            "negative" | "minus" => {
+                let point = tail.first().is_some_and(|w| w == "point");
+                if tail
+                    .get(usize::from(point))
+                    .is_some_and(|n| n.starts_with(char::is_numeric) || spoken_number(n).is_some())
+                {
+                    normalized.push("minus".into());
+                    if point {
+                        normalized.push("0".into());
+                    }
+                    continue;
+                }
+                None
             }
             "equal" => {
                 normalized.push("equals".into());

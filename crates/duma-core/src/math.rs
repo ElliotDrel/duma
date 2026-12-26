@@ -117,6 +117,24 @@ fn space_products(expr: &str) -> String {
         .join(" * ")
 }
 
+fn expression(span: &str) -> &str {
+    let mut expr = span.trim();
+    // List markers and isolated prose words are outside the equation.
+    if let Some((prefix, rest)) = expr.split_once(char::is_whitespace)
+        && (matches!(prefix, "-" | "*" | "**")
+            || prefix
+                .strip_suffix(')')
+                .is_some_and(|n| !n.is_empty() && n.chars().all(char::is_alphanumeric))
+            || (prefix.chars().all(char::is_alphabetic)
+                && rest
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit() || c == '(')))
+    {
+        expr = rest.trim_start();
+    }
+    expr
+}
+
 /// Answer ranges are half-open UTF-16 offsets into the final text for History.
 fn solve(text: &str) -> Solution {
     if !text.contains('=') {
@@ -127,20 +145,7 @@ fn solve(text: &str) -> Solution {
     let mut offset = 0;
     for m in SPAN.find_iter(text) {
         let span = m.as_str();
-        let mut expr = span.trim();
-        // List markers and isolated prose words are outside the equation.
-        if let Some((prefix, rest)) = expr.split_once(char::is_whitespace)
-            && (matches!(prefix, "-" | "*" | "**")
-                || prefix
-                    .strip_suffix(')')
-                    .is_some_and(|n| !n.is_empty() && n.chars().all(char::is_alphanumeric))
-                || (prefix.chars().all(char::is_alphabetic)
-                    && rest
-                        .trim_start()
-                        .starts_with(|c: char| c.is_ascii_digit() || c == '(')))
-        {
-            expr = rest.trim_start();
-        }
+        let mut expr = expression(span);
         let mut trailing = 0;
         if let Some((head, tail)) = expr.rsplit_once(char::is_whitespace)
             && head.trim_end().ends_with('=')
@@ -520,6 +525,8 @@ mod tests {
             ("x+5=2", "x+5=2 -> x=-3"),
             ("3 + 4 = and 5 - 3 =", "3 + 4 = 7 and 5 - 3 = 2"),
             ("2/4=", "2/4=1/2=0.5"),
+            ("2+2=\n5+3", "2+2=4\n5+3"),
+            ("2+2=\n-5+3=", "2+2=4\n-5+3=-2"),
             ("2+2=\n3+4=", "2+2=4\n3+4=7"),
             ("2+2=\n5 and 3+4=", "2+2=\n5 and 3+4=7"),
             ("2+2=\r\n  5 and 3*4=", "2+2=\r\n  5 and 3 * 4=12"),
@@ -545,6 +552,11 @@ mod tests {
             "2+2= $5",
             "2+2= a hundred",
             "2+2=\n5",
+            "2+2=\n-5",
+            "2+2=\n+5",
+            "2+2=\n−5",
+            "2+2=\n-.5",
+            "2+2=\n-1/2",
             "4/0=",
             "x*x=4",
             "1+2==",

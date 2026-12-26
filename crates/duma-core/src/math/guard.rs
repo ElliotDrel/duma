@@ -10,10 +10,21 @@ pub(super) fn supplied_answer(after: &str) -> bool {
         .to_ascii_lowercase();
     // Only the expression starting at the number can establish a separate
     // equation. A later equals sign in “5 and 3+4=” belongs to another span.
-    if tail.starts_with(char::is_numeric) {
-        return !SPAN
-            .find(tail)
-            .is_some_and(|span| span.start() == 0 && span.as_str().contains('='));
+    let number = tail
+        .strip_prefix(['-', '+', '−'])
+        .unwrap_or(tail)
+        .trim_start();
+    if number.trim_start_matches('.').starts_with(char::is_numeric) {
+        return !SPAN.find(number).is_some_and(|span| {
+            let expr = span.as_str().trim_end();
+            // Preserve a fraction as a supplied answer. A separate sum,
+            // difference or product may have no equals sign of its own.
+            span.start() == 0
+                && (expr.contains('=')
+                    || (expr.len() < 256
+                        && expr.contains(['+', '-', '*'])
+                        && super::equation(&format!("{expr}=")).is_some()))
+        });
     }
     tail.starts_with(['$', '€', '£'])
         || (first == "a"
@@ -31,16 +42,36 @@ pub(super) fn supplied_answer(after: &str) -> bool {
 }
 
 fn written_equations(text: &str) -> impl Iterator<Item = &str> {
-    SPAN.find_iter(text).map(|m| m.as_str().trim()).filter(|s| {
-        s.contains('=')
-            || (s.contains(char::is_numeric)
-                && s.contains(['+', '-', '*', '/', '%', '^', '×', '÷', '−']))
+    SPAN.find_iter(text)
+        .map(|m| super::expression(m.as_str()))
+        .filter(|s| {
+            s.contains('=')
+                || (s.contains(char::is_numeric)
+                    && s.contains(['+', '-', '*', '/', '%', '^', '×', '÷', '−']))
+        })
+}
+
+// The solver accepts only short variable names. Preserve longer identifiers
+// next to operators without making those expressions eligible for solving.
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    static NAME: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\b[\p{L}_]\w+\b").expect("identifier"));
+    NAME.find_iter(text).filter_map(|name| {
+        let op = |c: char| "+-*/%^×÷−=".contains(c);
+        (text[..name.start()]
+            .trim_end_matches([' ', '\t'])
+            .ends_with(op)
+            || text[name.end()..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with(op))
+        .then_some(name.as_str())
     })
 }
 
 // Match whole spans in order, including spacing and any existing answer.
 pub(crate) fn same_written_equations(source: &str, output: &str) -> bool {
     written_equations(source).eq(written_equations(output))
+        && identifiers(source).eq(identifiers(output))
 }
 
 #[cfg(test)]
@@ -60,6 +91,8 @@ mod tests {
             ("two plus three equals", "2+8="),
             ("one two plus three equals", "12+3="),
             ("2^3=", "2*3="),
+            ("foo*2=10", "boo*2=10"),
+            ("2 * foo = 10", "2 * boo = 10"),
             ("2+2=", "2+2= four"),
             ("2+2=5", "2+2="),
             ("2+2", "2+2="),
@@ -79,6 +112,9 @@ mod tests {
 
     #[test]
     fn only_voice_can_reformat() {
+        assert!(spell_guard("a 2+2=", "A 2+2=").is_ok());
+        assert!(spell_guard("a) 2+2=", "A) 2+2=").is_ok());
+        assert!(spell_guard("a*2=10", "A*2=10").is_err());
         assert!(dictation_guard("two plus two equals five", "2+2=5").is_ok());
         assert!(spell_guard("teh total 2+2=", "The total 2+2=.").is_ok());
         assert!(spell_guard("teh total 2+2=", "The total 2 + 2 =.").is_err());

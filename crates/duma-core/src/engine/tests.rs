@@ -2671,6 +2671,12 @@ fn voice_math_always_requests_polish_and_preserves_uncertain_or_supplied_answers
             "no_equals",
         ),
         (
+            "negative point five plus two equals",
+            "-0.5+2=",
+            "-0.5+2=1.5",
+            "solved",
+        ),
+        (
             "negative two multiplied by three equals",
             "-2*3=",
             "-2 * 3=-6",
