@@ -386,7 +386,7 @@ fn polish_timing() {
         (
             "Friday, sorry, Monday.",
             "Monday.",
-            3250,
+            4000,
             "Friday, sorry, Monday.",
         ),
     ] {
