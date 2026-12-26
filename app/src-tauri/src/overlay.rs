@@ -13,6 +13,9 @@ const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
 const RESULT: (f64, f64) = (144.0, 26.0);
 const EDITOR: (f64, f64) = (340.0, 212.0);
+static CHOICES: AtomicU64 = AtomicU64::new(0);
+const CHOICE: (f64, f64) = (430.0, 42.0);
+const EDITOR_WITH_CHOICE: (f64, f64) = (430.0, 258.0);
 static EDITING: AtomicBool = AtomicBool::new(false);
 // Closing a note during a recording must restore the live, click-through pill.
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -120,7 +123,9 @@ pub(super) fn show_editor(app: &AppHandle) {
 
 pub(super) fn close(app: &AppHandle) {
     EDITING.store(false, Ordering::SeqCst);
-    if BUSY.load(Ordering::SeqCst) {
+    if CHOICES.load(Ordering::SeqCst) > 0 {
+        show(app, Some(CHOICE));
+    } else if BUSY.load(Ordering::SeqCst) {
         show(app, None);
     } else {
         hide_after(app, Duration::ZERO);
@@ -230,6 +235,32 @@ pub(super) fn formatting_choice(
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
+    // Pin a choice independently of progress and keep a feedback draft mounted.
+    if let UiEvent::Formatting { open, .. } = event {
+        if *open {
+            CHOICES.fetch_add(1, Ordering::SeqCst);
+            show(
+                app,
+                Some(if EDITING.load(Ordering::SeqCst) {
+                    EDITOR_WITH_CHOICE
+                } else {
+                    CHOICE
+                }),
+            );
+        } else if CHOICES.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if EDITING.load(Ordering::SeqCst) {
+                // Restore size without taking key focus from the editor.
+                if let Some(window) = app.get_webview_window(LABEL) {
+                    let _ = window.set_size(tauri::LogicalSize::new(EDITOR.0, EDITOR.1));
+                }
+            } else if BUSY.load(Ordering::SeqCst) {
+                show(app, None);
+            } else {
+                hide_after(app, Duration::ZERO);
+            }
+        }
+        return;
+    }
     // Secondary status fits inside the existing click-through recording window.
     // It must never resize, hide or take focus from the primary action.
     if matches!(event, UiEvent::Secondary { .. }) {
@@ -243,13 +274,15 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         Ordering::SeqCst,
     );
     // React still receives the event and shows it inside the open editor.
-    if EDITING.load(Ordering::SeqCst) {
+    if EDITING.load(Ordering::SeqCst) || CHOICES.load(Ordering::SeqCst) > 0 {
         return;
     }
     match event {
-        UiEvent::ShowSettings | UiEvent::Level { .. } | UiEvent::Secondary { .. } => (),
+        UiEvent::ShowSettings
+        | UiEvent::Level { .. }
+        | UiEvent::Secondary { .. }
+        | UiEvent::Formatting { .. } => (),
         UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app, None),
-        UiEvent::Formatting { .. } => show(app, Some((430.0, 42.0))),
         UiEvent::Done { run_id, .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.
             show(app, run_id.map(|_| RESULT));

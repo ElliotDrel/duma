@@ -86,7 +86,7 @@
 
 .pill.formatting {
   width: 100%;
-  height: 100%;
+  flex: 0 0 42px;
   gap: 8px;
   font-size: 12px;
 }

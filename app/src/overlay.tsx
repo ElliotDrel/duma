@@ -12,6 +12,7 @@ const quiet = Array<number>(7).fill(0);
 type Done = Extract<UiEvent, { type: "done" }>;
 
 function Overlay() {
+  const [choices,setChoices] = useState<string[]>([]);
   const [levels, setLevels] = useState(quiet);
   // `event` always tracks the engine; `review` pins the result whose note is open
   // so new events update the status line without remounting the editor.
@@ -35,6 +36,10 @@ function Overlay() {
   useEffect(() => {
     let dismiss: number | undefined;
     const unlisten = onUiEvent((next) => {
+      if (next.type === "formatting") {
+        setChoices(old => next.open ? [...old, next.run_id] : old.filter(id => id !== next.run_id));
+        return;
+      }
       if (next.type === "secondary") {
         window.clearTimeout(dismiss);
         setSecondary(next);
@@ -49,35 +54,30 @@ function Overlay() {
     return () => { window.clearTimeout(dismiss); void unlisten.then(f => f()); void meter.then(f => f()); };
   }, []);
 
-  if (!review && event.type === "formatting") {
-    const choose = (choice: "plain" | "cancel") => {
-      void invoke("formatting_choice", { runId: event.run_id, choice });
-      setEvent({ type: "idle" });
-    };
-    return <div className="stage">
-      <div className="pill formatting" role="group" aria-label="Replacement formatting">
-        <span>Formatting may be lost.</span>
-        <button onClick={() => choose("cancel")}>Cancel</button>
-        <button onClick={() => choose("plain")}>Replace as plain text</button>
-      </div>
-    </div>;
-  }
+  const pending = choices[0];
+  const choose = (choice: "plain" | "cancel") =>
+    void invoke("formatting_choice", { runId: pending, choice });
   const result = review ?? (event.type === "done" ? event : null);
   const status = secondary ?? (event === review ? null : event);
-  if (!review && event.type === "idle") return null;
+  if (!pending && !review && event.type === "idle") return null;
   const tone = (shown: UiEvent | null) => shown?.type === "message" || shown?.type === "secondary" ? shown.level : shown?.type ?? "idle";
   return (
     <div className="stage">
-      {secondary && !review && !result && <div className={`pill secondary ${tone(secondary)}`} role="status">
+      {pending && <div className="pill formatting" key={pending} role="group" aria-label="Replacement formatting">
+        <span>Formatting may be lost.</span>
+        <button onClick={() => choose("cancel")}>Cancel</button>
+        <button onClick={() => choose("plain")}>Replace as plain text</button>
+      </div>}
+      {!pending && secondary && !review && !result && <div className={`pill secondary ${tone(secondary)}`} role="status">
         <Status event={secondary} levels={levels} />
       </div>}
-      <div className={`pill ${tone(review ?? event)}`} role="status">
+      {(!pending || review) && <div key="status" className={`pill ${tone(review ?? event)}`} role="status">
         {review ? status && status.type !== "idle" &&
           <div className={`live ${tone(status)}`} aria-live="polite"><Status event={status} levels={levels} /></div>
           : <Status event={event} levels={levels} />}
         {result?.run_id &&
           <Feedback key={result.run_id} id={result.run_id} initial={null} compact onEditing={open => edit(open, result)} />}
-      </div>
+      </div>}
     </div>
   );
 }

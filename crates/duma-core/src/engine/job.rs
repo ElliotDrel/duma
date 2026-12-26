@@ -113,7 +113,7 @@ impl<P: Ports> Job<P> {
         let ui = std::sync::Arc::clone(&self.snapshot.ui);
         let id = self.id;
         self.snapshot.ui = std::sync::Arc::new(move |event| {
-            if *current.borrow() == id {
+            if *current.borrow() == id || matches!(event, UiEvent::Formatting { .. }) {
                 ui(event);
             }
         });

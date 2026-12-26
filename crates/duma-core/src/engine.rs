@@ -238,6 +238,7 @@ impl Event {
 pub enum UiEvent {
     Formatting {
         run_id: uuid::Uuid,
+        open: bool,
     },
     ShowSettings,
     Listening,

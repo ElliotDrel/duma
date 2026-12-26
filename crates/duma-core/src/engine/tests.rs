@@ -708,7 +708,7 @@ fn formatting_approval_is_specific_to_the_unchanged_selection() {
         rig.fake.world().change = TargetChange::NeedsPlain;
         rig.fake.world().selection = "helo".into();
         rig.press(Action::SpellCheck);
-        let UiEvent::Formatting { run_id } = rig.finish() else {
+        let UiEvent::Formatting { run_id, open: true } = rig.finish() else {
             panic!("expected plain text choice")
         };
         answer_formatting(Uuid::now_v7(), FormattingChoice::Plain);
@@ -723,6 +723,7 @@ fn formatting_approval_is_specific_to_the_unchanged_selection() {
                 FormattingChoice::Cancel
             },
         );
+        assert!(matches!(rig.next(),UiEvent::Formatting{run_id:id,open:false} if id==run_id));
         let event = rig.finish();
         if allow && !moved {
             rig.assert_pasted(&event, "Hello, world!");

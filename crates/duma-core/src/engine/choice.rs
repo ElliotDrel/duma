@@ -27,10 +27,14 @@ pub fn answer_formatting(run_id: Uuid, choice: FormattingChoice) {
     }
 }
 
-struct Request(Uuid);
+struct Request(Uuid, UiSink);
 impl Drop for Request {
     fn drop(&mut self) {
         answer_formatting(self.0, FormattingChoice::Cancel);
+        (self.1)(UiEvent::Formatting {
+            run_id: self.0,
+            open: false,
+        });
     }
 }
 
@@ -40,8 +44,8 @@ pub(super) async fn ask(ui: &UiSink, run_id: Uuid) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(run_id, send);
-    let _request = Request(run_id);
-    ui(UiEvent::Formatting { run_id });
+    let _request = Request(run_id, std::sync::Arc::clone(ui));
+    ui(UiEvent::Formatting { run_id, open: true });
     matches!(
         tokio::time::timeout(Duration::from_secs(20), receive).await,
         Ok(Ok(FormattingChoice::Plain))
