@@ -56,13 +56,19 @@ function duration(ms: number) {
 type RetryMode = Parameters<typeof api.retry>[1];
 type Retrying = { id: string; mode: RetryMode };
 
-function HistoryRow({ item, original, loading, active, copied, play, copy, retry, retrying, retryError }: {
+function HistoryRow({ item, original, loading, active, copied, play, copy, retry, retrying, retryError, refresh, sourceVisible }: {
   item: HistoryItem; original?: string; loading: boolean; active: boolean; copied: boolean;
-  play: (id: string) => void; copy: typeof api.copy;
+  sourceVisible: boolean; refresh: () => Promise<void>; play: (id: string) => void; copy: typeof api.copy;
   retry: (id: string, mode: RetryMode) => void; retrying?: Retrying; retryError?: string;
 }) {
   const [view, setView] = useState("inline");
-  const [raw, setRaw] = useState(item.raw);
+  const [preview, setPreview] = useState<number>();
+  const open = preview !== undefined;
+  const prepared = item.variants.length - 1;
+  const preferred = item.selected ?? prepared;
+  const chosen = preview ?? preferred;
+  const raw = !!item.stages.length && chosen === 0;
+  const alternative = chosen !== prepared;
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [timing, setTiming] = useState(false);
@@ -71,11 +77,12 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const body = useRef<HTMLDivElement>(null);
   const math = item.action === "solve_math";
   const spell = item.action === "spell_check" || math;
-  const final = item.outcome === "unchanged" ? original ?? "" : item.text;
+  const final = item.outcome === "unchanged" ? original ?? "" : item.variants[chosen] ?? item.text;
   const stopped = item.outcome === "cancelled" || item.outcome === "interrupted";
   const transcriptOnly = !spell && (stopped || !!item.failure);
   const changed = !stopped && !item.failure && original != null && original !== final;
   const source = (transcriptOnly || raw || view === "original") && original != null;
+  const finalSide = alternative ? "version" : "final";
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
@@ -83,8 +90,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
     const diff = proseDiff(original, final);
     // Solve math is all Math Mode; other runs mark only the inserted answers.
     return math ? diff.map(part => part.added || part.removed ? { ...part, math } : part)
-      : markMath(diff, item.math_ranges ?? []);
-  }, [changed, original, final, math, item.math_ranges]);
+      : markMath(diff, alternative ? [] : item.math_ranges ?? []);
+  }, [changed, original, final, math, item.math_ranges, alternative]);
 
   useEffect(() => {
     const element = body.current;
@@ -96,12 +103,13 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
     return () => observer.disconnect();
   }, [expanded, view, raw, original, final]);
 
-  async function togglePolish() {
+  async function saveChoice() {
     setSaving(true);
     setSaveFailed(false);
     try {
-      await api.setVersion(item.id, raw ? "polished" : "raw");
-      setRaw(!raw);
+      await api.setVersion(item.id, { edits: chosen });
+      await refresh();
+      setPreview(undefined);
       setView("final");
       setExpanded(false);
     } catch {
@@ -122,7 +130,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
 
   function copyClick(fromOriginal: boolean) {
     const text = fromOriginal ? original : final;
-    if (text && !window.getSelection()?.toString()) void copy(item.id, fromOriginal ? "original" : "final", text);
+    if (text && !window.getSelection()?.toString()) void copy(item.id, fromOriginal ? "original" : finalSide, text);
   }
 
   const retryMode = retrying?.id === item.id ? retrying.mode : undefined;
@@ -145,7 +153,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       {item.timings.length > 0 && <button aria-label="Timing" title="Timing" aria-expanded={timing}
         onClick={() => setTiming(!timing)}><Icon name="clock" /></button>}
       {(final || (transcriptOnly && original)) && <button className="copy" title={copyLabel} aria-label={copied ? "Copied" : copyLabel}
-        onClick={() => copy(item.id, source ? "original" : "final", source ? original : final)}>
+        onClick={() => copy(item.id, source ? "original" : finalSide, source ? original : final)}>
         <Icon name={copied ? "check" : "copy"} />
       </button>}
     </div>
@@ -176,20 +184,60 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         {!spell && !item.failure && original?.trim() && <button className="retry" disabled={!!retrying}
           title="Polish the original transcript again without sending audio. Saves a new result here without pasting."
           onClick={() => retry(item.id, "polish")}>{retryMode === "polish" ? "Polishing…" : "Retry polish"}</button>}
-        {!spell && changed && original.trim() && <button className="polish" disabled={saving}
-          onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
+        {(item.outcome === "retried" ? item.can_choose_retry :
+          (!!item.stages.length || item.selected == null) && !item.failure && !stopped && item.outcome !== "unchanged") &&
+          <button className="versions-toggle" aria-expanded={open} disabled={saving}
+            onClick={() => { setPreview(open ? undefined : preferred); setView(open ? "inline" : "final"); setSaveFailed(false); }}>
+            {open ? "Close versions" : "Versions"}
+          </button>}
+        {!open && item.selected != null && (alternative || item.outcome === "retried") &&
+          <span>Preferred · {raw ? (spell ? "Selection" : "Transcript") : item.stages.filter((_, i) => chosen & (1 << i)).join(" + ") || "Retry"}</span>}
+        {sourceVisible && item.source_run_id && <button className="versions-toggle"
+          onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
+          Source result
+        </button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
         {!spell && !item.has_audio && <span>No recording here. Playback and audio retry require a saved recording on the original device.</span>}
         {item.failure || stopped ? null :
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
-          original === final ? "No changes" : null}
+          original === item.text && !alternative ? "No changes" : null}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
       <Feedback id={item.id} initial={item.feedback} />
     </div>
+    {open && <div className="versions">
+      {!!item.stages.length && <fieldset disabled={saving}>
+        <legend>Include changes</legend>
+        {item.stages.map((name, index) => {
+          const bit = 1 << index;
+          const next = chosen ^ bit;
+          const depends = item.variants[next] == null;
+          return <label key={name}>
+            <input type="checkbox" checked={!!(chosen & bit)}
+              disabled={depends && !(chosen & bit)}
+              onChange={() => {
+                // Reset dependent later changes only if the exact combination is unavailable.
+                let mask = next;
+                while (mask && item.variants[mask] == null) mask ^= 1 << (31 - Math.clz32(mask));
+                setPreview(mask);
+                setView("final");
+              }} />
+            {name}
+          </label>;
+        })}
+      </fieldset>}
+      {item.stages.some((_, i) => !(chosen & (1 << i)) && item.variants[chosen | (1 << i)] == null) &&
+        <small>Also removed {item.stages.filter((_, i) => !(chosen & (1 << i)) && item.variants[chosen | (1 << i)] == null).join(" and ")}. Restore the earlier change to include it.</small>}
+      <div className="row">
+        <small aria-live="polite">{item.selected === chosen ? "Preferred version" : "Preview for History and Paste last"}</small>
+        <button disabled={saving || item.selected === chosen || !final.trim()} onClick={saveChoice}>
+          {saving ? "Saving…" : "Use this version"}
+        </button>
+      </div>
+    </div>}
     {timing && <dl className="timing">{item.timings.map(([name, ms]) =>
       <div key={name}><dt>{name}</dt><dd>{ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s"}</dd></div>
     )}</dl>}
@@ -228,16 +276,18 @@ export function History({ shortcut, warning, openSettings }: {
     if (needsInputs) void loadInputs();
   }, [needsInputs, loadInputs]);
 
+  const loadId = useRef(0);
   const load = useCallback(async () => {
+    const request = ++loadId.current;
     try {
       const count = limit.current;
       const rows = await api.recent(count + 1);
-      if (count !== limit.current) return;
+      if (request !== loadId.current || count !== limit.current) return;
       setHasOlder(rows.length > count);
       setItems(rows.slice(0, count).filter(item => Number.isFinite(Date.parse(item.started_at))));
       setFailed(false);
     } catch {
-      setFailed(true);
+      if (request === loadId.current) setFailed(true);
     }
   }, []);
 
@@ -304,7 +354,7 @@ export function History({ shortcut, warning, openSettings }: {
     }
   }
 
-  async function copy(id: string, side: "original" | "final", text: string) {
+  async function copy(id: string, side: "original" | "final" | "version", text: string) {
     setError("");
     try {
       await api.copy(id, side, text);
@@ -344,7 +394,7 @@ export function History({ shortcut, warning, openSettings }: {
       const newDay = !index || new Date(visible[index - 1].started_at).toDateString() !== date.toDateString();
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
-        <HistoryRow item={item} original={item.original ?? earlier?.[item.id]}
+        <HistoryRow sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={load} item={item} original={item.original ?? earlier?.[item.id]}
           loading={item.action === "spell_check" && !earlier && !offline}
           copied={copied === item.id} active={playing === item.id} play={play} copy={copy} retry={retry} retrying={retrying}
           retryError={retryError?.id === item.id ? retryError.text : undefined} />

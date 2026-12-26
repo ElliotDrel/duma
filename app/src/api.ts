@@ -9,7 +9,12 @@ export type Rating = { helpful: boolean; note: string; attachments?: Attachment[
 
 export type HistoryItem = {
   id: string;
-  raw: boolean;
+  can_choose_retry: boolean;
+  source_run_id?: string;
+  root: string;
+  stages: string[];
+  variants: (string | null)[];
+  selected: number | null;
   feedback: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
   original: string | null;
@@ -91,7 +96,7 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
 export const api = {
   revealFolder: (folder: "logs" | "data") => invoke<void>("reveal_folder", { folder }),
   recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
-  setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),
+  setVersion: (id: string, version: { edits: number }) => invoke<void>("set_version", { id, version }),
   attach: async (id: string, file: File): Promise<Attachment> => {
     const name = file.name || "Screenshot.png";
     const initial = epoch;
@@ -106,7 +111,7 @@ export const api = {
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
-  copy: (id: string, side: "original" | "final", text: string) => invoke<void>("copy_result", { id, side, text }),
+  copy: (id: string, side: "original" | "final" | "version", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: async () => {

@@ -157,8 +157,8 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
 .failed-run { font-size: 14px; line-height: 1.5; color: var(--muted); }
 .failed-run strong { color: var(--ink); margin-right: 5px; }
 .retry { font-size: 12px; padding: 4px 9px; margin-right: 10px; }
-.polish { border: 0; padding: 6px 0; color: var(--accent); font-size: 12px; }
-.polish:hover { text-decoration: underline; }
+.versions-toggle { margin-right: 10px; border: 0; padding: 6px 0; color: var(--accent); font-size: 12px; }
+.versions-toggle:hover { text-decoration: underline; }
 @media (max-width: 620px) {
   .result-footer { grid-template-columns: 1fr; gap: 2px; }
 }
@@ -192,3 +192,13 @@ article p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; f
   .brand, nav button { justify-content: center; padding-inline: 0; }
   main { padding-inline: 18px; }
 }
+
+.versions { padding: 12px 14px; margin-top: 8px; background: var(--panel); border-radius: 8px; }
+.versions fieldset, .versions label { display: flex; align-items: center; gap: 6px; }
+.versions fieldset { flex-wrap: wrap; gap: 8px 18px; font-size: 13px; }
+.versions legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+.versions input { width: auto; margin: 0; accent-color: var(--accent); }
+.versions .row { justify-content: space-between; margin-top: 12px; }
+.versions > small { display: block; margin-top: 8px; }
+.versions .row button { font-size: 13px; background: var(--bg); }
+.versions .row button:enabled { color: var(--accent); border-color: currentColor; }

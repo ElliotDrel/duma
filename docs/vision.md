@@ -94,7 +94,7 @@ Keep one writing record from input through each transformation. Distinguish what
 
 **Paste last** uses the chosen version of the latest eligible completed result. Prioritize manual recovery immediately after a failed insertion where permitted. **Paste last raw dictation** skips later spelling checks. Cancelled runs are ineligible. Retries are linked alternatives until chosen. Preserve these rules across restarts and synced devices.
 
-Copying a version uses it once. The planned **Use this version** action would set the preference for that result. Today the [History controls](guide.md#history-and-recovery) are **Remove AI Polish** and **Add AI Polish**. Keep both versions comparable even when raw is preferred. Browsing, playback and retries never silently change the choice.
+Copying a version uses it once. In [History](guide.md#history-and-recovery), **Versions** previews changes and **Use this version** sets the preference for that result on this computer. Keep both versions comparable even when raw is preferred. Browsing, playback and retries never silently change the choice.
 
 ## Writing checks
 
