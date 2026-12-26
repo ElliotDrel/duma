@@ -28,14 +28,22 @@ pub(super) trait Ports: Clone + Send + 'static {
         &self,
         target: &Focus,
         trace: &mut duma_platform::CopyTrace,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
-    fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport>;
+    fn replace(
+        &self,
+        text: &str,
+        original: &Focus,
+        source: &str,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<InsertReport>;
     fn paste(
         &self,
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport>;
 }
 
@@ -164,11 +172,18 @@ impl Ports for Native {
         &self,
         target: &Focus,
         trace: &mut duma_platform::CopyTrace,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<Option<String>> {
-        duma_platform::capture_selection_via_clipboard(target, trace)
+        duma_platform::capture_selection_via_clipboard(target, trace, steps)
     }
-    fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport> {
-        duma_platform::replace_selection(text, original, source)
+    fn replace(
+        &self,
+        text: &str,
+        original: &Focus,
+        source: &str,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<InsertReport> {
+        duma_platform::replace_selection(text, original, source, steps)
     }
     fn clipboard(&self, text: &str) -> Result<()> {
         duma_platform::set_clipboard_text(text)
@@ -178,8 +193,9 @@ impl Ports for Native {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
-        duma_platform::insert_text(text, target, after)
+        duma_platform::insert_text(text, target, after, steps)
     }
 }
 
