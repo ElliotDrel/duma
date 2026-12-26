@@ -43,6 +43,16 @@ Settings save automatically. If Duma cannot read your settings, writing pauses. 
 
 **Development builds.** The purple window, icon and recording pill identify Duma (dev). The installed app keeps its usual colors, shortcuts and data. Choose **Quit Duma** from the development tray or menu bar icon before launching another development build or startup test. Closing the window leaves Duma running.
 
+## Personal dictionary
+
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and stays with this account on this computer. If Duma cannot read it at sign-in, you can still write without dictionary hints or shortcuts.
+
+- **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. If AI cleanup fails, Duma keeps an exact saved spelling like `iPhone` at the start of a sentence. Recognition can vary.
+- **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Shortcuts also work in parentheses, bold text and bullet lists. Matching ignores case and skips links, paths, references, code spans and equation tokens. For overlapping shortcuts, the longest match wins. If cleanup times out or changes your meaning, Duma applies your shortcuts to the original words. Duma keeps expansion rules out of model hints.
+- **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Editing a learned entry keeps the original spelling visible. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
+
+Open **Versions** in History to undo the dictionary step without another model request. Editing your dictionary later leaves earlier versions unchanged. Standalone selection math skips the dictionary.
+
 ## History and recovery
 
 **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.
@@ -59,7 +69,7 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. A late answer never triggers a second paste.
 
-Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
+Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, Dictionary, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
 
 **Use this version** saves the choice on this computer for History and Paste last. Copying or closing the preview leaves the choice alone. A retry stays separate until you choose it for its source. The original delivery, feedback and document stay unchanged. This takes no model call. Paste last raw dictation always uses the original transcript and skips spelling corrections.
 

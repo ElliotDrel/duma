@@ -333,12 +333,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let root = linked_run(evidence, "root_run_id")
         .or(source_run_id)
         .unwrap_or(id);
-    let (stages, variants) = versions::variants(
-        original,
-        text,
-        &evidence["steps"],
-        evidence["raw_math"].as_str(),
-    );
+    let (stages, variants) = versions::variants(original, text, evidence);
     Some(HistoryItem {
         can_choose_retry: evidence["can_choose_retry"] == true,
         paste_source: paste_source(outcome, &result["stage"], evidence),

@@ -14,6 +14,12 @@ const limits = { app_name: 200, window_title: 300, before_cursor: 600 };
 
 function isContext(value: unknown): value is PromptContext {
   return isObject(value) &&
+    (value.vocabulary === undefined ||
+      (Array.isArray(value.vocabulary) && value.vocabulary.length <= 32 &&
+        value.vocabulary.every((word: unknown) =>
+          typeof word === "string" && word.trim() && [...word].length <= 128 &&
+          !/[<>\p{Cc}\p{Zl}\p{Zp}]/u.test(word)
+        ))) &&
     (value.math_mode === undefined || typeof value.math_mode === "boolean") &&
     Object.entries(limits).every(([field, limit]) =>
       value[field] === undefined ||
@@ -80,10 +86,7 @@ async function parse(request: Request) {
   ) {
     throw new Failure("bad_request");
   }
-  const protectedText = protect(
-    text,
-    mode === "spellcheck" ? body.literal_ranges : undefined,
-  );
+  const protectedText = protect(text, body.literal_ranges);
   return { run_id, mode, text, context, timings, protectedText } as const;
 }
 

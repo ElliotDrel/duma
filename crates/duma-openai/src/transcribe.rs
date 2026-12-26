@@ -30,8 +30,8 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn session_update() -> Value {
-    json!({
+fn session_update(keywords: &[String]) -> Value {
+    let mut update = json!({
         "type": "session.update",
         "session": {
             "type": "transcription",
@@ -41,7 +41,12 @@ fn session_update() -> Value {
                 "turn_detection": Value::Null
             }}
         }
-    })
+    });
+    // Ephemeral keys are cached. Configure the current action on its own socket.
+    if !keywords.is_empty() {
+        update["session"]["audio"]["input"]["transcription"]["keywords"] = json!(keywords);
+    }
+    update
 }
 
 /// An open socket whose transcription session has been configured and acknowledged.
@@ -59,12 +64,12 @@ impl Connection {
         clippy::result_large_err,
         reason = "the caller logs the full failed session, including timings"
     )]
-    pub async fn open(client_secret: &str) -> Result<Self, Transcript> {
+    pub async fn open(client_secret: &str, keywords: &[String]) -> Result<Self, Transcript> {
         let started = Instant::now();
         let mut record = Transcript::default();
         match timeout(
             CONNECT_TIMEOUT,
-            open_inner(client_secret, &mut record, started),
+            open_inner(client_secret, keywords, &mut record, started),
         )
         .await
         {
@@ -120,13 +125,18 @@ fn connection_error(error: &SocketError) -> anyhow::Error {
     }
 }
 
-async fn open_inner(client_secret: &str, record: &mut Transcript, started: Instant) -> Result<Ws> {
+async fn open_inner(
+    client_secret: &str,
+    keywords: &[String],
+    record: &mut Transcript,
+    started: Instant,
+) -> Result<Ws> {
     let request = handshake(client_secret)?;
     let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
         .map_err(|error| connection_error(&error))?;
     record.connect_ms = ms(started);
-    let update = session_update();
+    let update = session_update(keywords);
     ws.send(Message::text(update.to_string())).await?;
     while let Some(message) = ws.next().await {
         let event = parse(message?)?;
@@ -346,7 +356,7 @@ mod tests {
 
     #[test]
     fn session_update_matches_documented_shape() {
-        let update = session_update();
+        let update = session_update(&[]);
         assert_eq!(update["session"]["type"], "transcription");
         let input = &update["session"]["audio"]["input"];
         assert_eq!(input["format"]["rate"], 24_000);
@@ -354,6 +364,12 @@ mod tests {
         assert_eq!(input["transcription"]["delay"], "low");
         assert!(input["turn_detection"].is_null());
         assert!(input["transcription"].get("prompt").is_none());
+        assert!(input["transcription"].get("keywords").is_none());
+        let updated = session_update(&["Akiflow".into()]);
+        assert_eq!(
+            updated["session"]["audio"]["input"]["transcription"]["keywords"],
+            json!(["Akiflow"])
+        );
     }
 
     #[test]
