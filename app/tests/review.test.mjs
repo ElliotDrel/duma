@@ -92,6 +92,22 @@ test("opening a note prefers the local draft and never votes, even after its del
   assert.deepEqual(feedbackEdit(null, draft, 0), { next: draft, saveVote: false });
 });
 
+test("resuming a local thumb does not vote until clicked, and quick reversals follow the pending vote", () => {
+  const rated = { version: 1, helpful: true, note: "Submitted" };
+  const draft = { version: 1, helpful: false, note: "Local", attachments: [{ id: "a", name: "a.png" }] };
+  const resume = feedbackEdit(rated, draft, 1);
+  assert.equal(resume.next, draft);
+  assert.equal(resume.saveVote, false);
+  const vote = feedbackEdit(rated, resume.next, 1, false);
+  assert.equal(vote.next, draft);
+  assert.equal(vote.saveVote, true);
+  assert.equal(feedbackEdit(rated, draft, 1, true).saveVote, false);
+  assert.equal(feedbackEdit(vote.next, draft, 1, false).saveVote, false);
+  assert.deepEqual(feedbackEdit(vote.next, draft, 1, true), {
+    next: { ...draft, helpful: true }, saveVote: true,
+  });
+});
+
 test("an explicit thumb click changes the vote without losing an active correction", () => {
   const draft = { helpful: true, note: "Correction", attachments: [{ id: "shot", name: "file.png" }] };
   assert.deepEqual(feedbackEdit(null, draft, 0, true), {

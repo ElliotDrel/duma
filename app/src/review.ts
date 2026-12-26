@@ -65,10 +65,11 @@ export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: numbe
 // be stale by the time the other window's latest submission is read.
 export function feedbackEdit(rated: Rating | null, draft: Rating | null | undefined, version?: number, vote?: boolean) {
   const saveVote = vote !== undefined && vote !== rated?.helpful;
-  const helpful = vote ?? draft?.helpful ?? rated?.helpful;
-  const next = helpful !== undefined && (saveVote || draft)
-    ? { note: "", ...(draft ?? rated), version, helpful }
-    : rated;
+  const current = draft ?? rated;
+  const helpful = vote ?? current?.helpful;
+  const next = helpful !== undefined && (helpful !== current?.helpful || (draft && draft.version !== version))
+    ? { note: "", ...current, version, helpful }
+    : current;
   return { next, saveVote };
 }
 
