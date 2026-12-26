@@ -56,7 +56,7 @@ struct World {
     secret_ttl: Option<i64>,
     newest: Option<Result<(Uuid, String), Error>>,
     newest_dictation: Option<Uuid>,
-    missing_terminal: bool,
+    terminal_override: Option<Value>,
     reads: usize,
     observed: usize,
     clipboard: String,
@@ -123,10 +123,8 @@ fn terminal_response(body: &Value, id: Uuid, input: &str, output: &str) -> Value
 }
 
 fn latest_response(w: &mut World, body: &Value) -> Result<Value, Error> {
-    if w.missing_terminal {
-        return Ok(
-            json!([{"id":Uuid::now_v7(),"mode":"dictate","input":"unconfirmed","output":"unconfirmed","exact":true}]),
-        );
+    if let Some(reply) = &w.terminal_override {
+        return Ok(reply.clone());
     }
     if body["dictation"] == true {
         if let Some(app) = w.switch_to.take() {
@@ -3691,12 +3689,14 @@ mod dictionary;
 #[test]
 fn missing_terminal_response_never_replaces_a_safe_result() {
     let rig = Rig::new();
-    rig.fake.world().missing_terminal = true;
+    rig.fake.world().terminal_override = Some(
+        json!([{"id":Uuid::now_v7(),"mode":"dictate","input":"unconfirmed","output":"unconfirmed","exact":true}]),
+    );
     for action in [Action::PasteLast, Action::PasteRaw] {
         rig.press(action);
         assert!(matches!(rig.finish(), UiEvent::Message { .. }));
     }
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     rig.assert_pasted(&rig.dictate(), "Hello, world!");
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
