@@ -410,8 +410,6 @@ impl<P: Ports> Job<P> {
         } else {
             "Nothing to paste yet."
         };
-        let paths = &self.snapshot.paths;
-        self.snapshot.log.flush().recv()?;
         let last = shared.lock().await;
         let restore = if raw {
             last.dictation.is_none()
@@ -420,7 +418,15 @@ impl<P: Ports> Job<P> {
         };
         drop(last);
         let saved = if restore {
-            history::latest(paths, latest)?
+            // Only a cold lookup needs earlier terminal writes. A cached result
+            // can be pasted while the logger is saving unrelated work.
+            let paths = self.snapshot.paths.clone();
+            let flushed = self.snapshot.log.flush();
+            tokio::task::spawn_blocking(move || {
+                flushed.recv()?;
+                Ok::<_, anyhow::Error>(history::latest(&paths, latest)?)
+            })
+            .await??
         } else {
             None
         };
