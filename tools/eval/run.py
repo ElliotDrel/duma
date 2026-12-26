@@ -25,9 +25,12 @@ def execute(bundle, today, weeks, adapter, *, audio=None, repeats=1, force=False
         try:
             with wave.open(io.BytesIO(clip)) as source:
                 frames = source.getnframes()
-                size = frames * source.getnchannels() * source.getsampwidth()
-                if not size or len(source.readframes(frames)) != size:
-                    raise ValueError("empty or truncated WAV")
+                if not frames:
+                    raise ValueError("empty WAV")
+                # The clip is seekable PCM. Reading the last frame checks its full extent.
+                source.setpos(frames - 1)
+                if len(source.readframes(1)) != source.getnchannels() * source.getsampwidth():
+                    raise ValueError("truncated WAV")
         except (wave.Error, EOFError) as exc:
             raise ValueError("invalid WAV") from exc
         clips[case["id"]] = clip

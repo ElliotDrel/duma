@@ -26,10 +26,10 @@ def key(case, model, repeat):
 def score(case, text):
     if text is None:
         return "missing"
-    if case.get("uncertain"):
-        return "uncertain"
     if text in case.get("reversals", []):
         return "meaning"
+    if case.get("uncertain"):
+        return "uncertain"
     if text in case["accepted"]:
         return "pass"
     if text.split() in [s.split() for s in case["accepted"]]:
@@ -75,7 +75,7 @@ def metrics(rows, rates):
                 ms={t: distribution([r["ms"][t] for r in observations
                                      if r["ms"].get(t) is not None], total) for t in TIMINGS},
                 **flags, usage=usage, usd=dollars,
-                usd_per_success=dollars / successes if successes else None)
+                usd_per_success=dollars / successes if successes and len(observations) == total else None)
 
 
 def task_cost(tasks, rates):

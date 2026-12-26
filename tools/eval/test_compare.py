@@ -2,7 +2,7 @@ import json
 import unittest
 from datetime import date
 
-from compare import compare, score
+from compare import compare, metrics, score
 from sample import sample
 
 
@@ -108,6 +108,19 @@ class ReplayTest(unittest.TestCase):
             self.data["saved"][2]["usage"]["input_tokens"] = value
             with self.assertRaises(ValueError):
                 self.report()
+
+    def test_listed_reversal_fails_even_when_the_preferred_wording_is_uncertain(self):
+        case = dict(uncertain=True, reversals=["Approve."])
+        self.assertEqual(score(case, "Approve."), "meaning")
+        self.assertEqual(score(case, "Review."), "uncertain")
+        self.assertEqual(score(case, None), "missing")
+
+    def test_no_stage_unit_cost_with_partial_usage_coverage(self):
+        observed = self.data["saved"][0]
+        rows = [(observed, "pass"), (None, "missing")]
+        stage = metrics(rows, self.data["rates"][0])
+        self.assertEqual(stage["observed"], 1)
+        self.assertIsNone(stage["usd_per_success"])
 
     def test_missing_precedes_uncertain(self):
         self.data["saved"][18]["text"] = None
