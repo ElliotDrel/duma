@@ -14,14 +14,17 @@ There are no published installers yet. If no test build is available, [run from 
 
 ## First run
 
-On Mac, open Duma from Spotlight, the Dock or Applications. Choose **Settings** at bottom left. To add a menu bar icon, turn on **Show Duma in the menu bar** under Preferences. Closing the window keeps shortcuts active. On Windows, open Duma from the system tray. First launch opens setup automatically.
+Open Duma from Spotlight, the Dock or Applications on Mac, or from the system tray on Windows. Setup skips completed steps. **Settings** at the bottom left is always available. Closing the window keeps shortcuts active.
 
-1. Choose **Sign in with Google**. Finish in your browser. Duma returns to the foreground and shows your account or an error. **Sign out** signs out only this computer. If you start offline, your email appears after the next successful refresh.
-2. On Mac, keep **Automatic (built-in first)** or choose a preferred microphone. If it disconnects, Duma tries the built-in mic and other available inputs on your next recording. Choose **Allow microphone** if prompted. **Check sound** is optional. Speak while it listens for up to two seconds. The check stays on this computer and is discarded.
-3. On macOS, grant Accessibility access. Duma reconnects shortcuts automatically. Wait for **Ready to dictate** and check the shortcut shown there.
-4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
-5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
-6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
+1. Choose **Sign in with Google** and finish in your browser. If the browser stalls, choose **Try again** in Duma.
+2. Allow microphone access if prompted. If access is denied, choose **Open privacy settings**. On Mac, enable Duma. On Windows, allow desktop apps to use your microphone.
+3. On Mac, choose **Open Accessibility settings** and enable Duma. Shortcuts reconnect automatically. When you’re ready, **History** shows your Dictate shortcut. Click in a text field, hold the shortcut while speaking and release to paste.
+
+### Shortcuts
+
+1. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
+2. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
+3. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 
 In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys immediately. It stays off until you choose **Set shortcut** or **Reset shortcuts to defaults**. Reset restores all shortcuts for your platform and build and keeps your other preferences. If Dictate or Spell Check is missing, use the banner above History or Settings to jump to its control. If Dictate or Spell Check fails to register, choose **Fix** to see the reason and try another combination. Other shortcut errors appear beside the binding. During a run you can choose **Cancel current action** in Duma even if you cleared Cancel.
 
@@ -33,13 +36,19 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
+### Settings
+
+Change microphones in **Settings**. On Mac, keep **Automatic (built-in first)** or choose a preferred microphone. If it disconnects, Duma tries the built-in mic and other available inputs on your next recording. **Check sound** listens for up to two seconds on this computer and discards the test. Under **Preferences** on Mac, enable **Show Duma in the menu bar** to add an icon.
+
+Check the signed-in account or **Sign out** on this computer under **Account**. If you start offline, your email appears after the next successful refresh.
+
 Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## History and recovery
 
-**History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.
+**History** opens with up to 100 recent dictations, spell checks and Math Mode results on this computer. Choose **Load older** for earlier entries. Successful entries show the result first. On a changed entry, switch **Final text** to **Inline diff**, **Side by side** or **Original** to compare it with the transcript or selection. Deletions are struck through and additions are underlined.
 
-Use **Show more** to expand a long entry. Click the clock for timing details when available. Saved recordings have a play button.
+Use **Show more** to expand a long entry. Choose **Details** for available versions, retries, playback and timings.
 
 Click a result to copy it. In **Side by side**, click either version to copy that version. The copy button copies the displayed version, including any preview. In Side by side it copies the result on the right. Failed entries can show captured input without copy controls.
 
@@ -47,7 +56,7 @@ With **Keep the audio of every dictation** enabled, Duma saves original recordin
 
 After a crash, open **History** and filter by **Interrupted** to find partial recordings. **Cancelled** shows attempts you stopped. Play a recording, copy available text or explicitly retry. Recovery does not send audio or paste. Playback and audio retry require the original computer.
 
-**Not checked** shows a failed spell check with its saved selection. **Dictation failed** keeps unsuccessful dictations visible. Failed attempts show available retries immediately. On other results choose **Retry…**.
+**Not checked** shows a failed spell check with its saved selection. **Dictation failed** keeps unsuccessful dictations visible. Failed and interrupted attempts show available retries immediately. On other results choose **Details**.
 
 - **Retry polish** uses the saved transcript, including after failed polish. A partial transcription cannot be polished.
 - **Retry spell check** checks the saved selection again. Duma leaves the current field alone.
@@ -55,11 +64,11 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 Each retry uses paid AI and current settings, including the matching Math Mode switch. It saves a separate History entry without pasting or changing your preference. After a failed or cancelled original, copy the new text instead. Duma never retries automatically when you reconnect. If only insertion failed, copy the prepared result for free.
 
-Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
+Open **Details** on a result to preview changes under **Include changes**. Turn AI polish, local cleanup, spelling, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
 
 **Use this version** saves the choice on this computer for History and Paste last. Copying or closing the preview leaves the choice alone. A retry stays separate until you choose it for its source. The original delivery, feedback and document stay unchanged. This takes no model call. Paste last raw dictation always uses the original transcript and skips spelling corrections.
 
-Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
+**Inline diff** shows large rewrites on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 
 Signing out stops pending actions and hides your History, recordings, saved feedback and attachments in Duma. Sign back in with the same account on this computer to recover them. Your microphone, shortcuts, recording preference and excluded apps stay with the device. Duma removes the local credential first. It also requests server logout when it has an access token. Closing Duma or losing the connection may leave that server session active. Anyone with access to your computer account can still read local files directly.
 
@@ -69,13 +78,13 @@ For older spell checks missing their original selection, Duma looks up matching 
 
 If automatic insertion fails outside a password field, look for **Not pasted** in History. Duma blocks insertion into known password fields and omits the prepared text from that History entry. For a **Not pasted** result, click the text to copy it, or focus the right field and press **⌃⌘V** to retry the latest result. Duma never retries a paste on its own.
 
-The clock in History shows when Duma sent Paste and, where the app exposes the exact change, when Duma first observed it. For dictation, use **Release → observed** to exclude speaking time. For spell check, use **Press → observed**.
+**Details** in History shows when Duma sent Paste and, where the app exposes the exact change, when Duma first observed it. For dictation, use **Release → observed** to exclude speaking time. For spell check, use **Press → observed**.
 
 ## Math mode
 
 On Mac, select text and press **⌘⌥M** by default to solve unfinished equations locally, even when signed out. **Solve math selection** leaves spelling and surrounding text alone. It spaces multiplication signs in equations it solves. For example, `teh total is 3*4=` becomes `teh total is 3 * 4=12`. If nothing can be solved, Duma skips the paste. Upgrades keep custom bindings. Rebind it in **Settings → Shortcuts** if you use that shortcut in Wispr Flow or for Minimize All Windows.
 
-Under **Settings → Preferences**, enable **Math mode for voice typing** or **Math mode for spell check** independently. Both start off. The usual AI cleanup runs first. Voice typing asks for spoken equations as symbols. Duma calculates locally as the last step, leaving raw transcripts intact. History highlights Math Mode answers in purple and keeps the solved result locally. The cloud saves the AI output before calculation, so **Paste last** on another device may return the unfinished equation.
+Under **Settings → Preferences**, enable **Math mode for voice typing** or **Math mode for spell check** independently. Both start off. The usual AI cleanup runs first. Voice typing asks for spoken equations as symbols. Duma calculates locally as the last step, leaving raw transcripts intact. History keeps the solved result locally and highlights Math Mode answers in purple when comparing versions. The cloud saves the AI output before calculation, so **Paste last** on another device may return the unfinished equation.
 
 Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End arithmetic with `=` in prose, voice typing and spell check. Only **Solve math selection** can infer it when the whole selection is a calculation, for example `52,000 + 46,000` becomes `52,000 + 46,000 = 98,000`. Separate equations with prose, a semicolon or a new line. A single linear unknown can be a letter or a short uppercase name, as in `3250=1400+(CS+1140) -> CS=710`. Use explicit multiplication. Duma mirrors thousands separators, includes simplified fractions for non-integer division, rounds to five decimal places and marks repeating decimals with `...`.
 

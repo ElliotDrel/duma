@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
+import { historyPage } from "./historyPage";
 import { Feedback } from "./Feedback";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
@@ -10,7 +11,6 @@ export type Page = "history" | "settings";
 const paths = {
   history: "M3 10v4m4.5-8v12M12 3v18m4.5-15v12M21 10v4",
   settings: "M10 2h4l.6 2.5 2 .8 2.2-1.2 2.9 2.9-1.3 2.3.8 1.9 2 .6v3.5l-2 .6-.8 1.9 1.3 2.2-2.9 2.9-2.2-1.2-2 .8-.6 2h-4l-.6-2-2-.8-2.2 1.2L2.3 20l1.3-2.2-.8-1.9-2-.6v-3.5l2-.6.8-1.9L2.3 7l2.9-2.9 2.2 1.2 2-.8Z M15.7 13.3a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 1 1 7.4 0",
-  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2",
   copy: "M9 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2ZM16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2",
   check: "m4 12 5 5L20 6",
   play: "M7 4v16l13-8Z",
@@ -56,12 +56,12 @@ function duration(ms: number) {
 type RetryMode = Parameters<typeof api.retry>[1];
 type Retrying = { id: string; mode: RetryMode };
 
-function HistoryRow({ item, original, loading, active, copied, play, copy, retry, retrying, retryError, refresh, sourceVisible }: {
-  item: HistoryItem; original?: string; loading: boolean; active: boolean; copied: boolean;
+function HistoryRow({ item, pinned, original, loading, active, copied, play, copy, retry, retrying, retryError, refresh, sourceVisible }: {
+  item: HistoryItem; pinned: Set<string>; original?: string; loading: boolean; active: boolean; copied: boolean;
   sourceVisible: boolean; refresh: () => Promise<void>; play: (id: string) => void; copy: typeof api.copy;
   retry: (id: string, mode: RetryMode) => void; retrying?: Retrying; retryError?: string;
 }) {
-  const [view, setView] = useState("inline");
+  const [view, setView] = useState("final");
   const [preview, setPreview] = useState<number>();
   const open = preview !== undefined;
   const prepared = item.variants.length - 1;
@@ -71,7 +71,6 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const alternative = chosen !== prepared;
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
-  const [timing, setTiming] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [long, setLong] = useState(false);
   const body = useRef<HTMLDivElement>(null);
@@ -86,12 +85,12 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
-    if (!changed) return [];
+    if (!changed || (view !== "inline" && view !== "split")) return [];
     const diff = proseDiff(original, final);
     // Solve math is all Math Mode; other runs mark only the inserted answers.
     return math ? diff.map(part => part.added || part.removed ? { ...part, math } : part)
       : markMath(diff, alternative ? [] : item.math_ranges ?? []);
-  }, [changed, original, final, math, item.math_ranges, alternative]);
+  }, [changed, original, final, math, item.math_ranges, alternative, view]);
 
   useEffect(() => {
     const element = body.current;
@@ -134,27 +133,36 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   }
 
   const retryMode = retrying?.id === item.id ? retrying.mode : undefined;
-  const [showRetry, setShowRetry] = useState(!!item.failure || item.outcome === "interrupted");
+  const [editing, setEditing] = useState(false);
+  const keepMounted = editing || open || expanded || active || !!retryMode || view !== "final";
+  useEffect(() => {
+    if (!keepMounted) return;
+    pinned.add(item.id);
+    return () => { pinned.delete(item.id); };
+  }, [item.id, pinned, keepMounted]);
+
+  const recover = item.outcome === "failed" || item.outcome === "interrupted";
   const textRetry = item.text_retry;
   const canRetry = !!textRetry || item.has_audio;
+  const versions = item.outcome === "retried" ? item.can_choose_retry :
+    (!!item.stages.length || item.selected == null) && !item.failure && !stopped && item.outcome !== "unchanged";
+  const hasDetails = versions || item.timings.length > 0 || (!recover && canRetry);
   return <article id={item.id} aria-busy={!!retryMode}>
     <div className="meta">
       <strong>{math ? "Solve math" : spell ? "Spell check" : "Dictation"}</strong>
       <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
       <span>{item.app}</span>
-      {item.has_audio && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
+      {item.has_audio && (recover || open || active) && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
         aria-pressed={active} onClick={() => play(item.id)}>
         <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
       </button>}
-      {changed && !raw && <select aria-label="Comparison view" value={view}
+      {changed && !raw && <select aria-label="Comparison view" value={view} disabled={editing}
         onChange={event => { setView(event.target.value); setExpanded(false); }}>
         <option value="inline">Inline diff</option>
         <option value="split">Side by side</option>
         <option value="original">Original</option>
         <option value="final">Final text</option>
       </select>}
-      {item.timings.length > 0 && <button aria-label="Timing" title="Timing" aria-expanded={timing}
-        onClick={() => setTiming(!timing)}><Icon name="clock" /></button>}
       {(final || (transcriptOnly && original)) && <button className="copy" title={copyLabel} aria-label={copied ? "Copied" : copyLabel}
         onClick={() => copy(item.id, source ? "original" : finalSide, source ? original : final)}>
         <Icon name={copied ? "check" : "copy"} />
@@ -181,14 +189,13 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
     <div className="result-footer">
       <small>
-        {canRetry && <button className="versions-toggle" aria-expanded={showRetry}
-          onClick={() => setShowRetry(!showRetry)}>{retryMode ? "Retrying…" : showRetry ? "Close retry" : "Retry…"}</button>}
-        {(item.outcome === "retried" ? item.can_choose_retry :
-          (!!item.stages.length || item.selected == null) && !item.failure && !stopped && item.outcome !== "unchanged") &&
-          <button className="versions-toggle" aria-expanded={open} disabled={saving}
-            onClick={() => { setPreview(open ? undefined : preferred); setView(open ? "inline" : "final"); setSaveFailed(false); }}>
-            {open ? "Close versions" : "Versions"}
-          </button>}
+        {hasDetails && <button className="versions-toggle" aria-expanded={open} disabled={saving || editing}
+          onClick={() => {
+            setPreview(open ? undefined : preferred);
+            if (view === "original") setView("final");
+            setSaveFailed(false);
+          }}>{open ? "Hide details" : "Details"}</button>}
+        {retryMode && <span role="status">Retrying…</span>}
         {!open && item.selected != null && (alternative || item.outcome === "retried") &&
           <span>Preferred · {raw ? (spell ? "Selection" : "Transcript") : item.stages.filter((_, i) => chosen & (1 << i)).join(" + ") || "Retry"}</span>}
         {sourceVisible && item.source_run_id && <button className="versions-toggle"
@@ -197,7 +204,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         </button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
-        {!spell && !canRetry && <span>No usable transcript or recording on this device.</span>}
+        {!canRetry && (recover || stopped || open) && (!spell || (!original && !loading)) && <span>
+          {spell ? "No saved selection available." : "No complete transcript or recording on this device."}
+        </span>}
         {item.failure || stopped ? null :
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
@@ -205,23 +214,10 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      <Feedback id={item.id} initial={item.feedback} />
+      <Feedback id={item.id} initial={item.feedback} onEditing={setEditing} />
     </div>
-    {canRetry && showRetry && <div className="versions">
-      <fieldset disabled={!!retrying}>
-        <legend>Retry with current settings</legend>
-        {textRetry && <button className="retry" onClick={() => retry(item.id, textRetry)}>
-          {textRetry === "spell_check" ? "Retry spell check" : "Retry polish"}
-        </button>}
-        {item.has_audio && <button className="retry" onClick={() => retry(item.id, "full")}>Retry from audio</button>}
-      </fieldset>
-      <small>Uses paid AI. Saves a separate result here without pasting.</small>
-      {spell && !original && <small>Checks your account for the saved selection first. No AI call if unavailable.</small>}
-      {!spell && <small>{!item.has_audio ? "Audio retry needs the recording on the original device." :
-        textRetry ? "Only Retry from audio sends the recording." : "No complete transcript. This sends the saved recording."}</small>}
-    </div>}
-    {open && <div className="versions">
-      {!!item.stages.length && <fieldset disabled={saving}>
+    {open && versions && <div className="versions">
+      {!!item.stages.length && <fieldset disabled={saving || editing}>
         <legend>Include changes</legend>
         {item.stages.map((name, index) => {
           const bit = 1 << index;
@@ -245,12 +241,25 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         <small>Also removed {item.stages.filter((_, i) => !(chosen & (1 << i)) && item.variants[chosen | (1 << i)] == null).join(" and ")}. Restore the earlier change to include it.</small>}
       <div className="row">
         <small aria-live="polite">{item.selected === chosen ? "Preferred version" : "Preview for History and Paste last"}</small>
-        <button disabled={saving || item.selected === chosen || !final.trim()} onClick={saveChoice}>
+        <button disabled={saving || editing || item.selected === chosen || !final.trim()} onClick={saveChoice}>
           {saving ? "Saving…" : "Use this version"}
         </button>
       </div>
     </div>}
-    {timing && <dl className="timing">{item.timings.map(([name, ms]) =>
+    {canRetry && (recover || open) && <div className="versions">
+      <fieldset disabled={!!retrying}>
+        <legend>Retry with current settings</legend>
+        {textRetry && <button className="retry" onClick={() => retry(item.id, textRetry)}>
+          {textRetry === "spell_check" ? "Retry spell check" : "Retry polish"}
+        </button>}
+        {item.has_audio && <button className="retry" onClick={() => retry(item.id, "full")}>Retry from audio</button>}
+      </fieldset>
+      <small>Uses paid AI. Saves a separate result here without pasting.</small>
+      {spell && !original && <small>Checks your account for the saved selection first. No AI call if unavailable.</small>}
+      {!spell && <small>{!item.has_audio ? "Audio retry needs the recording on the original device." :
+        textRetry ? "Only Retry from audio sends the recording." : "No complete transcript. This sends the saved recording."}</small>}
+    </div>}
+    {open && item.timings.length > 0 && <dl className="timing">{item.timings.map(([name, ms]) =>
       <div key={name}><dt>{name}</dt><dd>{ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s"}</dd></div>
     )}</dl>}
   </article>;
@@ -263,7 +272,11 @@ export function History({ shortcut, warning, openSettings }: {
   const [filter, setFilter] = useState("all");
   const visible = items?.filter(item => filter === "all" || item.outcome === filter);
   const limit = useRef(100);
+  const [pinned] = useState(() => new Set<string>());
   const [hasOlder, setHasOlder] = useState(false);
+  useEffect(() => {
+    if (items) limit.current = Math.max(limit.current, items.length);
+  }, [items]);
   const [failed, setFailed] = useState(false);
   const [earlier, setEarlier] = useState<Record<string, string> | null>(null);
   const [offline, setOffline] = useState(false);
@@ -296,12 +309,13 @@ export function History({ shortcut, warning, openSettings }: {
       const rows = await api.recent(count + 1);
       if (request !== loadId.current || count !== limit.current) return;
       setHasOlder(rows.length > count);
-      setItems(rows.slice(0, count).filter(item => Number.isFinite(Date.parse(item.started_at))));
+      const keep = new Set(pinned);
+      setItems(previous => historyPage(rows, count, previous, keep));
       setFailed(false);
     } catch {
       if (request === loadId.current) setFailed(true);
     }
-  }, []);
+  }, [pinned]);
 
   const stop = useCallback(() => {
     const audio = player.current;
@@ -382,14 +396,14 @@ export function History({ shortcut, warning, openSettings }: {
   return <main className="history">
     <header className="row">
       <h1>History</h1>
-      <select aria-label="Filter history" value={filter} onChange={event => { stop(); setFilter(event.target.value); }}>
+      {!!items?.length && <select aria-label="Filter history" value={filter} onChange={event => { stop(); setFilter(event.target.value); }}>
         <option value="all">All attempts</option>
         <option value="failed">Failed</option>
         <option value="interrupted">Interrupted</option>
         <option value="cancelled">Cancelled</option>
-      </select>
+      </select>}
       {warning ? <button onClick={openSettings}>Check settings</button>
-        : shortcut && <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
+        : !!items?.length && shortcut && <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
     </header>
     {failed && <div role="alert" className="row error">Couldn’t load recent history. <button onClick={load}>Retry</button></div>}
     {offline && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={loadInputs}>Retry</button></div>}
@@ -397,9 +411,14 @@ export function History({ shortcut, warning, openSettings }: {
     {!failed && !items && <small>Loading history…</small>}
     {items?.length === 0 && <div className="empty">
       <Icon name="history" />
-      <h2>Your dictations, spell checks and math will appear here</h2>
-      {warning ? <p>Open Settings to finish setup.</p> :
-        shortcut && <p>Hold {shortcut} in a text field, speak, then release to paste.</p>}
+      {!warning && shortcut ? <>
+        <h2>Try your first dictation</h2>
+        <p>Click in a text field. Hold <kbd>{shortcut}</kbd> while you speak, then release to paste.</p>
+        {shortcut === "Fn" && <small>For hands-free, double-tap <kbd>Fn</kbd>. Tap it again to finish.</small>}
+      </> : <>
+        <h2>Your dictations, spell checks and math will appear here</h2>
+        {warning && <p>Open Settings to finish setup.</p>}
+      </>}
     </div>}
     {!!items?.length && !visible?.length && <p>No matching attempts in the loaded history.</p>}
     {visible?.map((item, index) => {
@@ -407,7 +426,7 @@ export function History({ shortcut, warning, openSettings }: {
       const newDay = !index || new Date(visible[index - 1].started_at).toDateString() !== date.toDateString();
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
-        <HistoryRow sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={load} item={item} original={item.original ?? earlier?.[item.id]}
+        <HistoryRow pinned={pinned} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={load} item={item} original={item.original ?? earlier?.[item.id]}
           loading={item.action === "spell_check" && !earlier && !offline}
           copied={copied === item.id} active={playing === item.id} play={play} copy={copy} retry={retry} retrying={retrying}
           retryError={retryError?.id === item.id ? retryError.text : undefined} />
