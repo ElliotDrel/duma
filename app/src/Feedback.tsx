@@ -150,6 +150,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
         if (!mounted.current) return;
         if (item.id !== id) throw new Error("Result unavailable");
         const target = reviewFeedback(item, version);
+        if (target.version === null) throw new Error("Version unavailable");
         if (target.conflict !== undefined) {
           setOpening({ mask: target.conflict, text: item.variants[target.conflict] });
           return;

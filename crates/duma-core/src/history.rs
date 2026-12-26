@@ -714,7 +714,7 @@ fn protect_draft(item: &HistoryItem, version: Option<usize>) -> io::Result<()> {
 // History preference, which another window or device can change mid-note.
 fn rated_version(item: &HistoryItem, preview: Option<usize>) -> io::Result<Option<usize>> {
     let mask = preview.or_else(|| item.variants.len().checked_sub(1));
-    if mask.is_some_and(|i| item.variant(i).is_none()) {
+    if mask.is_some_and(|i| item.variant(i).is_none_or(|text| text.trim().is_empty())) {
         return Err(io::Error::other("Rated version unavailable"));
     }
     Ok(mask)
@@ -757,7 +757,7 @@ pub fn submit_feedback(
     };
     // One revision per run. A stale editor or a different preview must not
     // silently erase an existing correction, even when it has only files.
-    if let Some(previous) = &committed
+    if let Some(previous) = committed.as_ref().or(legacy)
         && (!previous.note.is_empty() || !previous.attachments.is_empty())
         && (previous.version != version || matches!(purpose, Submission::Note))
         && Some(previous) != expected
