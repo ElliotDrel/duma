@@ -11,6 +11,7 @@ use crate::paths::Paths;
 
 const LIMIT: usize = 100;
 
+pub(crate) mod sync;
 mod versions;
 pub use versions::{Version, set_version};
 pub(crate) use versions::{alternate_math, preferred};
@@ -368,7 +369,7 @@ fn read(
     let choices = versions::choices(paths)?;
     let needle = wanted.map(|id| id.to_string());
     let mut history = Vec::new();
-    for log in logs.into_iter().rev() {
+    'local: for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
             if needle
@@ -384,12 +385,56 @@ fn read(
                 item.select(&choices);
                 history.push(item);
                 if history.len() == limit {
-                    return Ok(history);
+                    break 'local;
                 }
             }
         }
     }
+    let mut remote = false;
+    for line in sync::remote(paths, wanted, limit).map_err(io::Error::other)? {
+        if let Some(mut item) = history_item(paths, &line)
+            && wanted.is_none_or(|id| id == item.id)
+            && !history.iter().any(|local| local.id == item.id)
+            && include(&item)
+        {
+            item.select(&choices);
+            history.push(item);
+            remote = true;
+        }
+    }
+    if remote {
+        history.sort_by_key(|item| std::cmp::Reverse(item.id));
+        history.truncate(limit);
+    }
+    sync::ratings(paths, &mut history).map_err(io::Error::other)?;
     Ok(history)
+}
+
+pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
+    require_run(paths, id)?;
+    let dir = paths.root.join("drafts");
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{}.tmp", Uuid::now_v7()));
+    fs::write(&tmp, serde_json::to_vec(feedback)?)?;
+    fs::rename(tmp, dir.join(format!("{id}.json")))
+}
+
+pub fn submit_feedback(
+    paths: &Paths,
+    id: Uuid,
+    feedback: &Feedback,
+    rating_only: bool,
+) -> io::Result<()> {
+    let item = require_run(paths, id)?;
+    let mut prior = item.feedback.unwrap_or(Feedback {
+        helpful: feedback.helpful,
+        note: String::new(),
+        attachments: vec![],
+    });
+    prior.helpful = feedback.helpful;
+    let submitted = if rating_only { &prior } else { feedback };
+    save_feedback(paths, id, submitted)?;
+    sync::submit(paths, id, submitted, item.selected)
 }
 
 /// Allow playback only for a recording exposed by the history list.

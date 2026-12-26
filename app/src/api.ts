@@ -105,7 +105,7 @@ export const api = {
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
-  feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
+  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit") => invoke<void>("save_feedback", { id, feedback, purpose }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),

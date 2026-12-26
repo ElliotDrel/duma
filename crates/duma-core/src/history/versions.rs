@@ -12,7 +12,7 @@ pub enum Version {
 
 type Choices = HashMap<String, (String, usize)>;
 
-fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
+pub(super) fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
     let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS choices (root TEXT PRIMARY KEY, run TEXT NOT NULL, edits INTEGER NOT NULL, revision TEXT NOT NULL);")?;

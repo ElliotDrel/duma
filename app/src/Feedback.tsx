@@ -59,34 +59,36 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
     guard(id, true);
   }
 
-  function save() {
+  function save(purpose: "draft" | "rating" | "submit" = "draft") {
     const next = draft.current;
-    if (!next || next === saved.current || next === queued.current) return writes.current;
+    if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
     queued.current = next;
     setStatus("Saving…");
     // Invoke immediately on a thumb click. Serialize only overlapping writes.
-    const write = () => api.feedback(id, next);
+    const write = () => api.feedback(id, next, purpose);
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
       if (ok) {
         saved.current = next;
         orphans.delete(id);
       }
-      if (queued.current !== next) return;
+      if (queued.current !== next || writes.current !== active) return;
       queued.current = null;
       writes.current = null;
       if (draft.current !== next) return;
-      if (ok && !uploading.current) guard(id, false);
-      setStatus(ok ? "Saved" : "Save failed");
+      if (ok && !uploading.current && purpose !== "draft") guard(id, false);
+      if (!ok && purpose === "submit") saved.current = null;
+      setStatus(ok ? (purpose === "draft" ? "Draft saved locally" : "Saved") : "Save failed");
     };
-    writes.current = request.then(() => finish(true), () => finish(false));
+    const active = request.then(() => finish(true), () => finish(false));
+    writes.current = active;
     return writes.current;
   }
 
   function edit(helpful: boolean) {
     if (draft.current?.helpful !== helpful) {
       change({ note: "", ...draft.current, helpful });
-      void save();
+      void save("rating");
     }
     setEditing(true);
     onEditing?.(true);
@@ -96,8 +98,8 @@ export function Feedback({ id, initial, compact = false, onEditing }: Props) {
 
   async function done() {
     if (uploading.current) return;
-    await save();
-    if (saved.current !== draft.current) return;
+    await save("submit");
+    if (saved.current !== draft.current || queued.current) return;
     close();
   }
 

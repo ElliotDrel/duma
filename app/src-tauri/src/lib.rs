@@ -80,6 +80,7 @@ async fn recent_history(
     limit: usize,
 ) -> CommandResult<Vec<history::HistoryItem>> {
     let engine = engine.scoped(epoch);
+    engine.request_sync();
     engine.flush_log();
     engine
         .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
@@ -97,6 +98,7 @@ async fn set_version(
     engine
         .with_profile(|paths| history::set_version(paths, id, version).map_err(Into::into))
         .map_err(err)?;
+    engine.request_sync();
     engine.log_event(
         "history_version",
         serde_json::json!({"source_run_id": id, "version": version}),
@@ -111,11 +113,24 @@ async fn save_feedback(
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     feedback: history::Feedback,
+    purpose: String,
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
+    if purpose == "draft" {
+        return engine
+            .with_profile(|paths| {
+                history::backup_feedback(paths, id, &feedback).map_err(Into::into)
+            })
+            .map_err(err);
+    }
+    if !matches!(purpose.as_str(), "rating" | "submit") {
+        return Err("Unknown feedback action".into());
+    }
     engine
-        .with_profile(|paths| history::save_feedback(paths, id, &feedback).map_err(Into::into))
+        .with_profile(|paths| {
+            history::submit_feedback(paths, id, &feedback, purpose == "rating").map_err(Into::into)
+        })
         .inspect_err(|error| {
             engine.log_event(
                 "feedback_save_failed",
@@ -125,6 +140,7 @@ async fn save_feedback(
             );
         })
         .map_err(err)?;
+    engine.request_sync();
     let other = if window.label() == "overlay" {
         "main"
     } else {

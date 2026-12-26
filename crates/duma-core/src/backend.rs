@@ -331,6 +331,7 @@ pub(crate) struct Session {
     // Status must stay responsive while a token request is in flight.
     account: watch::Sender<Account>,
     cache: Mutex<Cache>,
+    pub(crate) sync: crate::history::sync::Signal,
 }
 impl Session {
     pub(crate) fn new(refresh: Option<String>) -> Arc<Self> {
@@ -355,6 +356,7 @@ impl Session {
                 revoked: false,
                 email: None,
             }),
+            sync: Default::default(),
             cache: Mutex::new(Cache {
                 refresh,
                 ..Cache::default()
@@ -566,7 +568,7 @@ impl Session {
         self.cache.lock().await.secret = None;
     }
 
-    async fn request(
+    pub(crate) async fn request(
         self: &Arc<Self>,
         backend: &impl Backend,
         path: &str,
