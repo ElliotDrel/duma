@@ -404,7 +404,7 @@ impl<P: Ports> Job<P> {
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
             // A queued cancellation or unreadable log must never authorize a cloud result.
-            && self.snapshot.log.flush().recv().is_ok()
+            && self.snapshot.log.terminal_readable(run.id)
             && matches!(history::local_paste(paths, run.id), Ok(None))
         {
             // Only use the server for missing rows or a failed model request.
