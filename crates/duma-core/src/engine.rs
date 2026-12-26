@@ -779,9 +779,9 @@ impl State {
         if signed_in {
             self.session.prefetch(ports.backend());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let os_version = duma_platform::os_version();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let os_version = std::env::consts::OS;
         self.log.event(
             "engine_started",

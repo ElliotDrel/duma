@@ -32,11 +32,13 @@ pub use insert::{
     insert_text, replace_selection,
 };
 use native::ClipboardSnapshot;
+#[cfg(any(windows, target_os = "macos"))]
+pub use native::os_version;
+#[cfg(target_os = "macos")]
+pub use native::running_pid;
 pub use native::{
     FieldHandle, accessibility_trusted, focus as focus_without_text, request_accessibility,
 };
-#[cfg(target_os = "macos")]
-pub use native::{os_version, running_pid};
 
 /// Stamped on every key event Duma injects, so its own Ctrl/Cmd+V can be told apart from the user's keys.
 #[cfg(any(windows, target_os = "macos"))]

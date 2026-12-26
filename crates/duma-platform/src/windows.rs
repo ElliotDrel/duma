@@ -339,6 +339,12 @@ fn control_type_name(id: i32) -> String {
     name.to_string()
 }
 
+/// Windows build independent of the application compatibility manifest.
+pub fn os_version() -> String {
+    let v = windows_version::OsVersion::current();
+    format!("Windows {}.{}.{}", v.major, v.minor, v.build)
+}
+
 pub(crate) fn modifiers_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()
@@ -518,6 +524,13 @@ impl ClipboardSnapshot {
         self.formats.len()
     }
 
+    pub(crate) fn format_types(&self) -> std::collections::BTreeSet<&'static str> {
+        self.formats
+            .iter()
+            .map(|(id, _)| format_type(*id))
+            .collect()
+    }
+
     /// Writes the saved contents to the clipboard.
     #[cfg(test)]
     fn restore(&self) -> Result<()> {
@@ -643,13 +656,38 @@ fn owner_pid() -> Option<i32> {
     i32::try_from(pid).ok().filter(|p| *p > 0)
 }
 
+fn format_type(id: u32) -> &'static str {
+    match id {
+        1 | 7 => "text",
+        13 => "unicode_text",
+        2 | 8 | 17 => "bitmap",
+        15 => "files",
+        16 => "locale",
+        0xc000..=0xffff => "registered",
+        _ => "other",
+    }
+}
+
 // Publishing several formats and rendering delayed data can each advance
 // the generation. Only adopt a later generation while holding OpenClipboard.
-pub(crate) fn read_copy(pid: Option<i32>, before: u64) -> Result<Option<(Option<String>, u64)>> {
+pub(crate) fn read_copy(
+    pid: Option<i32>,
+    before: u64,
+    trace: &mut crate::CopyTrace,
+) -> Result<Option<(Option<String>, u64)>> {
     let _guard = ClipboardGuard::open(None)?;
     let owner = owner_pid();
     if pid.is_none() || pid != owner || clipboard_sequence() == before {
         return Ok(None);
+    }
+    let mut format = 0;
+    loop {
+        // SAFETY: The clipboard is open and format is zero or the previous entry.
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        trace.copied_types.insert(format_type(format));
     }
     let text = read_text_locked();
     Ok((owner_pid() == owner).then(|| (text, clipboard_sequence())))
@@ -709,6 +747,18 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{ClipboardSnapshot, clipboard_text};
+
+    #[test]
+    fn clipboard_trace_uses_categories_even_for_custom_formats() {
+        let snapshot = ClipboardSnapshot {
+            formats: vec![(13, vec![]), (0xc001, vec![]), (0xc002, vec![])],
+            sequence: 1,
+        };
+        assert_eq!(
+            snapshot.format_types(),
+            ["registered", "unicode_text"].into()
+        );
+    }
 
     /// Touches the real clipboard (and restores it); run with `cargo test -- --ignored`.
     #[test]

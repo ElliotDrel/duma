@@ -330,6 +330,9 @@ pub(crate) fn lock_clipboard() -> std::sync::MutexGuard<'static, ()> {
 pub struct CopyTrace {
     pub sent: bool,
     pub backup_formats: usize,
+    /// Only fixed categories. Custom names can contain private data.
+    pub backup_types: std::collections::BTreeSet<&'static str>,
+    pub copied_types: std::collections::BTreeSet<&'static str>,
     pub plain_text: Option<bool>,
     pub restored: bool,
     pub changed_by_other: bool,
@@ -356,6 +359,10 @@ pub fn capture_selection_via_clipboard(
     #[cfg(windows)]
     let before = backup.sequence;
     trace.backup_formats = backup.format_count();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        trace.backup_types = backup.format_types();
+    }
     let changed = "The selection changed. Select the text again.";
     ensure!(
         target.state.selection.is_some_and(|(_, len)| len > 0),
@@ -380,9 +387,13 @@ pub fn capture_selection_via_clipboard(
         if observed != before {
             sleep(Duration::from_millis(10));
             #[cfg(windows)]
-            let result = native::read_copy(target.app.pid, before)?;
+            let result = native::read_copy(target.app.pid, before, trace)?;
             #[cfg(not(windows))]
             let result = {
+                #[cfg(target_os = "macos")]
+                {
+                    trace.copied_types = native::clipboard_types();
+                }
                 let text = native::clipboard_text();
                 stable_copy(before, observed, clipboard_sequence()).then_some((text, observed))
             };

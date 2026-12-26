@@ -251,7 +251,7 @@ impl<P: Ports> Job<P> {
             "started_at": self.started_at, "timings": self.timings,
             "run": {"action": action, "outcome": outcome}, "evidence": self.evidence,
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             data["os_build"] = json!(duma_platform::os_version());
         }

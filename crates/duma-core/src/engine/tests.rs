@@ -662,6 +662,8 @@ fn spell_check_replaces_selection() {
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "  helo world\r\n");
     let run = &rig.runs()[0];
+    #[cfg(any(windows, target_os = "macos"))]
+    assert_eq!(run["os_build"], duma_platform::os_version());
     assert_eq!(rig.fake.world().copies, 0);
     assert_eq!(run["evidence"]["capture"]["method"], "accessibility");
     assert_eq!(run["evidence"]["server_timings"]["provider_ms"], 17);

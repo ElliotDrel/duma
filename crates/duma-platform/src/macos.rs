@@ -686,6 +686,14 @@ impl ClipboardSnapshot {
         self.items.iter().map(Vec::len).sum()
     }
 
+    pub(crate) fn format_types(&self) -> std::collections::BTreeSet<&'static str> {
+        self.items
+            .iter()
+            .flatten()
+            .map(|(name, _)| format_type(name))
+            .collect()
+    }
+
     pub(crate) fn restore_if_current(&self, sequence: u64) -> Result<bool> {
         autoreleasepool(|_| {
             let board = pasteboard();
@@ -730,6 +738,36 @@ fn write_objects(
 
 pub(crate) fn clipboard_sequence() -> u64 {
     autoreleasepool(|_| u64::try_from(pasteboard().changeCount()).unwrap_or(0))
+}
+
+fn format_type(name: &str) -> &'static str {
+    match name {
+        "public.utf8-plain-text" | "public.utf16-plain-text" | "NSStringPboardType" => "text",
+        "public.html" => "html",
+        "public.rtf" | "com.apple.flat-rtfd" => "rich_text",
+        "public.png" | "public.tiff" | "public.jpeg" => "image",
+        "public.file-url" => "files",
+        "public.url" => "url",
+        _ => "other",
+    }
+}
+
+#[test]
+fn clipboard_trace_omits_custom_names() {
+    assert_eq!(format_type("private.example"), "other");
+    assert_eq!(format_type("public.html"), "html");
+}
+
+pub(crate) fn clipboard_types() -> std::collections::BTreeSet<&'static str> {
+    autoreleasepool(|_| {
+        let mut types = std::collections::BTreeSet::new();
+        if let Some(names) = pasteboard().types() {
+            for name in &*names {
+                types.insert(format_type(&name.to_string()));
+            }
+        }
+        types
+    })
 }
 
 pub(crate) fn clipboard_text() -> Option<String> {
