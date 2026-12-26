@@ -5,7 +5,7 @@ import { api, invoke, onUiEvent, startSession, type HistoryItem, type UiEvent } 
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import { proseDiff } from "./proseDiff";
-import { changeStack, completed, expiryDelay, isListening, type Result } from "./review";
+import { changeStack, completed, expiryDelay, isListening, noticeDelay, reviewStatus, type Result } from "./review";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
@@ -38,8 +38,9 @@ function Overlay() {
   const [stack, dispatch] = useReducer(changeStack, { results: [] });
   const [compare, setCompare] = useState(false);
   const editing = !!stack.open;
-  const status = secondary ?? (event.type === "idle" ? null : event);
+  const status = reviewStatus(event, secondary);
   const rows = editing ? 1 : stack.results.length ? stack.results.length + Number(!!status) : 0;
+  const notice = !rows && (noticeDelay(event) !== null || noticeDelay(secondary) !== null);
   // A live status can become a result without changing the window height.
   // Never re-focus an editor when a new result arrives behind it.
   const visibleResults = editing ? null : stack.results;
@@ -47,15 +48,28 @@ function Overlay() {
 
   useEffect(() => {
     if (!rows && !active.current) return;
-    active.current = !!rows;
-    void invoke<number | null>("feedback_editor", { editing, rows }).then(offset => {
+    // The last result can leave before a newer notice. Release the hit area
+    // immediately and close the passive window when that notice expires.
+    active.current = !!rows || notice;
+    void invoke<number | null>("feedback_editor", { editing, rows, notice }).then(offset => {
       // A window appearing under a stationary pointer may never get mouseenter.
       const result = offset != null && visibleResults?.at(-1 - offset);
       if (result) dispatch({ type: "hover", id: result.id, expected: stack });
       if (editing && !document.activeElement?.matches("textarea"))
         document.querySelector("textarea")?.focus();
     });
-  }, [editing, rows, visibleResults]);
+  }, [editing, rows, visibleResults, notice, stack.open]);
+
+  useEffect(() => {
+    // Standalone messages already have a native timeout. During review the
+    // native window defers to React, independent of result hover and grace.
+    const delay = noticeDelay(event);
+    if (!active.current || delay === null) return;
+    const timer = window.setTimeout(() => {
+      setEvent(current => current === event ? { type: "idle" } : current);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [event]);
 
   useLayoutEffect(() => {
     const delay = expiryDelay(stack, choices.length > 0);
@@ -76,7 +90,8 @@ function Overlay() {
       if (next.type === "secondary") {
         window.clearTimeout(dismiss);
         setSecondary(result ? null : next);
-        if (!next.working && !result) dismiss = window.setTimeout(() => setSecondary(null), 2500);
+        const delay = noticeDelay(next);
+        if (delay !== null) dismiss = window.setTimeout(() => setSecondary(null), delay);
         return;
       }
       if (next.type === "done" || next.type === "idle" || next.type === "message") setSecondary(null);
@@ -97,13 +112,13 @@ function Overlay() {
     <button onClick={() => choose("cancel")}>Cancel</button>
     <button onClick={() => choose("plain")}>Replace as plain text</button>
   </div>;
-  if (!stack.results.length) return !pending && event.type === "idle" ? null : (
+  if (!stack.results.length) return !pending && !status ? null : (
     <div className="stage">
       {prompt}
       {!pending && secondary && <div className={`pill secondary ${tone(secondary)}`} role="status">
         <Status event={secondary} levels={levels} />
       </div>}
-      {!pending && <div className={`pill ${tone(event)}`} role="status"><Status event={event} levels={levels} /></div>}
+      {!pending && event.type !== "idle" && <div className={`pill ${tone(event)}`} role="status"><Status event={event} levels={levels} /></div>}
     </div>
   );
   return <div className="stage reviewing" onMouseLeave={() => dispatch({ type: "leave" })}>

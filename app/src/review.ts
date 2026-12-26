@@ -13,6 +13,18 @@ export function isListening(event: UiEvent) {
   return event.type === "listening" || event.type === "hands_free";
 }
 
+export function reviewStatus(event: UiEvent, secondary: Extract<UiEvent, { type: "secondary" }> | null) {
+  if (isListening(event) || event.type === "message") return event;
+  return secondary ?? (event.type === "idle" ? null : event);
+}
+
+export function noticeDelay(event: UiEvent | null) {
+  if (event?.type === "message") return 4000;
+  if (event?.type === "done" && !event.run_id) return 900;
+  if (event?.type === "secondary" && !event.working && !event.run_id) return 2500;
+  return null;
+}
+
 export function completed(event: UiEvent): Result | undefined {
   if (event.type === "done" && event.run_id) {
     const delivery = event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent";
@@ -63,6 +75,16 @@ export function reviewTarget(item: Pick<HistoryItem, "outcome" | "can_choose_ret
 export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: number, original: boolean) {
   if (!item.variants.length) return undefined;
   return original ? 0 : chosen;
+}
+
+export type QueuedFeedback = { next: Rating; localOnly: boolean };
+
+// An editor must see a vote or submission's reply before a local write can
+// take its place. After unmount the latest correction still needs a backup.
+export function draftAction(next: Rating, saved: Rating | null, queued: QueuedFeedback | null, needsDecision: boolean, mounted: boolean) {
+  if (mounted && needsDecision) return "skip";
+  if (mounted && queued && !queued.localOnly) return "wait";
+  return next === saved || next === queued?.next ? "skip" : "write";
 }
 
 // Only an explicit thumb click is a vote. The label that opened a note can

@@ -53,7 +53,7 @@ A failed check returns Duma's JSON error. Only database writes use the
 
 The private `writing_state` table has RLS enabled and no direct client grants. Both RPCs derive the owner from the verified JWT. `sync_writing` checks the account and channel, rejects the whole batch if any row falls outside the desktop projection, then commits changes and returns a paginated delta. Only duration syncs from a recording. Audio, local paths, raw field context and draft fields stay off the wire.
 
-Submitted feedback carries the version and an exact map of attachment IDs to Base64 data. The server checks names, the combined 8 MiB limit, UTF-8 text for `.txt` and `.md` files, and PNG headers, dimensions, chunk types and stream boundaries. The desktop fully decodes each PNG before upload and again before saving it. No public URLs or object-store credentials are required.
+Submitted feedback carries the version and an exact map of attachment IDs to Base64 data. The server checks names, the combined 8 MiB limit, UTF-8 text for `.txt` and `.md` files, and PNG headers, dimensions, chunk types and stream boundaries. The desktop removes screenshot text, EXIF and capture metadata from the outgoing copy. It fully decodes each PNG before upload and again before saving it. No public URLs or object-store credentials are required.
 
 `latest_writing` skips empty or whitespace-only results before selecting the newest eligible record. A completed run requires its exact desktop output. Only a matching local timeout at the polish or spell-check stage can use late model output. The original `runs` and `openai_calls` tables and RPCs remain compatible with older clients.
 

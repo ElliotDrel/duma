@@ -29,6 +29,8 @@ mod native;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+#[cfg(any(test, target_os = "macos"))]
+pub use insert::FeedbackEvent;
 pub use insert::{
     ClipboardAfter, ClipboardTimings, CopyTrace, InsertReport, PasteOutcome,
     capture_selection_via_clipboard, insert_text, replace_selection,

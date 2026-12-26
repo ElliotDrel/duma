@@ -78,12 +78,127 @@ pub(super) enum Ready {
     Conflict(selection::Conflict),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Last {
     pub(super) started: Option<Uuid>,
     result: Option<(Uuid, String)>,
     dictation: Option<(Uuid, String)>,
     pending: bool,
+}
+
+type Lookup = Result<Option<backend::SavedRun>, backend::Error>;
+
+impl Last {
+    fn cursor(&self) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>, bool) {
+        (
+            self.result.as_ref().map(|r| r.0),
+            self.dictation.as_ref().map(|r| r.0),
+            self.started,
+            self.pending,
+        )
+    }
+
+    async fn resolve(
+        mut self,
+        shared: &tokio::sync::Mutex<Self>,
+        paths: &crate::paths::Paths,
+        latest: Latest,
+        mut refresh: Option<Lookup>,
+    ) -> Result<(Uuid, String, &'static str)> {
+        loop {
+            // A spell check can deliver while the server or disk is slow.
+            // Never hold the delivery lock across History or a saved choice.
+            let cursor = self.cursor();
+            let root = paths.clone();
+            let (updated, result) = tokio::task::spawn_blocking(move || {
+                let result = self.read(&root, latest, refresh);
+                (self, result)
+            })
+            .await?;
+            let mut last = shared.lock().await;
+            if last.cursor() == cursor {
+                *last = updated;
+                return result;
+            }
+            // Resolve the new local choice without replaying a stale lookup.
+            self = last.clone();
+            refresh = None;
+        }
+    }
+
+    fn read(
+        &mut self,
+        paths: &crate::paths::Paths,
+        latest: Latest,
+        refresh: Option<Lookup>,
+    ) -> Result<(Uuid, String, &'static str)> {
+        let raw = latest == Latest::Dictation;
+        let empty = if raw {
+            "No dictation to paste yet."
+        } else {
+            "Nothing to paste yet."
+        };
+        let candidate = if raw { &self.dictation } else { &self.result }
+            .as_ref()
+            .map(|(id, _)| *id);
+        // A sync page updates History independently of both the live request
+        // and these slots. Keep immediate recovery and newer local work first.
+        let synced = if refresh.is_some()
+            && !self.pending
+            && let Some(id) = candidate
+        {
+            history::synced_paste(paths, latest, id, self.started.unwrap_or(id))?
+        } else {
+            None
+        };
+        let remote = refresh.unwrap_or(Ok(None));
+        if let Ok(Some(run)) = remote.as_ref()
+            && candidate.is_none_or(|id| run.id > id)
+            && synced.as_ref().is_none_or(|item| run.id > item.id)
+            && (candidate.is_none() || Some(run.id) > self.started)
+            // Session::newest checks terminal writes inside the deadline.
+            // Recheck local cancellation and failed writes after the wait.
+            && !super::unresolved(paths, run.id)
+            && history::local_paste(paths, run.id).is_ok_and(|item| item.is_none_or(|record| record.eligible()))
+        {
+            ensure!(
+                raw || !run.text.contains(protected::PREFIX),
+                "That result contains protected references. Use History on the original device."
+            );
+            // Only use the server for missing rows or a failed model request.
+            if let Some(transcript) = &run.transcript {
+                self.dictation = Some((run.id, transcript.clone()));
+            }
+            if !raw {
+                self.started = Some(run.id);
+                self.result = Some((run.id, run.text.clone()));
+            }
+        } else if let Some(item) = &synced {
+            if raw {
+                self.dictation = Some((item.id, item.original.clone().context(empty)?));
+            } else {
+                self.result = Some((item.id, item.text.clone()));
+            }
+        }
+        let (id, text) = if raw { &self.dictation } else { &self.result }
+            .as_ref()
+            .ok_or_else(|| anyhow!(remote.err().map_or(empty, |error| error.message(empty))))?;
+        let saved = match synced {
+            Some(item) if item.id == *id => Some(item),
+            _ => history::cached_paste(paths, *id, latest)?,
+        };
+        Ok(if let Some(item) = saved {
+            ensure!(item.eligible(), empty);
+            if raw {
+                (*id, item.original.context(empty)?, "original")
+            } else {
+                let (source, output) = history::preferred(paths, &item)?;
+                (source, output, if item.raw { "original" } else { "final" })
+            }
+        } else {
+            (*id, text.clone(), if raw { "original" } else { "final" })
+        })
+    }
 }
 
 // An empty ID-only file, independent of both the audio preference and logs directory.
@@ -497,17 +612,33 @@ impl<P: Ports> Job<P> {
         }
     }
 
+    async fn newest(&mut self, latest: Latest, budget: Duration) -> Lookup {
+        self.mark("newest_started");
+        let result = tokio::time::timeout(
+            budget,
+            self.snapshot.session.newest(
+                self.ports.backend(),
+                latest,
+                &self.snapshot.paths,
+                &self.snapshot.log,
+                &self.dictionary,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            self.mark("newest_timeout");
+            Err(backend::Error::Timeout)
+        });
+        self.mark("newest_done");
+        result
+    }
+
     async fn previous(
         &mut self,
         shared: &tokio::sync::Mutex<Last>,
         latest: Latest,
     ) -> Result<String> {
         let raw = latest == Latest::Dictation;
-        let empty = if raw {
-            "No dictation to paste yet."
-        } else {
-            "Nothing to paste yet."
-        };
         let last = shared.lock().await;
         let restore = if raw {
             last.dictation.is_none()
@@ -530,75 +661,21 @@ impl<P: Ports> Job<P> {
         };
         let mut last = shared.lock().await;
         let immediate = Self::restore_previous(&mut last, saved.as_ref(), latest);
+        let snapshot = last.clone();
         drop(last);
-        let remote = if immediate {
-            Ok(None)
+        let refresh = if immediate {
+            None
         } else {
-            self.mark("newest_started");
             let budget = if restore && saved.is_none() {
                 Duration::from_secs(2)
             } else {
                 Duration::from_millis(125)
             };
-            let result = tokio::time::timeout(
-                budget,
-                self.snapshot.session.newest(
-                    self.ports.backend(),
-                    latest,
-                    &self.snapshot.paths,
-                    &self.snapshot.log,
-                    &self.dictionary,
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                self.mark("newest_timeout");
-                Err(backend::Error::Timeout)
-            });
-            self.mark("newest_done");
-            result
+            Some(self.newest(latest, budget).await)
         };
-        let mut last = shared.lock().await;
-        let paths = &self.snapshot.paths;
-        let candidate = if raw { &last.dictation } else { &last.result }
-            .as_ref()
-            .map(|(id, _)| *id);
-        if let Ok(Some(run)) = remote.as_ref()
-            && candidate.is_none_or(|id| run.id > id)
-            && (candidate.is_none() || Some(run.id) > last.started)
-            // Recheck after the network wait, including late cancellation or failed writes.
-            && self.snapshot.log.flush().recv().is_ok()
-            && !super::unresolved(paths, run.id)
-            && history::local_paste(paths, run.id).is_ok_and(|item| item.is_none_or(|record| record.eligible()))
-        {
-            ensure!(
-                raw || !run.text.contains(protected::PREFIX),
-                "That result contains protected references. Use History on the original device."
-            );
-            // Only use the server for missing rows or a failed model request.
-            if let Some(transcript) = &run.transcript {
-                last.dictation = Some((run.id, transcript.clone()));
-            }
-            if !raw {
-                last.started = Some(run.id);
-                last.result = Some((run.id, run.text.clone()));
-            }
-        }
-        let (id, text) = if raw { &last.dictation } else { &last.result }
-            .as_ref()
-            .ok_or_else(|| anyhow!(remote.err().map_or(empty, |error| error.message(empty))))?;
-        let (source, output, side) = if let Some(item) = history::cached_paste(paths, *id, latest)?
-        {
-            ensure!(item.eligible(), empty);
-            if raw {
-                (*id, item.original.context(empty)?, "original")
-            } else {
-                let (source, output) = history::preferred(paths, &item)?;
-                (source, output, if item.raw { "original" } else { "final" })
-            }
-        } else {
-            (*id, text.clone(), if raw { "original" } else { "final" })
-        };
+        let (source, output, side) = snapshot
+            .resolve(shared, &self.snapshot.paths, latest, refresh)
+            .await?;
         self.evidence.insert("source_run_id".into(), json!(source));
         self.evidence.insert("side".into(), json!(side));
         Ok(output)
@@ -1400,7 +1477,7 @@ impl<P: Ports> Job<P> {
                 Err(anyhow!(reason))
             } else {
                 self.ports
-                    .replace(text, &original, &source, &mut steps)
+                    .replace(text, &original, &source, self.at, &mut steps)
                     .inspect_err(|_| {
                         self.evidence
                             .insert("failed_paste_timings".into(), json!(steps));
@@ -1438,7 +1515,7 @@ impl<P: Ports> Job<P> {
         };
         self.mark("paste_started");
         let mut steps = duma_platform::ClipboardTimings::new();
-        let report = self.ports.paste(text, target, after, &mut steps);
+        let report = self.ports.paste(text, target, after, self.at, &mut steps);
         self.mark("paste_finished");
         let report = report.inspect_err(|_| {
             self.evidence
@@ -1483,5 +1560,53 @@ pub(super) fn wav_spec() -> hound::WavSpec {
         sample_rate: transcribe::SAMPLE_RATE,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_history_read_preserves_a_new_local_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Hold the sole disk worker so the read cannot finish before delivery.
+            let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+            let gate = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let old = Last {
+                result: Some((Uuid::now_v7(), "old".into())),
+                ..Last::default()
+            };
+            let shared = tokio::sync::Mutex::new(old.clone());
+            let local = Uuid::now_v7();
+            let remote = backend::SavedRun {
+                id: Uuid::now_v7(),
+                text: "remote".into(),
+                transcript: None,
+            };
+            let lookup = old.resolve(&shared, &paths, Latest::Result, Some(Ok(Some(remote))));
+            tokio::pin!(lookup);
+            assert!(futures_util::poll!(&mut lookup).is_pending());
+            {
+                let mut last = shared.try_lock().expect("disk read held the paste lock");
+                last.result = Some((local, "local".into()));
+                last.started = Some(local);
+                last.pending = true;
+            }
+            resume.send(()).unwrap();
+            gate.await.unwrap().unwrap();
+            let (id, text, _) = lookup.await.unwrap();
+            assert_eq!((id, text.as_str()), (local, "local"));
+            assert!(shared.lock().await.pending);
+        });
     }
 }
