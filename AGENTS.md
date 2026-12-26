@@ -29,7 +29,8 @@ Start from an issue, in your own worktree, on a branch from current `origin/main
   - **What Changed and Why:** Issue, Why this change was necessary, New status quo.
   - **Verification:** what you ran and saw, and what still needs a hands-on test on a real Mac or Windows machine (Accessibility, pasting into other apps, microphone, Keychain, signing).
   - It ends with `Closes #N`.
-- Docs match: the README for user-visible behaviour, [docs/architecture.md](docs/architecture.md) for design decisions.
+- Follow [docs/vision.md](docs/vision.md) for product direction.
+- Keep [docs/guide.md](docs/guide.md) current for user-visible behaviour and [docs/architecture.md](docs/architecture.md) for implementation details.
 - What you started is closed: processes you launched, tabs, test windows, disk images and scratch builds. Remove your worktree after merge.
 
 ## Yours to use freely
