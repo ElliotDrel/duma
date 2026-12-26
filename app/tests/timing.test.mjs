@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { summarize } from '../../scripts/timing.mjs';
+
+function run(action, delay, observation = 'exact_replacement') {
+  const release = action === 'dictate' ? 800 : 0;
+  const sent = release + delay;
+  const exact = observation === 'exact_replacement';
+  return {
+    event: 'run_completed',
+    run: { action, outcome: { status: 'completed', delivery: {
+      paste_sent_ms: 30, paste_observed_ms: exact ? 50 : null,
+      paste_outcome: exact ? 'Confirmed' : 'Unverified', observation, restore_ms: 4,
+    } } },
+    timings: {
+      key_released: release, press_to_paste_ms: sent,
+      press_to_observed_ms: exact ? sent + 20 : null, paste_finished: sent + 84,
+      http_started: release, polish_done: sent - 30,
+    },
+    evidence: { server_timings: { total_ms: 50, provider_ms: 30, provider_attempt_1_ms: 30 },
+      field_context: 'PRIVATE', transcript: { text: 'PRIVATE' } },
+  };
+}
+
+test('matched actions keep release, dispatch, first exact match and restore separate', async () => {
+  for (const shift of [0, 40]) {
+    const rows = ['dictate', 'spell_check'].flatMap(action =>
+      Array.from({ length: 20 }, (_, i) => run(action, 100 + shift + i * 10,
+        i === 0 ? 'other_change' : i === 1 ? 'timeout' : 'exact_replacement')));
+    const report = await summarize(rows);
+    assert.equal(JSON.stringify(report).includes('PRIVATE'), false);
+    for (const action of ['dictate', 'spell_check']) {
+      const { coverage, stages_ms: s } = report[action];
+      assert.equal(coverage, .9);
+      assert.deepEqual(s.dispatch, { n: 20, median: 195 + shift, p95: 280 + shift });
+      assert.deepEqual(s.verified, { n: 18, median: 225 + shift, p95: 310 + shift });
+      assert.equal(s.paste_restore.median, 4);
+      assert.equal(s.outside_handler.median, 115 + shift);
+      assert.equal(s.provider_attempt_1.median, 30);
+    }
+  }
+});
+
+test('partial failure, cancellation and timeout stay separate from successful requests', async () => {
+  const timed = run('dictate', 1300, 'other_change');
+  delete timed.timings.polish_done;
+  timed.timings.polish_timeout = 2000;
+  timed.run.outcome.delivery.paste_observed_ms = 50; // inconsistent stale timestamp
+  const failed = { event: 'run_completed', run: { action: 'dictate', outcome: { status: 'failed' } },
+    evidence: { failed_paste_timings: { backup_ms: 7 } } };
+  const cancelled = { event: 'run_completed', run: { action: 'paste_last', outcome: { status: 'cancelled' } } };
+  const { dictate: g, paste_last: last } = await summarize([timed, failed, cancelled]);
+  assert.equal(g.dispatched, 1);
+  assert.equal(g.failed, 1);
+  assert.equal(g.coverage, 0);
+  assert.equal(g.timeouts, 1);
+  assert.equal(g.stages_ms.http_timeout.median, 1200);
+  assert.equal(g.stages_ms.http, undefined);
+  assert.equal(g.stages_ms.failed_paste_backup.median, 7);
+  assert.equal(last.cancelled, 1);
+  assert.equal(last.coverage, null);
+});

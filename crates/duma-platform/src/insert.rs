@@ -91,6 +91,16 @@ pub struct InsertReport {
     pub total_ms: u64,
 }
 
+/// Only reached steps are present, including the one that returned an error.
+pub type ClipboardTimings = std::collections::BTreeMap<&'static str, u64>;
+
+fn measure<T>(steps: &mut ClipboardTimings, name: &'static str, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    steps.insert(name, crate::duration_ms(start.elapsed()));
+    result
+}
+
 fn restore_clipboard(backup: &ClipboardSnapshot, ours: u64, report: &mut InsertReport) {
     match backup.restore_if_current(ours) {
         Ok(true) => report.restored_clipboard = true,
@@ -99,7 +109,7 @@ fn restore_clipboard(backup: &ClipboardSnapshot, ours: u64, report: &mut InsertR
     }
 }
 
-fn wait_modifiers() -> Result<u64> {
+fn wait_modifiers() -> Result<()> {
     let started = Instant::now();
     while native::modifiers_down() {
         if started.elapsed() > MODIFIER_TIMEOUT {
@@ -109,7 +119,7 @@ fn wait_modifiers() -> Result<u64> {
         }
         sleep(Duration::from_millis(5));
     }
-    Ok(crate::duration_ms(started.elapsed()))
+    Ok(())
 }
 
 // Chromium can report an empty value or a single NBSP for an entire document.
@@ -125,16 +135,20 @@ fn confirm_window(before: &str) -> Duration {
 // Editors that reformat a paste never match exactly, so a changed or unreadable field
 // only gets the grace period. An unchanged one may still be waiting for the paste.
 fn watch_paste(
+    sent: Instant,
     before: Option<&str>,
     expected: &str,
     mut read: impl FnMut() -> Result<FieldState>,
 ) -> (PasteOutcome, &'static str) {
-    let sent = Instant::now();
     let deadline = sent + confirm_window(before.unwrap_or_default());
     let mut observation = "timeout";
     while Instant::now() < deadline {
         sleep(Duration::from_millis(15));
-        match read() {
+        let state = read();
+        if Instant::now() >= deadline {
+            return (PasteOutcome::Unverified, "timeout");
+        }
+        match state {
             Ok(after) if after.text.as_deref() == Some(expected) => {
                 return (PasteOutcome::Confirmed, "exact_replacement");
             }
@@ -225,32 +239,38 @@ fn expected_replacement(state: &FieldState, text: &str) -> Option<String> {
 }
 
 /// Send once and only confirm an exact replacement of the last observed selection.
-pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<InsertReport> {
+pub fn insert_text(
+    text: &str,
+    target: &Focus,
+    after: ClipboardAfter,
+    steps: &mut ClipboardTimings,
+) -> Result<InsertReport> {
     let started = Instant::now();
     let _guard = CLIPBOARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let clipboard_wait_ms = crate::duration_ms(started.elapsed());
+    steps.insert("clipboard_wait_ms", clipboard_wait_ms);
+    measure(steps, "modifier_wait_ms", wait_modifiers)?;
     let mut report = InsertReport {
         method: "clipboard_paste",
         clipboard_wait_ms,
-        modifier_wait_ms: wait_modifiers()?,
+        modifier_wait_ms: steps["modifier_wait_ms"],
         ..Default::default()
     };
 
     let field = target.field.as_ref();
-    let step = Instant::now();
-    let backup = save_clipboard()?;
-    report.backup_ms = crate::duration_ms(step.elapsed());
+    let backup = measure(steps, "backup_ms", save_clipboard)?;
+    report.backup_ms = steps["backup_ms"];
     report.clipboard_formats_backed_up = backup.format_count();
 
-    let step = Instant::now();
-    let ours = native::set_clipboard_text(text, &backup)?;
-    report.clipboard_write_ms = crate::duration_ms(step.elapsed());
-    let step = Instant::now();
-    sleep(PUBLISH_SETTLE);
-    report.settle_ms = crate::duration_ms(step.elapsed());
-    let send = || {
+    let ours = measure(steps, "clipboard_write_ms", || {
+        native::set_clipboard_text(text, &backup)
+    })?;
+    report.clipboard_write_ms = steps["clipboard_write_ms"];
+    measure(steps, "settle_ms", || sleep(PUBLISH_SETTLE));
+    report.settle_ms = steps["settle_ms"];
+    let dispatch = || {
         ensure!(
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
@@ -258,9 +278,8 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
         native::send_shortcut(Shortcut::Paste)?;
         Ok(())
     };
-    let step = Instant::now();
-    send().map_err(|error: anyhow::Error| {
-        restore_clipboard(&backup, ours, &mut report);
+    measure(steps, "send_shortcut_ms", dispatch).map_err(|error: anyhow::Error| {
+        measure(steps, "restore_ms", || restore_clipboard(&backup, ours, &mut report));
         let message = if report.restore_error.is_some() {
             "The paste failed and the clipboard could not be restored.".to_owned()
         } else { error.to_string() };
@@ -268,13 +287,14 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
             report.restored_clipboard, report.clipboard_changed_by_other, report.restore_error)
             .context(message)
     })?;
-    report.send_shortcut_ms = crate::duration_ms(step.elapsed());
-    report.paste_sent_ms = crate::duration_ms(started.elapsed());
+    let sent = Instant::now();
+    report.send_shortcut_ms = steps["send_shortcut_ms"];
+    report.paste_sent_ms = crate::duration_ms(sent.duration_since(started));
 
     let before = &target.state;
     if let (Some(field), Some(expected)) = (field, expected_replacement(before, text)) {
         (report.paste_outcome, report.observation) =
-            watch_paste(before.text.as_deref(), &expected, || field.read());
+            watch_paste(sent, before.text.as_deref(), &expected, || field.read());
         if report.paste_outcome == PasteOutcome::Confirmed {
             report.paste_observed_ms = Some(crate::duration_ms(started.elapsed()));
             sleep(Duration::from_millis(60));
@@ -296,12 +316,17 @@ pub fn insert_text(text: &str, target: &Focus, after: ClipboardAfter) -> Result<
 /// Reads the selection by sending Ctrl/Cmd+C, for fields that do not expose text to accessibility APIs.
 /// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
-pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>> {
-    let _guard = CLIPBOARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    wait_modifiers()?;
-    let backup = save_clipboard()?;
+pub fn capture_selection_via_clipboard(
+    target: &Focus,
+    steps: &mut ClipboardTimings,
+) -> Result<Option<String>> {
+    let _guard = measure(steps, "clipboard_wait_ms", || {
+        CLIPBOARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    measure(steps, "modifier_wait_ms", wait_modifiers)?;
+    let backup = measure(steps, "backup_ms", save_clipboard)?;
     let before = clipboard_sequence();
     let changed = "The selection changed. Select the text again.";
     ensure!(
@@ -313,11 +338,13 @@ pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>>
         clipboard_sequence() == before,
         "Clipboard changed before Copy."
     );
-    if let Err(error) = native::send_shortcut(Shortcut::Copy) {
+    if let Err(error) = measure(steps, "send_shortcut_ms", || {
+        native::send_shortcut(Shortcut::Copy)
+    }) {
         // A shortcut that failed part way may still have copied, so put the clipboard back.
         let sequence = clipboard_sequence();
         if sequence != before {
-            backup.restore_if_current(sequence)?;
+            measure(steps, "restore_ms", || backup.restore_if_current(sequence))?;
         }
         return Err(error);
     }
@@ -325,15 +352,19 @@ pub fn capture_selection_via_clipboard(target: &Focus) -> Result<Option<String>>
     while started.elapsed() < COPY_TIMEOUT {
         if clipboard_sequence() != before {
             sleep(Duration::from_millis(10));
-            let copied = clipboard_text();
+            steps.insert("copy_wait_ms", crate::duration_ms(started.elapsed()));
+            let copied = measure(steps, "read_ms", clipboard_text);
             // An app that renders its copy lazily advances the sequence again when the text is
             // read, so the number that identifies the copied data is the one after the read.
-            backup.restore_if_current(clipboard_sequence())?;
+            measure(steps, "restore_ms", || {
+                backup.restore_if_current(clipboard_sequence())
+            })?;
             target.check_target().context(changed)?;
             return Ok(copied.filter(|t| !t.is_empty()));
         }
         sleep(Duration::from_millis(5));
     }
+    steps.insert("copy_wait_ms", crate::duration_ms(started.elapsed()));
     Ok(None)
 }
 
@@ -404,7 +435,8 @@ mod tests {
         mut read: impl FnMut(Duration) -> Result<FieldState>,
     ) -> (PasteOutcome, &'static str, Duration) {
         let started = Instant::now();
-        let (outcome, observation) = watch_paste(Some("helo"), "hello", || read(started.elapsed()));
+        let (outcome, observation) =
+            watch_paste(started, Some("helo"), "hello", || read(started.elapsed()));
         (outcome, observation, started.elapsed())
     }
 
@@ -436,6 +468,24 @@ mod tests {
             (outcome, observation),
             (PasteOutcome::Confirmed, "exact_replacement")
         );
+    }
+
+    #[test]
+    fn a_late_exact_read_is_not_a_confirmation() {
+        let (outcome, reason) = watch_paste(Instant::now(), Some(""), "hello", || {
+            sleep(PASTE_GRACE);
+            Ok(field("hello"))
+        });
+        assert_eq!((outcome, reason), (PasteOutcome::Unverified, "timeout"));
+    }
+
+    #[test]
+    fn failed_backup_preserves_only_reached_steps() {
+        let mut steps = ClipboardTimings::new();
+        let result: Result<()> = measure(&mut steps, "backup_ms", || bail!("busy"));
+        assert!(result.is_err());
+        assert!(steps.contains_key("backup_ms"));
+        assert!(!steps.contains_key("send_shortcut_ms"));
     }
 
     #[test]
