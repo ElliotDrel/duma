@@ -545,11 +545,14 @@ impl Rig {
     }
 
     fn warm_cloud_dictation(&self, input: &str, output: &str) {
-        // The fake skips startup sync. Open the same schema before the warm lookup.
-        let paths = self.client().protected_paths().unwrap();
-        history::sync::restore(&paths, &mut Settings::default()).unwrap();
+        // Sync has already received the other device's result. In-memory Last
+        // still points to our earlier paste, so the lookup has to select the newer one.
         self.engine.log.flush().recv().unwrap();
-        self.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), input, output)));
+        let row = cloud_dictation(Uuid::now_v7(), input, output);
+        let response = terminal_response(&json!({}), &row);
+        let records = response[0]["records"].as_array().unwrap().clone();
+        history::sync::cache_latest(&self.client().protected_paths().unwrap(), records).unwrap();
+        self.fake.world().newest = Some(Ok(row));
     }
 
     fn press(&self, action: Action) {
@@ -1778,7 +1781,8 @@ fn paste_last_uses_newer_cloud_run() {
 async fn paste_last_uses_cached_result_while_cloud_validation_is_stalled() {
     let rig = Rig::new();
     rig.assert_pasted(&rig.dictate(), "Hello, world!");
-    rig.warm_cloud_dictation("Cloud", "cloud");
+    rig.engine.log.flush().recv().unwrap();
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "Cloud", "cloud")));
 
     // The newer row cannot pass its log barrier before the paste finishes.
     let resume = rig.engine.log.pause();
@@ -1790,7 +1794,7 @@ async fn paste_last_uses_cached_result_while_cloud_validation_is_stalled() {
     // Drain any late cache write before removing the temporary profile.
     rig.engine.sign_out().await.unwrap();
     let runs = rig.runs();
-    assert!(runs[1]["timings"]["newest_started"].is_number());
+    assert!(runs[1]["timings"]["newest_timeout"].is_number());
     assert_eq!(runs[1]["evidence"]["source_run_id"], runs[0]["run_id"]);
     assert_eq!(rig.fake.world().pastes.len(), 2);
 }

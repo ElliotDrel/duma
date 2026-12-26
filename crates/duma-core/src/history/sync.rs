@@ -255,7 +255,7 @@ pub(super) fn remote(
 }
 
 pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result<()> {
-    if !paths.root.join("history.sqlite3").try_exists()? {
+    if items.is_empty() || !paths.root.join("history.sqlite3").try_exists()? {
         return Ok(());
     }
     let db = open(paths)?;
@@ -402,12 +402,13 @@ pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
         }),
         "invalid recovery response"
     );
-    receive(paths, &[], &rows, Page::Partial)?;
+    receive(paths, &[], &rows, Page::Latest)?;
     Ok(())
 }
 
 #[derive(Clone, Copy)]
 enum Page {
+    Latest,
     Partial,
     Complete,
 }
@@ -471,7 +472,11 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row], page: Page) -> Result<bool
     if matches!(page, Page::Complete) && publish_dictionary(paths, &tx)? {
         changed = true;
     }
-    if let Some(seq) = rows.iter().map(|r| r.seq).max() {
+    // A Paste last bundle is not a sync page. Leave the cursor alone, even
+    // if a server adds a sequence to it. A cache hit requires no disk write.
+    if !matches!(page, Page::Latest)
+        && let Some(seq) = rows.iter().map(|r| r.seq).max()
+    {
         tx.execute("INSERT INTO offsets VALUES('cursor',?1) ON CONFLICT(file) DO UPDATE SET pos=max(pos,excluded.pos)",[seq])?;
     }
     tx.commit()?;
