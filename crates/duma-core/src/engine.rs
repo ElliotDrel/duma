@@ -1,6 +1,7 @@
 //! One owner handles both hotkeys and UI commands, including while a job is pending.
 mod job;
 mod ports;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -908,9 +909,9 @@ impl State {
         if startup == Startup::Normal {
             self.session.prefetch(ports.backend());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         let os_version = duma_platform::os_version();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let os_version = std::env::consts::OS;
         self.log.event(
             "engine_started",
