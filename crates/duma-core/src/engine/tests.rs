@@ -40,6 +40,7 @@ fn stored(owner: Uuid, refresh: &str) -> String {
 #[derive(Default)]
 struct World {
     owner: Uuid,
+    held_sync: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     bindings: Vec<(String, String)>,
     listener: Listener,
     keychain: Option<String>,
@@ -58,6 +59,7 @@ struct World {
     secret_ttl: Option<i64>,
     newest: Option<Result<Value, Error>>,
     newest_dictation: Option<Uuid>,
+    terminal_override: Option<Value>,
     reads: usize,
     observed: usize,
     clipboard: String,
@@ -95,6 +97,7 @@ struct World {
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
+    keywords: Vec<Vec<String>>,
 }
 
 fn cloud_dictation(id: Uuid, input: &str, output: &str) -> Value {
@@ -121,7 +124,49 @@ impl Fake {
     }
 }
 
+fn terminal_response(body: &Value, row: &Value) -> Value {
+    let id = &row["id"];
+    let input = &row["input"];
+    let output = &row["output"];
+    let exact = body["local_timeout"] != *id;
+    let action = row["mode"].as_str().unwrap();
+    let (evidence, stage) = match action {
+        "dictate" => (json!({"transcript":{"text":input}}), "polish"),
+        "spell_check" => (json!({"spell_input":input}), "spell_check"),
+        "solve_math" => (json!({"selection":input}), "delivery"),
+        _ => panic!("Unexpected sync action {action}"),
+    };
+    let outcome = if exact {
+        json!({"status":"completed","output_text":output,"delivery":{"paste_outcome":"Confirmed"}})
+    } else {
+        json!({"status":"failed","stage":stage})
+    };
+    let data = json!({"run_id":id,"event":"run_completed","started_at":"2026-12-25T00:00:00Z",
+        "run":{"action":action,"outcome":outcome},"evidence":evidence});
+    json!([{"id":id,"mode":action,"input":evidence["transcript"]["text"],"output":output,"exact":exact,
+        "records":[{"kind":"run","id":id,"revision":id,"data":data}]}])
+}
+
+fn latest_response(w: &mut World, body: &Value) -> Result<Value, Error> {
+    if let Some(reply) = &w.terminal_override {
+        return Ok(reply.clone());
+    }
+    let row = if body["dictation"] == true {
+        if let Some(app) = w.switch_to.take() {
+            w.app = app;
+        }
+        w.newest_dictation
+            .map(|id| cloud_dictation(id, "hello world", "Hello, world!"))
+    } else {
+        w.newest.clone().transpose()?
+    };
+    Ok(row.map_or_else(|| json!([]), |row| terminal_response(body, &row)))
+}
+
 impl Backend for Fake {
+    fn sync_enabled(&self) -> bool {
+        self.world().held_sync.is_some()
+    }
     fn load(&self) -> Result<Option<String>, Error> {
         let mut w = self.world();
         w.credential_reads += 1;
@@ -143,6 +188,14 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
+        if path == "/rest/v1/rpc/sync_writing" {
+            let hold = self.world().held_sync.take();
+            if let Some((entered, release)) = hold {
+                entered.send(()).unwrap();
+                let _ = release.await;
+            }
+            return Ok(json!({"owner":self.world().owner,"rows":[],"more":false}));
+        }
         // A concurrent request may refresh access before this reply arrives.
         if !path.starts_with("/auth/v1/token?") {
             assert_eq!(
@@ -211,23 +264,7 @@ impl Backend for Fake {
                 }
                 Ok(response)
             }
-            "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1" =>
-            {
-                assert!(body.is_none());
-                if let Some(app) = w.switch_to.take() {
-                    w.app = app;
-                }
-                Ok(w.newest_dictation.map_or_else(|| json!([]), |id| {
-                    json!([{"id":id, "mode":"dictate", "input":"hello world", "output":"Hello, world!"}])
-                }))
-            }
-            "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
-                assert!(body.is_none());
-                Ok(match w.newest.clone().transpose()? {
-                    Some(row) => json!([row]),
-                    None => json!([]),
-                })
-            }
+            "/rest/v1/rpc/latest_writing" => latest_response(&mut w, body.as_ref().unwrap()),
             "/auth/v1/logout?scope=local" => Ok(Value::Null),
             path if path
                 .starts_with("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.(") =>
@@ -267,10 +304,12 @@ impl Ports for Fake {
     async fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         mut audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> Transcript {
         assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
+        self.world().keywords.push(keywords.to_vec());
         let first = audio.recv().await.expect("recorded chunk");
         if source == duma_openai::transcribe::AudioSource::Recording {
             assert_eq!(first.len(), 12_000);
@@ -1726,7 +1765,7 @@ fn paste_last_rejects_unresolved_cloud_markers_before_caching() {
     let rig = Rig::new();
     let marked = "__DUMA_KEEP_0__";
     rig.fake.world().newest = Some(Ok(json!({
-        "id":Uuid::now_v7(), "mode":"spellcheck", "input":marked, "output":marked,
+        "id":Uuid::now_v7(), "mode":"spell_check", "input":marked, "output":marked,
     })));
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Message { .. }));
@@ -1734,6 +1773,26 @@ fn paste_last_rejects_unresolved_cloud_markers_before_caching() {
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Message { .. }));
     assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn completed_cloud_edits_keep_local_expansions_and_solved_math() {
+    for (action, input, output) in [
+        (
+            "spell_check",
+            "send to myemail",
+            "Send to writer@example.org",
+        ),
+        ("dictate", "myemail", "writer@example.org"),
+        ("solve_math", "2+2", "2+2=4"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().newest = Some(Ok(
+            json!({"id":Uuid::now_v7(),"mode":action,"input":input,"output":output}),
+        ));
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), output);
+    }
 }
 
 #[test]
@@ -1757,11 +1816,20 @@ fn paste_last_uses_cloud_after_restart() {
     rig.assert_pasted(&rig.finish(), "previous session");
 }
 
+fn timed_out_model(rig: &Rig, action: &str, input: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    let row = json!({"id":id, "mode":action, "input":input});
+    let response = terminal_response(&json!({"local_timeout":id}), &row);
+    let data = &response[0]["records"][0]["data"];
+    crate::log::append(&rig.profile().join("logs/duma-2026-12-25.jsonl"), data).unwrap();
+    id
+}
+
 #[test]
 fn paste_last_rechecks_dictation_after_restart() {
     let rig = Rig::new();
     rig.fake.world().newest = Some(Ok(cloud_dictation(
-        Uuid::now_v7(),
+        timed_out_model(&rig, "dictate", "hello"),
         "hello",
         "an unrelated answer invented by the model",
     )));
@@ -1773,7 +1841,7 @@ fn paste_last_rechecks_dictation_after_restart() {
 fn paste_last_strips_cloud_wrapper() {
     let rig = Rig::new();
     rig.fake.world().newest = Some(Ok(cloud_dictation(
-        Uuid::now_v7(),
+        timed_out_model(&rig, "dictate", "Clean"),
         "Clean",
         "<text>clean</text>",
     )));
@@ -2224,10 +2292,13 @@ fn meaning_guard_protects_spell_check_and_cloud_recovery() {
     assert_eq!(history_of(&rig)[0].original.as_deref(), Some(source));
     assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
 
-    for (mode, expected) in [("spellcheck", source), ("dictate", "Do not email Sam at 5")] {
+    for (mode, expected) in [
+        ("spell_check", source),
+        ("dictate", "Do not email Sam at 5"),
+    ] {
         let rig = Rig::new();
         rig.fake.world().newest = Some(Ok(json!({
-            "id": Uuid::now_v7(), "mode": mode, "input": source, "output": "Do not email Sam at 6."
+            "id": timed_out_model(&rig, mode, source), "mode": mode, "input": source, "output": "Do not email Sam at 6."
         })));
         rig.press(Action::PasteLast);
         rig.assert_pasted(&rig.finish(), expected);
@@ -2252,7 +2323,7 @@ fn spelling_preserves_symbolic_operators_on_delivery_and_recovery() {
 
         let restarted = Rig::new();
         restarted.fake.world().newest = Some(Ok(json!({
-            "id": Uuid::now_v7(), "mode": "spellcheck", "input": source, "output": changed
+            "id": timed_out_model(&restarted, "spell_check", source), "mode": "spell_check", "input": source, "output": changed
         })));
         restarted.press(Action::PasteLast);
         restarted.assert_pasted(&restarted.finish(), source);
@@ -2287,7 +2358,11 @@ async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
             assert_eq!(rig.fake.world().pastes.len(), 1);
         }
         let restarted = Rig::new();
-        restarted.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), source, output)));
+        restarted.fake.world().newest = Some(Ok(cloud_dictation(
+            timed_out_model(&restarted, "dictate", source),
+            source,
+            output,
+        )));
         restarted.press(Action::PasteLast);
         restarted.assert_pasted(&restarted.finish(), fallback);
     }
@@ -2700,6 +2775,15 @@ fn failed_terminal_write_blocks_only_that_remote_result_after_log_recovery() {
         rig.press(action);
         rig.assert_pasted(&rig.finish(), " hello world ");
     }
+    let paths = rig.client().protected_paths().unwrap();
+    assert!(history::find(&paths, cancelled).unwrap().is_none());
+    assert_eq!(
+        history::latest(&paths, crate::backend::Latest::Result)
+            .unwrap()
+            .unwrap()
+            .text,
+        "Hello, world!"
+    );
 
     drop(rig.engine);
     let rig = Rig::start(rig.dir);
@@ -2817,7 +2901,7 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     assert_eq!(stopped.original, None);
     rig.fake.world().blocked = None;
     rig.fake.world().newest = Some(Ok(
-        json!({"id":id, "mode":"spellcheck", "input":"late spelling", "output":"late spelling"}),
+        json!({"id":id, "mode":"spell_check", "input":"late spelling", "output":"late spelling"}),
     ));
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Message { .. }));
@@ -4404,8 +4488,7 @@ fn recover_server_completion_only_after_a_model_failure() {
 
 #[test]
 fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
-    // Server-only rows remain a compatibility fallback pending #38. When a
-    // terminal local outcome exists, it always beats an earlier cloud response.
+    // A local cancellation or unselected retry beats an earlier cloud response.
     for status in ["cancelled", "interrupted", "retried"] {
         let rig = Rig::new();
         rig.dictate();
@@ -4428,4 +4511,64 @@ fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
         }
         assert_eq!(rig.fake.world().requests.len(), 0);
     }
+}
+
+#[test]
+fn stalled_sync_does_not_gate_release_or_selection_replacement() {
+    let (entered, started) = mpsc::channel();
+    let (finish, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.held_sync = Some((entered, wait));
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    {
+        let mut w = rig.fake.world();
+        w.selection = "teh".into();
+        w.answer = "the".into();
+    }
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "the");
+    let rows = rig.runs();
+    let release = &rows[0]["timings"]["release_to_paste_ms"];
+    let press = &rows[1]["timings"]["press_to_paste_ms"];
+    assert!(release.is_number() && press.is_number());
+    eprintln!("Simulated dispatch with sync blocked. Release {release} ms, selection {press} ms");
+    finish.send(()).unwrap();
+}
+
+mod dictionary;
+
+#[test]
+fn missing_terminal_response_never_replaces_a_safe_result() {
+    let rig = Rig::new();
+    rig.fake.world().terminal_override = Some(
+        json!([{"id":Uuid::now_v7(),"mode":"dictate","input":"unconfirmed","output":"unconfirmed","exact":true}]),
+    );
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+}
+
+#[test]
+fn changing_a_device_setting_keeps_math_edits_from_a_newer_profile() {
+    let rig = Rig::new();
+    let mut stale = rig.engine.settings().unwrap();
+    let mut current = stale.clone();
+    current.math_dictation = !current.math_dictation;
+    current.math_spell_check = !current.math_spell_check;
+    rig.engine.set_settings(current.clone()).unwrap();
+    stale.show_menu_bar_icon = !stale.show_menu_bar_icon;
+    rig.engine
+        .edit_settings(stale.clone(), [false, false])
+        .unwrap();
+    let saved = rig.engine.settings().unwrap();
+    assert_eq!(saved.math_dictation, current.math_dictation);
+    assert_eq!(saved.math_spell_check, current.math_spell_check);
+    assert_eq!(saved.show_menu_bar_icon, stale.show_menu_bar_icon);
 }

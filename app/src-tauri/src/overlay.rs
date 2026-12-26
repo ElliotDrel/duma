@@ -294,7 +294,8 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         return;
     }
     match event {
-        UiEvent::AccountChanged
+        UiEvent::Synced
+        | UiEvent::AccountChanged
         | UiEvent::ShowSettings
         | UiEvent::Level { .. }
         | UiEvent::Secondary { .. }

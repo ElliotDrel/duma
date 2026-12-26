@@ -11,11 +11,12 @@ use crate::paths::Paths;
 
 const LIMIT: usize = 100;
 
+pub(crate) mod sync;
 mod versions;
 pub(crate) use versions::preferred;
 pub use versions::{Version, set_version};
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
     pub helpful: bool,
     pub note: String,
@@ -23,7 +24,7 @@ pub struct Feedback {
     pub attachments: Vec<Attachment>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Attachment {
     pub id: Uuid,
     pub name: String,
@@ -116,6 +117,7 @@ pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result
 
 #[derive(Debug, PartialEq, Eq)]
 enum PasteSource {
+    Synced,
     Local,
     ServerAfterTimeout,
 }
@@ -163,6 +165,7 @@ pub struct HistoryItem {
     pub(crate) recording_id: Uuid,
     pub failure: Option<String>,
     pub feedback: Option<Feedback>,
+    pub draft: Option<Feedback>,
 }
 
 // Several pipeline stages overlap. Only compare timestamps within the same stage.
@@ -240,6 +243,10 @@ fn failure_message(action: &str, outcome: &str, result: &Value) -> Option<String
 
 fn linked_run(evidence: &Value, key: &str) -> Option<Uuid> {
     Uuid::parse_str(evidence[key].as_str()?).ok()
+}
+
+fn prior_feedback(paths: &Paths, id: Uuid) -> Option<Feedback> {
+    serde_json::from_slice(&fs::read(feedback_path(paths, id)).ok()?).ok()
 }
 
 // Keep old entries with no evidence unlabeled.
@@ -333,12 +340,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let root = linked_run(evidence, "root_run_id")
         .or(source_run_id)
         .unwrap_or(id);
-    let (stages, variants) = versions::variants(
-        original,
-        text,
-        &evidence["steps"],
-        evidence["raw_math"].as_str(),
-    );
+    let (stages, variants) = versions::variants(original, text, evidence);
     Some(HistoryItem {
         can_choose_retry: evidence["can_choose_retry"] == true,
         paste_source: paste_source(outcome, &result["stage"], evidence),
@@ -367,9 +369,8 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         has_audio,
         recording_id,
         failure,
-        feedback: fs::read(feedback_path(paths, id))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        draft: None,
+        feedback: prior_feedback(paths, id),
     })
 }
 
@@ -383,7 +384,7 @@ pub(crate) fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
 }
 
 pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
-    Ok(find(paths, id)?.filter(|item| item.paste_source == PasteSource::Local))
+    Ok(find(paths, id)?.filter(|item| item.paste_source != PasteSource::ServerAfterTimeout))
 }
 
 /// Only a previously eligible, in-memory result can survive a log read failure.
@@ -411,6 +412,16 @@ pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
     })
 }
 
+/// A late provider answer needs evidence from this device, not a replicated failure.
+pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<Option<Uuid>> {
+    Ok(read_local(paths, 1, None, &|item| {
+        latest != Latest::Dictation || item.action == "dictate"
+    })?
+    .pop()
+    .filter(|item| item.paste_source == PasteSource::ServerAfterTimeout)
+    .map(|i| i.id))
+}
+
 pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
     Ok(read(paths, 1, None, |item| {
         item.eligible()
@@ -420,11 +431,11 @@ pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<History
     .pop())
 }
 
-fn read(
+fn read_local(
     paths: &Paths,
     limit: usize,
     wanted: Option<Uuid>,
-    include: impl Fn(&HistoryItem) -> bool,
+    include: &impl Fn(&HistoryItem) -> bool,
 ) -> io::Result<Vec<HistoryItem>> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(paths.logs())? {
@@ -438,10 +449,9 @@ fn read(
         }
     }
     logs.sort_unstable();
-    let choices = versions::choices(paths)?;
     let needle = wanted.map(|id| id.to_string());
     let mut history = Vec::new();
-    for log in logs.into_iter().rev() {
+    'local: for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
             if needle
@@ -450,19 +460,126 @@ fn read(
             {
                 continue;
             }
-            if let Some(mut item) = history_item(paths, line)
+            if let Some(item) = history_item(paths, line)
                 && wanted.is_none_or(|id| id == item.id)
                 && include(&item)
             {
-                item.select(&choices);
                 history.push(item);
                 if history.len() == limit {
-                    return Ok(history);
+                    break 'local;
                 }
             }
         }
     }
     Ok(history)
+}
+
+fn read(
+    paths: &Paths,
+    limit: usize,
+    wanted: Option<Uuid>,
+    include: impl Fn(&HistoryItem) -> bool,
+) -> io::Result<Vec<HistoryItem>> {
+    let mut history = read_local(paths, limit, wanted, &include)?;
+    let choices = versions::choices(paths)?;
+    for item in &mut history {
+        item.select(&choices);
+    }
+    let mut remote = 0;
+    sync::remote(paths, wanted, |line| {
+        if let Some(mut item) = history_item(paths, line).map(|mut i| {
+            i.paste_source = PasteSource::Synced;
+            i
+        }) && wanted.is_none_or(|id| id == item.id)
+            && !history.iter().any(|local| local.id == item.id)
+            && !crate::engine::unresolved(paths, item.id)
+            && include(&item)
+        {
+            item.select(&choices);
+            history.push(item);
+            remote += 1;
+        }
+        remote < limit
+    })
+    .map_err(io::Error::other)?;
+    if remote > 0 {
+        history.sort_by_key(|item| std::cmp::Reverse(item.id));
+        history.truncate(limit);
+    }
+    sync::ratings(paths, &mut history).map_err(io::Error::other)?;
+    Ok(history)
+}
+
+pub fn discard_draft(
+    paths: &Paths,
+    id: Uuid,
+    expected: Option<&Feedback>,
+) -> io::Result<Option<Feedback>> {
+    sync::discard(paths, id, expected).map_err(io::Error::other)
+}
+
+pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
+    require_run(paths, id)?;
+    sync::backup(paths, id, feedback).map_err(io::Error::other)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Submission {
+    Rating,
+    Note,
+}
+
+pub fn submit_feedback(
+    paths: &Paths,
+    id: Uuid,
+    feedback: &Feedback,
+    purpose: Submission,
+) -> io::Result<Feedback> {
+    let item = require_run(paths, id)?;
+    let committed = sync::submitted(paths, id).map_err(io::Error::other)?;
+    // Older clients backed up unfinished notes to the same file as votes.
+    let legacy = if committed.is_none() {
+        item.feedback.as_ref()
+    } else {
+        None
+    };
+    let mut prior = committed.unwrap_or(Feedback {
+        helpful: feedback.helpful,
+        note: String::new(),
+        attachments: vec![],
+    });
+    prior.helpful = feedback.helpful;
+    let submitted = if matches!(purpose, Submission::Rating) {
+        &prior
+    } else {
+        feedback
+    };
+    for file in &submitted.attachments {
+        let path = attachment(paths, id, file.id)?;
+        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
+            return Err(io::Error::other("Invalid attachment"));
+        }
+    }
+    let draft = if !matches!(purpose, Submission::Rating) {
+        None
+    } else if submitted != feedback {
+        Some(feedback)
+    } else {
+        item.draft
+            .as_ref()
+            .or(legacy)
+            .filter(|f| !f.note.is_empty() || !f.attachments.is_empty())
+    };
+    sync::submit(
+        paths,
+        id,
+        submitted,
+        item.selected.or_else(|| item.variants.len().checked_sub(1)),
+        draft,
+        purpose,
+    )
+    .map_err(io::Error::other)?;
+    Ok(submitted.clone())
 }
 
 /// Allow playback only for a recording exposed by the history list.

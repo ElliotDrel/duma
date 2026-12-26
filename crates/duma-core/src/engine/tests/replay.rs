@@ -355,6 +355,26 @@ fn overlapping_dictations_paste_once_each_in_speech_order() {
     }
 }
 
+#[test]
+fn overlapping_dictations_apply_the_dictionary_from_each_press() {
+    let rig = editor();
+    let first = hold(&rig, "hello world");
+    super::dictionary::save(&rig, "Greetings", Some("hello"));
+    let second = hold(&rig, "hello world");
+    second.reply("Hello world.");
+    first.reply("Hello world.");
+    rig.until(|event| matches!(event, UiEvent::Done { .. }));
+    check_editor(&rig, "Notes:\nHello world. Greetings world.", 2, CLIPBOARD);
+    assert_eq!(rig.fake.world().model_started, 2);
+    let items = history_of(&rig);
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.original.as_deref() == Some("hello world"))
+    );
+}
+
 // Keep the first dictation pending while checks finish in reverse order.
 // One has lost its range. The later result must still be rateable by its own ID.
 fn mixed_checks(rig: &Rig) {

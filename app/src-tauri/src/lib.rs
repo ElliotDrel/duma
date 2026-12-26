@@ -6,6 +6,7 @@ mod update;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use duma_core::dictionary::{Change, Dictionary};
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::history;
 use duma_core::paths::{Channel, Paths};
@@ -49,10 +50,11 @@ fn save_settings(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     settings: Settings,
+    math_changes: [bool; 2],
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
     let visible = settings.show_menu_bar_icon;
-    engine.set_settings(settings).map_err(err)?;
+    engine.edit_settings(settings, math_changes).map_err(err)?;
     if cfg!(target_os = "macos") {
         if let Some(tray) = app.tray_by_id("duma") {
             tray.set_visible(visible).map_err(err)?;
@@ -81,6 +83,34 @@ async fn reveal_folder(
 }
 
 #[tauri::command]
+async fn request_sync(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<()> {
+    engine.scoped(epoch).request_sync();
+    Ok(())
+}
+
+#[tauri::command]
+async fn dictionary(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    revision: Option<u64>,
+    change: Option<Change>,
+) -> CommandResult<Dictionary> {
+    let engine = engine.scoped(epoch);
+    let changed = change.is_some();
+    let book = engine
+        .with_profile(|paths| match (revision, change) {
+            (Some(revision), Some(change)) => Dictionary::change(&paths.root, revision, change),
+            (None, None) => Dictionary::load(&paths.root),
+            _ => Err(std::io::Error::other("Reload your dictionary.").into()),
+        })
+        .map_err(err)?;
+    if changed {
+        engine.request_sync();
+    }
+    Ok(book)
+}
+
+#[tauri::command]
 async fn recent_history(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
@@ -88,6 +118,7 @@ async fn recent_history(
 ) -> CommandResult<Vec<history::HistoryItem>> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
+    engine.request_history(limit);
     engine
         .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
         .map_err(err)
@@ -108,6 +139,7 @@ async fn set_version(
         "history_version",
         serde_json::json!({"source_run_id": id, "version": version}),
     );
+    engine.request_sync();
     Ok(())
 }
 
@@ -118,11 +150,58 @@ async fn save_feedback(
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     feedback: history::Feedback,
+    purpose: String,
+    expected: Option<history::Feedback>,
 ) -> CommandResult<()> {
+    // Serialize attachment checks and discard cleanup across the two webviews.
+    static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let engine = engine.scoped(epoch);
     engine.flush_log();
-    engine
-        .with_profile(|paths| history::save_feedback(paths, id, &feedback).map_err(Into::into))
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
+    if purpose == "discard" {
+        let committed = engine
+            .with_profile(|paths| {
+                history::discard_draft(paths, id, expected.as_ref()).map_err(Into::into)
+            })
+            .map_err(err)?;
+        let other = if window.label() == "overlay" {
+            "main"
+        } else {
+            "overlay"
+        };
+        let _ = window.emit_to(
+            other,
+            "duma://draft-discarded",
+            serde_json::json!({"epoch":epoch,"id":id,"feedback":committed}),
+        );
+        return Ok(());
+    }
+    if purpose == "draft" {
+        return engine
+            .with_profile(|paths| {
+                history::backup_feedback(paths, id, &feedback).map_err(Into::into)
+            })
+            .map_err(err);
+    }
+    if !matches!(purpose.as_str(), "rating" | "submit") {
+        return Err("Unknown feedback action".into());
+    }
+    let feedback = engine
+        .with_profile(|paths| {
+            history::submit_feedback(
+                paths,
+                id,
+                &feedback,
+                if purpose == "rating" {
+                    history::Submission::Rating
+                } else {
+                    history::Submission::Note
+                },
+            )
+            .map_err(Into::into)
+        })
         .inspect_err(|error| {
             engine.log_event(
                 "feedback_save_failed",
@@ -132,6 +211,7 @@ async fn save_feedback(
             );
         })
         .map_err(err)?;
+    engine.request_sync();
     let other = if window.label() == "overlay" {
         "main"
     } else {
@@ -330,6 +410,7 @@ fn copy_result(
             "source_run_id": id, "side": side, "success": result.is_ok()
         }),
     );
+    engine.request_sync();
     result.map_err(err)
 }
 
@@ -522,6 +603,10 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
+            if matches!(event, UiEvent::Synced) {
+                let _ = ui_handle.emit_to("main", "duma://synced", ());
+                return;
+            }
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
                     clear_feedback_session(label);
@@ -725,6 +810,8 @@ pub fn run() -> tauri::Result<()> {
             status,
             get_settings,
             save_settings,
+            dictionary,
+            request_sync,
             recent_history,
             reveal_folder,
             update::release_notes,

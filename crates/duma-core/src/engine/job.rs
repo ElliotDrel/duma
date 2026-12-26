@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::{Ports, Recorder};
+use super::protected::{self, alternate_math};
 use super::recording::{self, Capture, Chunks};
 use super::selection::{self, capture};
 use super::{Action, Level, Recording, State, UiEvent};
@@ -62,33 +63,6 @@ enum Audio {
     Failed(String),
 }
 
-/// Snapshot the independent Math branch once, after delivery. Restoring a
-/// saved version later never invokes today's solver on yesterday's input.
-fn alternate_math(action: Action, original: &str, before: &str) -> Option<String> {
-    if before == original || before.strip_prefix(' ') == Some(original) {
-        return None;
-    }
-    let symbols = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_ascii_digit() || "=+-*/%(),.".contains(*c))
-            .collect::<String>()
-    };
-    if symbols(before) != symbols(original) {
-        return None;
-    }
-    let mode = math::Mode::Inline(true);
-    let mut evidence = serde_json::Map::new();
-    let solved = if action == Action::SpellCheck {
-        let protected = super::protected::Protected::new(original).ok()?;
-        protected
-            .finish(&protected.text, mode, &mut evidence)
-            .ok()?
-    } else {
-        math::finish(original.to_owned(), mode, &mut evidence)
-    };
-    (solved != original).then_some(solved)
-}
-
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
 #[derive(Clone, Copy)]
@@ -129,6 +103,7 @@ pub(super) struct Job<P> {
     audio: Audio,
     claim: Option<std::sync::Arc<selection::Claim>>,
     capture: Option<Capture>,
+    dictionary: std::sync::Arc<crate::dictionary::Dictionary>,
     steps: Vec<(&'static str, String)>,
     original: Option<(Focus, String)>,
     evidence: serde_json::Map<String, Value>,
@@ -147,6 +122,7 @@ impl<P: Ports> Job<P> {
             stage: Stage::SignIn,
             audio: Audio::Skipped,
             capture: None,
+            dictionary: state.dictionary.snapshot(),
             steps: vec![],
             original: None,
             claim: None,
@@ -227,9 +203,10 @@ impl<P: Ports> Job<P> {
                         .as_deref()
                         .map(|value| text::before_cursor(value, target.state.selection, 1));
                     self.note_cleanup(&text);
+                    text = self.replace_shortcuts(text);
                     let spaced = text::join_with_before(before, &text);
                     self.step("Cursor spacing", &text, &spaced);
-                    text = self.finish_dictation(spaced);
+                    text = self.finish_inline(spaced, action);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
                 let original = matches!(
@@ -288,6 +265,9 @@ impl<P: Ports> Job<P> {
         };
         self.finish_capture().await;
         self.log(action, &outcome);
+        if matches!(action, Action::Dictate | Action::SpellCheck) {
+            self.record_usage(&outcome);
+        }
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) if action == Action::SolveMath => {
                 UiEvent::message(Level::Info, "No unfinished equations found.")
@@ -356,14 +336,45 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn log(&self, action: Action, outcome: &Outcome) {
+    fn record_usage(&self, outcome: &Outcome) {
+        let Outcome::Completed {
+            output_text: Some(text),
+            ..
+        } = outcome
+        else {
+            return;
+        };
+        if self.dictionary.keywords.is_empty() {
+            return;
+        }
+        // A slow usage write must not hold up the next capture or delivery.
+        let book = std::sync::Arc::clone(&self.dictionary);
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let owner = self.snapshot.owner;
+        let root = self.snapshot.paths.root.clone();
+        let text = text.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(_lease) = session.lease(owner)
+                && book.record(&root, &text).is_err()
+            {
+                log::warn!("Could not record dictionary usage");
+            }
+        });
+    }
+
+    fn math_enabled(&self, action: Action) -> bool {
         let settings = &self.snapshot.settings;
-        let enabled = match action {
+        match action {
             Action::SolveMath => true,
             Action::SpellCheck => settings.math_spell_check,
             Action::Dictate => settings.math_dictation,
             _ => false,
-        };
+        }
+    }
+
+    fn log(&self, action: Action, outcome: &Outcome) {
+        let settings = &self.snapshot.settings;
+        let enabled = self.math_enabled(action);
         let recovery = match outcome {
             Outcome::Failed {
                 stage: Stage::Delivery,
@@ -386,6 +397,7 @@ impl<P: Ports> Job<P> {
             "next_action":recovery,
             "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
             "started_at": self.started_at, "timings": self.timings,
+            "writing_preferences":{"dictation":self.snapshot.settings.math_dictation,"spelling":self.snapshot.settings.math_spell_check},
             "run": {"action": action, "outcome": outcome}, "evidence": self.evidence,
         });
         if !self.steps.is_empty()
@@ -393,11 +405,29 @@ impl<P: Ports> Job<P> {
                 || self.evidence.contains_key("prepared_text"))
         {
             data["evidence"]["steps"] = json!(self.steps);
+            if self.evidence.contains_key("dictionary_rules")
+                && let Some(input) = data["evidence"]["transcript"]["text"]
+                    .as_str()
+                    .or_else(|| data["evidence"]["spell_input"].as_str())
+            {
+                let raw = self.dictionary.apply(input).0;
+                data["evidence"]["dictionary_raw"] = json!(raw);
+                if let [.., (_, before), ("Math", _)] = self.steps.as_slice() {
+                    let clean = self
+                        .steps
+                        .first()
+                        .filter(|(label, _)| *label != "Dictionary")
+                        .map(|(_, text)| text);
+                    data["evidence"]["dictionary_math"] = json!(alternate_math(&raw, before));
+                    data["evidence"]["clean_math"] =
+                        json!(clean.and_then(|clean| alternate_math(clean, before)));
+                }
+            }
             if let [.., (_, before), ("Math", _)] = self.steps.as_slice()
                 && let Some(input) = data["evidence"]["transcript"]["text"]
                     .as_str()
                     .or_else(|| data["evidence"]["spell_input"].as_str())
-                && let Some(solved) = alternate_math(action, input, before)
+                && let Some(solved) = alternate_math(input, before)
             {
                 data["evidence"]["raw_math"] = json!(solved);
             }
@@ -422,6 +452,7 @@ impl<P: Ports> Job<P> {
         self.snapshot
             .log
             .event_with_checkpoints("run_completed", data, checkpoints);
+        self.snapshot.session.sync.wake.notify_one();
     }
 
     fn restore_previous(
@@ -448,7 +479,7 @@ impl<P: Ports> Job<P> {
             ));
         }
         if raw {
-            last.dictation.is_some()
+            last.pending && last.dictation.is_some()
         } else {
             last.pending
                 || saved.is_some_and(|i| {
@@ -496,11 +527,23 @@ impl<P: Ports> Job<P> {
             Ok(None)
         } else {
             self.mark("newest_started");
-            let result = self
-                .snapshot
-                .session
-                .newest(self.ports.backend(), latest)
-                .await;
+            let budget = if restore && saved.is_none() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(125)
+            };
+            let result = tokio::time::timeout(
+                budget,
+                self.snapshot.session.newest(
+                    self.ports.backend(),
+                    latest,
+                    &self.snapshot.paths,
+                    &self.snapshot.log,
+                    &self.dictionary,
+                ),
+            )
+            .await
+            .unwrap_or(Err(backend::Error::Timeout));
             self.mark("newest_done");
             result
         };
@@ -512,14 +555,13 @@ impl<P: Ports> Job<P> {
         if let Ok(Some(run)) = remote.as_ref()
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
-            // A queued cancellation or unreadable log must never authorize a cloud result.
+            // Recheck after the network wait, including late cancellation or failed writes.
             && self.snapshot.log.flush().recv().is_ok()
-            && matches!(pending_result(paths, run.id).try_exists(), Ok(false))
-            && matches!(recording::marker(paths, run.id).try_exists(), Ok(false))
-            && matches!(history::local_paste(paths, run.id), Ok(None))
+            && !super::unresolved(paths, run.id)
+            && history::local_paste(paths, run.id).is_ok_and(|item| item.is_none_or(|record| record.eligible()))
         {
             ensure!(
-                raw || !run.text.contains(super::protected::PREFIX),
+                raw || !run.text.contains(protected::PREFIX),
                 "That result contains protected references. Use History on the original device."
             );
             // Only use the server for missing rows or a failed model request.
@@ -642,10 +684,10 @@ impl<P: Ports> Job<P> {
             .insert("selection_source".into(), trace["method"].clone());
         self.evidence.insert("capture".into(), trace);
         let source = source?;
-        let protected = super::protected::Protected::new(&source)?;
+        let protected = protected::Protected::new(&source)?;
         if action == Action::SolveMath {
             let output =
-                protected.finish(&protected.text, math::Mode::Selection, &mut self.evidence)?;
+                protected::finish(source.clone(), math::Mode::Selection, &mut self.evidence)?;
             self.step("Math", &source, &output);
             self.evidence.insert("selection".into(), json!(source));
             return self.ready_edit(focus, source, output).await;
@@ -660,31 +702,39 @@ impl<P: Ports> Job<P> {
             self.polish("spellcheck", &source, &focus, None).await
         };
         self.evidence.insert("spell_input".into(), json!(source));
-        let mut output = result?;
-        let solve = self.snapshot.settings.math_spell_check;
-        if let Err(reason) = text::spell_guard(&source, &output) {
-            self.evidence.insert("guard_rejected".into(), json!(reason));
-            // Discard the entire response. Only the original, unchanged equation
-            // can still be solved, and only when the writer enabled spelling math.
-            if !solve || !source.contains('=') || math::same_written_equations(&source, &output) {
+        let solve = self.math_enabled(action);
+        let result = result.and_then(|output| {
+            if let Err(reason) = text::spell_guard(&source, &output) {
+                self.evidence.insert("guard_rejected".into(), json!(reason));
+                // Only the local solver may add an answer to the original equation.
+                if solve && source.contains('=') && !math::same_written_equations(&source, &output)
+                {
+                    return Ok(source.clone());
+                }
                 self.evidence.insert(
                     "math_status".into(),
                     json!(if solve { "rejected" } else { "disabled" }),
                 );
                 bail!("Spell check may have changed the meaning. The selection is unchanged.");
             }
-            output.clone_from(&source);
-        }
-        let cleaned = protected.corrected(&output)?;
-        let output = protected.finish(&cleaned, math::Mode::Inline(solve), &mut self.evidence)?;
-        if self.evidence.contains_key("math_ranges") {
-            // History stores the restored selection at each step, never the private markers.
-            let spelled = protected.restore(&cleaned)?;
-            self.step("Spelling", &source, &spelled);
-            self.step("Math", &spelled, &output);
-        } else {
-            self.step("Spelling", &source, &output);
-        }
+            protected.corrected(&output)
+        });
+        let output = match result {
+            Ok(text) => {
+                self.step("Spelling", &source, &text);
+                self.replace_shortcuts(text)
+            }
+            Err(error) if self.current() => {
+                // Retain explicit user shortcuts even if the model failed or changed intent.
+                let fallback = self.replace_shortcuts(source.clone());
+                if fallback == source {
+                    return Err(error);
+                }
+                fallback
+            }
+            Err(error) => return Err(error),
+        };
+        let output = self.finish_inline(output, action);
         self.ready_edit(focus, source, output).await
     }
 
@@ -851,13 +901,14 @@ impl<P: Ports> Job<P> {
         let speech = self.ports.clone();
         let session = std::sync::Arc::clone(&self.snapshot.session);
         let mut live = JoinSet::new();
+        let keywords = self.dictionary.keywords.clone();
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
             let socket_started = at.elapsed().as_millis();
             let mut record = tokio::select! {
                 biased;
                 () = session.revoked() => return Err(backend::Error::SignedOut),
-                record = speech.live(&secret, rx, source) => record,
+                record = speech.live(&secret, &keywords, rx, source) => record,
             };
             if let Some(error) = &mut record.error {
                 // A server message or socket close reason can echo the bearer credential.
@@ -903,6 +954,16 @@ impl<P: Ports> Job<P> {
         }
     }
 
+    fn replace_shortcuts(&mut self, text: String) -> String {
+        let (output, ids) = self.dictionary.apply(&text);
+        if ids.is_empty() {
+            return text;
+        }
+        self.step("Dictionary", &text, &output);
+        self.evidence.insert("dictionary_rules".into(), json!(ids));
+        output
+    }
+
     fn note_cleanup(&mut self, output: &str) {
         let label = if self.evidence.contains_key("model")
             && !self.evidence.contains_key("guard_rejected")
@@ -921,12 +982,18 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn finish_dictation(&mut self, text: String) -> String {
-        let mode = math::Mode::Inline(self.snapshot.settings.math_dictation);
-        if matches!(mode, math::Mode::Inline(false)) || !text.contains('=') {
+    fn finish_inline(&mut self, text: String, action: Action) -> String {
+        let enabled = self.math_enabled(action);
+        let mode = math::Mode::Inline(enabled);
+        if !enabled || !text.contains('=') {
             return math::finish(text, mode, &mut self.evidence);
         }
-        let output = math::finish(text.clone(), mode, &mut self.evidence);
+        let Ok(output) = protected::finish(text.clone(), mode, &mut self.evidence) else {
+            // A mask collision cannot authorize edits to a document literal.
+            self.evidence
+                .insert("math_status".into(), json!("protected"));
+            return text;
+        };
         self.step("Math", &text, &output);
         output
     }
@@ -976,7 +1043,7 @@ impl<P: Ports> Job<P> {
             Err(_) => self.mark("polish_timeout"),
             Ok(Err(_)) => {}
         }
-        text::rules_cleanup(spoken)
+        self.dictionary.cleanup(spoken)
     }
 
     /// A retry has no live destination. Never capture the current field or paste.
@@ -1063,8 +1130,9 @@ impl<P: Ports> Job<P> {
         let outcome = match outcome {
             Outcome::Retried { output_text } => {
                 self.note_cleanup(output_text.trim());
+                let output_text = self.replace_shortcuts(output_text.trim().to_owned());
                 Outcome::Retried {
-                    output_text: self.finish_dictation(output_text.trim().to_owned()),
+                    output_text: self.finish_inline(output_text, Action::Dictate),
                 }
             }
             other => other,
@@ -1095,6 +1163,13 @@ impl<P: Ports> Job<P> {
     }
 
     fn note_target(&mut self, focus: &Focus) {
+        if self
+            .snapshot
+            .settings
+            .is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref())
+        {
+            self.evidence.insert("excluded".into(), json!(true));
+        }
         self.evidence.insert(
             "target".into(),
             json!({
@@ -1160,14 +1235,16 @@ impl<P: Ports> Job<P> {
                 context["before_cursor"] = json!(before);
             }
         }
+        let hints = self.dictionary.hints(text);
+        if !hints.is_empty() {
+            context["vocabulary"] = json!(hints);
+        }
+        let ranges = protected::ranges(text);
         self.reserve_result().await??;
         self.mark("polish_sent");
         let mut body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
-        if mode == "spellcheck" {
-            let ranges = super::protected::ranges(text);
-            if !ranges.is_empty() {
-                body["literal_ranges"] = json!(ranges);
-            }
+        if !ranges.is_empty() {
+            body["literal_ranges"] = json!(ranges);
         }
         self.mark("access_started");
         let result = self
@@ -1198,11 +1275,29 @@ impl<P: Ports> Job<P> {
             self.evidence.insert("polish_error".into(), json!("Empty"));
             bail!(failure);
         }
+        // Only the writer may trigger or remove an unconditional shortcut.
+        // A model that changes the set of matches cannot control local expansion.
+        if !self.dictionary.preserves(text, &output) {
+            self.evidence
+                .insert("dictionary_fallback".into(), json!(true));
+            self.evidence.insert(
+                "guard_rejected".into(),
+                json!("output changed a dictionary term or shortcut"),
+            );
+            bail!("AI changed a dictionary term or shortcut.");
+        }
         Ok(output)
     }
 
     fn paste(&mut self, text: &str, target: &Focus, action: Action) -> Result<InsertReport> {
         self.stage = Stage::Delivery;
+        if self
+            .snapshot
+            .settings
+            .is_excluded(target.app.app_name.as_deref(), target.app.app_id.as_deref())
+        {
+            self.evidence.insert("excluded".into(), json!(true));
+        }
         self.evidence.insert(
             "target_at_paste".into(),
             json!({
@@ -1212,6 +1307,9 @@ impl<P: Ports> Job<P> {
         );
         self.evidence
             .insert("focus_at_paste".into(), app_metadata(target));
+        // Serialize account revocation with both kinds of clipboard delivery.
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let _lease = session.lease(self.snapshot.owner)?;
         if matches!(action, Action::SpellCheck | Action::SolveMath) {
             self.mark("paste_started");
             let (original, source) = self
@@ -1254,8 +1352,6 @@ impl<P: Ports> Job<P> {
             !target.info.is_secure,
             "Duma won’t paste into a password field."
         );
-        let session = std::sync::Arc::clone(&self.snapshot.session);
-        let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
             self.mark("clipboard_recovery_started");
             let recovered = self.ports.clipboard(text);
