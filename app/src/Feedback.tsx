@@ -111,9 +111,9 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     return writes.current;
   }
 
-  function edit(helpful: boolean) {
-    if (!editing && local.current) change({ ...local.current, helpful: rating?.helpful ?? helpful });
-    if (draft.current?.helpful !== helpful) {
+  function edit(helpful?: boolean) {
+    if (!editing && local.current) change(local.current);
+    if (helpful !== undefined && (committed.current?.helpful !== helpful || draft.current?.helpful !== helpful)) {
       change({ note: "", ...draft.current, helpful });
       void save("rating");
     }
@@ -279,7 +279,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   const note = rating ?? resumable;
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">
-      {note && !editing && !compact && <button onClick={() => edit(note.helpful)}>
+      {note && !editing && !compact && <button onClick={() => edit()}>
         {resumable ? "Resume draft" : note.note || note.attachments?.length ? "Edit note" : "Add note"}
       </button>}
       {[true, false].map(helpful => {
