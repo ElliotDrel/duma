@@ -90,6 +90,11 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
         }
         if let Some(text) = evidence["transcript"]["text"].as_str() {
             data["evidence"]["transcript"]["text"] = json!(text);
+            if evidence["transcript"]["complete"] == true
+                && evidence["transcript"]["error"].is_null()
+            {
+                data["evidence"]["transcript"]["complete"] = json!(true);
+            }
         }
         if let Some(app) = evidence["app"]["app_name"].as_str() {
             data["evidence"]["app"]["app_name"] = json!(app);

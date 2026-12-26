@@ -315,7 +315,9 @@ fn text_retry(
         "dictate"
             if input.is_some()
                 && result["stage"] != "transcription"
-                && evidence["transcript"]["error"].is_null() =>
+                && evidence["transcript"]["error"].is_null()
+                && (result["status"] != "interrupted"
+                    || evidence["transcript"]["complete"] == true) =>
         {
             Some(RetryMode::Polish)
         }

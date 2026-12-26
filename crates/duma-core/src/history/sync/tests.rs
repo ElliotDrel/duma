@@ -406,6 +406,38 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn interrupted_polish_requires_a_verified_checkpoint_on_both_devices() -> Result<()> {
+    let owner = Uuid::now_v7();
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let writer = profile(&a, owner);
+    let reader = profile(&b, owner);
+    let service = Service::default();
+    let legacy = Uuid::now_v7();
+    let verified = Uuid::now_v7();
+    for (id, transcript) in [
+        (legacy, json!({"text":"partial"})),
+        (verified, json!({"text":"complete", "complete":true})),
+    ] {
+        let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"interrupted"}},
+            "evidence":{"transcript":transcript}});
+        crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    for device in [&writer, &reader] {
+        let item = history::require_run(device, legacy)?;
+        assert_eq!(item.original.as_deref(), Some("partial"));
+        assert_eq!(item.text_retry, None);
+        let item = history::require_run(device, verified)?;
+        assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        assert!(!item.has_audio);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
     let owner = Uuid::now_v7();
     let a = tempfile::tempdir()?;

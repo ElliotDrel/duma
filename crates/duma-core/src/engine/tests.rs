@@ -2461,12 +2461,22 @@ fn only_live_failures_before_session_ready_replace_the_secret() {
 fn live_failure_discards_partial_text_without_polish_or_paste() {
     let rig = Rig::new();
     rig.fake.world().live.error = Some("disconnected".into());
+    // Hold the terminal log write to inspect what would survive a crash.
+    let resume = rig.engine.log.pause();
     assert!(matches!(
         rig.dictate(),
         UiEvent::Message { level: Level::Error, text } if text == "Transcription failed, so try again. The audio was saved."
     ));
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    let marker = std::fs::read_dir(rig.profile().join("pending-recordings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
+    drop(resume);
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["run"]["outcome"]["stage"], "transcription");
@@ -4369,7 +4379,7 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     .unwrap();
     chunks.send(vec![123; 12_500]);
     drop(chunks);
-    capture.transcript("partial speech");
+    capture.complete_transcript("complete speech");
     let wav = capture.finish().await.unwrap().unwrap();
     let bytes = std::fs::read(&wav).unwrap();
 
@@ -4382,7 +4392,8 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     assert!(!recording::marker(&paths, id).exists());
     let row = history::require_run(&paths, id).unwrap();
     assert_eq!(row.outcome, "interrupted");
-    assert_eq!(row.original.as_deref(), Some("partial speech"));
+    assert_eq!(row.original.as_deref(), Some("complete speech"));
+    assert_eq!(row.text_retry, Some(RetryMode::Polish));
     assert_eq!(history::audio(&paths, &id.to_string()).unwrap(), bytes);
     rig.fake.world().newest = Some(Ok(cloud_dictation(id, "unconfirmed", "unconfirmed")));
     rig.fake.world().newest_dictation = Some(id);

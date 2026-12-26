@@ -871,13 +871,13 @@ impl<P: Ports> Job<P> {
             .map_err(|_| anyhow!(failure))?
             .map_err(|error| anyhow!(error.message(failure)))?;
         self.timings.insert("socket_started", socket_started);
-        if let Some(capture) = &self.capture {
-            capture.transcript(&record.text);
-        }
         self.evidence.insert("transcript".into(), json!(record));
         ensure!(record.error.is_none(), failure);
         let spoken = record.text.trim();
         ensure!(!spoken.is_empty(), "Didn't catch anything.");
+        if let Some(capture) = &self.capture {
+            capture.complete_transcript(&record.text);
+        }
         Ok(spoken.to_owned())
     }
 
