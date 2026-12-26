@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open the PR that releases Duma. Merging it publishes the release; nothing else does.
+# Prepare a release PR. A version change on main can trigger publication.
 set -euo pipefail
 
 usage() {
@@ -7,9 +7,9 @@ usage() {
 Usage: scripts/release <patch|minor|major|X.Y.Z>
 
 Bumps the version from current origin/main on a new branch release/vX.Y.Z, commits,
-pushes and opens a PR whose body previews the changelog. Merging that PR (after `ci` passes)
-runs .github/workflows/release.yml: tests, Mac + Windows builds, backend deploy,
-then publishes the GitHub release and update feed.
+pushes and opens a PR whose body previews the changelog. A version bump on main
+can deploy the backend and publish both installers and the update feed.
+Hold until exact-commit approval is enforced (#53) and Elliot approves the release.
 Needs a clean working tree, cargo and an authenticated gh.
 USAGE
 }
@@ -52,7 +52,7 @@ git push -q -u origin "$branch"
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 notes=$(gh api "repos/$repo/releases/generate-notes" -f tag_name="v$next" -f target_commitish=main --jq .body)
 gh pr create --head "$branch" --title "Release v$next" --body "$(cat <<BODY
-Merging this publishes **v$next**: installers on GitHub Releases, the update feed that installed copies poll, and the backend (migrations, then functions). See [docs/releasing.md](docs/releasing.md).
+**Hold v$next until #53 enforces approval and Elliot explicitly approves the exact release commit.** Merging can deploy the backend and publish both installers and the update feed. See [docs/releasing.md](docs/releasing.md).
 
 ## Changelog preview
 

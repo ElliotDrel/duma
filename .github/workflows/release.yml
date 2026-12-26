@@ -1,7 +1,7 @@
 name: Release
 
-# Merging a version bump to main releases it: `scripts/release` opens that PR, and merging it
-# is the approval. Nothing else publishes. A manual run is a dry run: it builds and checks everything.
+# A version bump on main can publish automatically. Exact-commit approval is still pending (#53).
+# A manual run checks against production Supabase without publishing.
 on:
   push:
     branches: [main]

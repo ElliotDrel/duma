@@ -1,6 +1,8 @@
 # Releasing Duma
 
-Merging is not releasing. A merge to `main` gets tested and produces a signed Mac test build in [CI](../.github/workflows/ci.yml), but users and the live backend keep running the last release. A release happens only when a version bump lands on `main`.
+Elliot must explicitly approve the exact release commit before tagging, production deployment or publication. A different commit requires fresh approval. Ordinary changes without a version bump can produce a signed Mac test build in [CI](../.github/workflows/ci.yml).
+
+**Hold version changes.** The proposed [workflow](../.github/workflows/release.yml) can publish a changed, unpublished version on `main` without checking approval. Keep this pipeline out of production until [#53](https://github.com/ElliotDrel/duma/issues/53) enforces approval before any release side effect.
 
 ## Cut a release
 
@@ -8,11 +10,11 @@ Merging is not releasing. A merge to `main` gets tested and produces a signed Ma
 scripts/release patch     # or minor, major, or an exact X.Y.Z
 ```
 
-The script branches from `origin/main`, bumps the version in `Cargo.toml`, `Cargo.lock` and `app/package.json`, and opens a **Release vX.Y.Z** PR with a changelog preview. **Merging that PR is the approval.** [release.yml](../.github/workflows/release.yml) then:
+The script branches from `origin/main`, bumps the version in `Cargo.toml`, `Cargo.lock` and `app/package.json`, and opens a **Release vX.Y.Z** PR with a changelog preview. Opening or merging the PR does not grant approval. The proposed workflow runs these steps on a qualifying version change.
 
 1. Runs the full CI suite on the merged commit.
 2. Creates a draft release with GitHub-generated notes from the PR titles since the last release.
-3. Builds and signs the universal Mac app and the Windows installer, and uploads them to the draft. The Mac app is checked for the Duma signing certificate and microphone entitlement.
+3. Builds both installers and uploads them to the draft. It signs the Mac app and the updater packages. The Windows installer lacks Windows code signing. The Mac app is checked for the Duma signing certificate and microphone entitlement.
 4. Deploys the backend: migrations first, then the `token` and `polish` functions. Unchanged ones are no-ops.
 5. Builds `latest.json` from the uploaded packages after verifying every signature and version, adds stable-named installers (`Duma-mac.dmg`, `Duma-windows-setup.exe`) and publishes.
 
@@ -22,7 +24,7 @@ PR titles become the changelog, so write them for users: "Paste into Google Docs
 
 ## Dry run
 
-Actions → Release → Run workflow, on `main`. A manual run never publishes. It runs the tests, builds both installers (kept as run artifacts for seven days), and runs `supabase db push --dry-run`. It creates no release.
+Use a disposable backend for rehearsals. The current manual run connects to production Supabase and requires separate permission. Actions → Release → Run workflow on `main` never publishes. It runs the tests, builds both installers (kept as run artifacts for seven days), and runs `supabase db push --dry-run`. It creates no release.
 
 ## Secrets
 
@@ -41,6 +43,8 @@ Only `main` and release runs see these. PR runs never do.
 - `supabase config push` (auth settings) and `supabase secrets set` stay manual, since they can overwrite live settings. See [supabase/README.md](../supabase/README.md).
 
 ## When something goes wrong
+
+Check the affected commit and live state before recovery. Obtain explicit approval for destructive actions and any new production deployment.
 
 - **A build or upload failed:** rerun the failed jobs. The draft is reused and nothing was published.
 - **The backend deploy failed, or the build needs a fix:** nothing was published. Delete the draft, merge the fix (a new migration, never an edited one) and run `scripts/release patch`.

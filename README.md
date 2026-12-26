@@ -75,7 +75,7 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
-Run `scripts/release patch` (or `minor`, `major`) and merge the PR it opens. That builds, signs and publishes both installers and the update feed, and deploys the backend. See [docs/releasing.md](docs/releasing.md) for the pipeline, dry runs, secrets and recovery.
+Run `scripts/release patch` (or `minor`, `major`) to prepare a PR. Elliot must explicitly approve the exact release commit before deployment and publication. The pipeline signs the Mac app and update packages. The Windows installer lacks Windows code signing. See [release safeguards](docs/releasing.md) before merging a version change.
 
 Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
 
