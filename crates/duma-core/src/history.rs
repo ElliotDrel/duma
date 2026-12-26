@@ -87,8 +87,23 @@ pub struct Attachment {
     pub name: String,
 }
 
+pub fn require_run(paths: &Paths, id: Uuid) -> io::Result<HistoryItem> {
+    find(paths, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Result unavailable"))
+}
+
+pub fn attachment(paths: &Paths, run: Uuid, id: Uuid) -> io::Result<PathBuf> {
+    let file = fs::read_dir(attachment_dir(paths, run, id))?
+        .next()
+        .ok_or_else(|| io::Error::other("Missing file"))??;
+    if !file.file_type()?.is_file() {
+        return Err(io::Error::other("Invalid file"));
+    }
+    Ok(file.path())
+}
+
 /// Isolate files by run and attachment. The original name is never a path.
 pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<Uuid> {
+    require_run(paths, run)?;
     if std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())
@@ -113,7 +128,7 @@ pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<
     result.map(|()| id)
 }
 
-pub fn attachment_dir(paths: &Paths, run: Uuid, id: Uuid) -> PathBuf {
+fn attachment_dir(paths: &Paths, run: Uuid, id: Uuid) -> PathBuf {
     paths
         .root
         .join("feedback")
@@ -127,6 +142,13 @@ fn feedback_path(paths: &Paths, id: Uuid) -> PathBuf {
 
 /// Replace a rating atomically without copying the transcript or changing the log.
 pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
+    require_run(paths, id)?;
+    for file in &feedback.attachments {
+        let path = attachment(paths, id, file.id)?;
+        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
+            return Err(io::Error::other("Invalid attachment"));
+        }
+    }
     let path = feedback_path(paths, id);
     let dir = paths.root.join("feedback");
     if !dir.try_exists()? {
@@ -431,7 +453,14 @@ mod tests {
         let paths = Paths {
             root: dir.path().into(),
         };
-        let run = Uuid::now_v7();
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        fs::write(
+            paths.logs().join("duma-2026-12-12.jsonl"),
+            run(id, "example").to_string(),
+        )
+        .unwrap();
+        let run = id;
         let rating: Feedback = serde_json::from_str(r#"{"helpful":false,"note":"typo"}"#).unwrap();
         assert_eq!(rating.attachments, Vec::new());
         for name in ["../bad", "/", "a/b", ".", "..", ""] {

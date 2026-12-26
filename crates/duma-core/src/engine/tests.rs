@@ -19,8 +19,16 @@ struct Listener {
     recoverable: bool,
 }
 
+const A: Uuid = Uuid::from_u128(1);
+const B: Uuid = Uuid::from_u128(2);
+
+fn stored(owner: Uuid, refresh: &str) -> String {
+    json!({"owner":owner,"refresh":refresh}).to_string()
+}
+
 #[derive(Default)]
 struct World {
+    owner: Uuid,
     bindings: Vec<(String, String)>,
     listener: Listener,
     keychain: Option<String>,
@@ -73,6 +81,18 @@ fn cloud_dictation(id: Uuid, input: &str, output: &str) -> Value {
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<World>>);
 impl Fake {
+    async fn wait_for_refresh(&self) {
+        let wait = self.world().refresh_wait.take();
+        if let Some((started, resume)) = wait {
+            assert_eq!(
+                self.world().bindings,
+                Settings::default().hotkeys.bindings(Mode::Idle)
+            );
+            started.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+
     fn world(&self) -> std::sync::MutexGuard<'_, World> {
         self.0.lock().unwrap()
     }
@@ -102,21 +122,16 @@ impl Backend for Fake {
     ) -> Result<Value, Error> {
         let reply = self.wait_for_model(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
-            let wait = self.world().refresh_wait.take();
-            if let Some((started, resume)) = wait {
-                assert_eq!(
-                    self.world().bindings,
-                    Settings::default().hotkeys.bindings(Mode::Idle)
-                );
-                started.send(()).unwrap();
-                resume.await.unwrap();
-            }
+            self.wait_for_refresh().await;
         }
         let mut w = self.world();
         if path.starts_with("/auth/v1/token?") {
             assert_eq!(bearer, None);
             if path == "/auth/v1/token?grant_type=refresh_token" {
-                assert_eq!(body.unwrap()["refresh_token"], json!(w.keychain));
+                let token = w.keychain.as_deref().unwrap();
+                let expected = serde_json::from_str::<Value>(token)
+                    .map_or_else(|_| json!(token), |saved| saved["refresh"].clone());
+                assert_eq!(body.unwrap()["refresh_token"], expected);
                 w.refreshes += 1;
                 if let Some(error) = w.refresh_error {
                     return Err(error);
@@ -131,7 +146,7 @@ impl Backend for Fake {
             return Ok(
                 json!({"access_token": format!("fake-access-{}",w.refreshes),
                 "refresh_token":format!("fake-rotated-{}",w.refreshes),
-                "expires_in":w.first_access_ttl.take().unwrap_or(3600),"user":{"email":"duma@example.com"}}),
+                "expires_in":w.first_access_ttl.take().unwrap_or(3600),"user":{"id":w.owner,"email":"duma@example.com"}}),
             );
         }
         assert_eq!(bearer.unwrap(), format!("fake-access-{}", w.refreshes));
@@ -364,6 +379,7 @@ struct Rig {
     fake: Fake,
     ui: mpsc::Receiver<UiEvent>,
     dir: TempDir,
+    profile: std::path::PathBuf,
 }
 
 impl Rig {
@@ -377,12 +393,19 @@ impl Rig {
         let fake = Fake::default();
         {
             let mut w = fake.world();
-            w.keychain = Some("fake-credential".into());
+            w.owner = A;
+            w.keychain = Some(stored(A, "fake-credential"));
             w.app = "Editor".into();
             w.live.text = "hello world".into();
             w.answer = "Hello, world!".into();
             configure(&mut w);
         }
+        let owner = Session::new(fake.world().keychain.clone()).account().owner;
+        let profile = Paths {
+            root: dir.path().to_owned(),
+        }
+        .scoped(owner)
+        .root;
         let (tx, ui) = mpsc::channel();
         let engine = Engine::spawn(
             Paths {
@@ -398,8 +421,13 @@ impl Rig {
             fake,
             ui,
             dir,
+            profile,
         }
     }
+    fn profile(&self) -> std::path::PathBuf {
+        self.profile.clone()
+    }
+
     fn press(&self, action: Action) {
         self.engine
             .events
@@ -431,9 +459,15 @@ impl Rig {
         rig
     }
     fn next(&self) -> UiEvent {
-        self.ui
-            .recv_timeout(Duration::from_secs(3))
-            .expect("engine did not advance")
+        loop {
+            let event = self
+                .ui
+                .recv_timeout(Duration::from_secs(3))
+                .expect("engine did not advance");
+            if !matches!(event, UiEvent::AccountChanged) {
+                return event;
+            }
+        }
     }
     fn finish(&self) -> UiEvent {
         loop {
@@ -619,7 +653,7 @@ fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
         rig.fake.world().pastes,
         [("Editor".into(), "Hello, world!".into())]
     );
-    let file = std::fs::read_dir(rig.dir.path().join("audio"))
+    let file = std::fs::read_dir(rig.profile().join("audio"))
         .unwrap()
         .next()
         .unwrap()
@@ -671,19 +705,13 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
 async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     let rig = Rig::new();
     let paths = Paths {
-        root: rig.dir.path().into(),
+        root: rig.profile(),
     };
     rig.fake.world().selection = "helo world".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let mut legacy = rig.runs().remove(0);
-    assert!(
-        rig.engine
-            .missing_spell_inputs(&paths)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(rig.engine.missing_spell_inputs().await.unwrap().is_empty());
     let id = Uuid::now_v7().to_string();
     legacy["run_id"] = json!(id);
     legacy["evidence"]["spell_input"] = Value::Null;
@@ -692,7 +720,7 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
         legacy.to_string(),
     )
     .unwrap();
-    let inputs = rig.engine.missing_spell_inputs(&paths).await.unwrap();
+    let inputs = rig.engine.missing_spell_inputs().await.unwrap();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[&id], "  teh original\r\n");
 }
@@ -734,7 +762,7 @@ fn spell_check_counts_characters_at_the_selection_limit() {
 fn polish_choice_survives_restart_and_raw_paste_is_one_shot() {
     let rig = Rig::new();
     let paths = Paths {
-        root: rig.dir.path().into(),
+        root: rig.profile(),
     };
     rig.fake.world().live.text = " hello world ".into();
     rig.dictate();
@@ -784,7 +812,7 @@ fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
     rig.finish();
     let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
     let paths = Paths {
-        root: rig.dir.path().into(),
+        root: rig.profile(),
     };
     assert!(history::set_version(&paths, id, Version::Raw).is_err());
     rig.press(Action::PasteRaw);
@@ -851,7 +879,7 @@ fn blocked_results_survive_real_clipboard_failures() {
     assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
     rig.engine.flush_log();
     let paths = Paths {
-        root: rig.dir.path().into(),
+        root: rig.profile(),
     };
     let rows = history::recent(&paths).unwrap();
     assert_eq!(rows[0].outcome, "not_pasted");
@@ -971,7 +999,7 @@ fn failed_spell_check_never_touches_selection() {
 fn history_of(rig: &Rig) -> Vec<history::HistoryItem> {
     rig.runs();
     history::recent(&Paths {
-        root: rig.dir.path().into(),
+        root: rig.profile(),
     })
     .unwrap()
 }
@@ -1145,9 +1173,9 @@ fn credentials_stay_out_of_logs_settings_and_status() {
         Some("duma@example.com")
     );
     rig.engine.log.flush().recv().unwrap();
-    let settings = std::fs::read_to_string(rig.dir.path().join("settings.json")).unwrap();
+    let settings = std::fs::read_to_string(rig.profile().join("settings.json")).unwrap();
     let status = json!(rig.engine.status().unwrap()).to_string();
-    for entry in std::fs::read_dir(rig.dir.path().join("logs")).unwrap() {
+    for entry in std::fs::read_dir(rig.profile().join("logs")).unwrap() {
         let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
         for key in [
             "fake-credential",
@@ -1209,7 +1237,10 @@ fn expired_access_rotates_the_stored_refresh_token() {
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     let w = rig.fake.world();
     assert_eq!(w.refreshes, 2);
-    assert_eq!(w.keychain.as_deref(), Some("fake-rotated-2"));
+    assert_eq!(
+        w.keychain.as_deref(),
+        Some(stored(A, "fake-rotated-2").as_str())
+    );
 }
 
 #[test]
@@ -1235,7 +1266,7 @@ fn startup_binds_before_refresh_and_records_while_offline() {
     assert_eq!(rig.fake.world().credential_reads, 1);
     assert_eq!(
         rig.fake.world().keychain.as_deref(),
-        Some("fake-credential")
+        Some(stored(A, "fake-credential").as_str())
     );
     rig.fake.world().refresh_error = None;
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
@@ -1407,7 +1438,14 @@ fn paste_last_strips_cloud_wrapper() {
 fn custom_shortcut_and_audio_preference_are_loaded() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.path().join("settings.json"),
+        {
+            let p = Paths {
+                root: dir.path().to_owned(),
+            }
+            .scoped(Some(A));
+            p.ensure().unwrap();
+            p.settings()
+        },
         r#"{"hotkeys":{"dictate":"Alt+D","paste_last":"Alt+V"},"capture":{"save_audio":false}}"#,
     )
     .unwrap();
@@ -1429,7 +1467,7 @@ fn custom_shortcut_and_audio_preference_are_loaded() {
     );
     rig.dictate();
     assert_eq!(
-        std::fs::read_dir(rig.dir.path().join("audio"))
+        std::fs::read_dir(rig.profile().join("audio"))
             .unwrap()
             .count(),
         0
@@ -1941,7 +1979,7 @@ impl Rig {
     fn runs(&self) -> Vec<Value> {
         self.engine.log.flush().recv().unwrap();
         let mut rows = Vec::new();
-        for entry in std::fs::read_dir(self.dir.path().join("logs")).unwrap() {
+        for entry in std::fs::read_dir(self.profile().join("logs")).unwrap() {
             let data = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             for line in data.lines() {
                 let row: Value = serde_json::from_str(line).unwrap();
@@ -2079,7 +2117,7 @@ fn a8_save_while_recording_keeps_cancel_and_cancel_saves_wav() {
     assert!(rig.fake.world().bindings.iter().any(|(n, _)| n == "cancel"));
     cancel(&rig);
     assert_eq!(
-        std::fs::read_dir(rig.dir.path().join("audio"))
+        std::fs::read_dir(rig.profile().join("audio"))
             .unwrap()
             .count(),
         1
@@ -2128,8 +2166,8 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
 #[test]
 fn a9_failed_audio_write_is_recorded_and_never_reported_saved() {
     let rig = Rig::new();
-    let audio = rig.dir.path().join("audio");
-    std::fs::rename(&audio, rig.dir.path().join("empty")).unwrap();
+    let audio = rig.profile().join("audio");
+    std::fs::rename(&audio, rig.profile().join("empty")).unwrap();
     std::fs::write(audio, []).unwrap();
     rig.fake.world().live.error = Some("offline".into());
     assert!(
@@ -2215,9 +2253,21 @@ fn a11_headless_build_only_disables_the_native_microphone() {
 #[test]
 fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = {
+        let p = Paths {
+            root: dir.path().to_owned(),
+        }
+        .scoped(Some(A));
+        p.ensure().unwrap();
+        p.settings()
+    };
     let bad = b"{broken";
     std::fs::write(&path, bad).unwrap();
+    std::fs::write(
+        dir.path().join("device.json"),
+        br#"{"capture":{"save_audio":false,"excluded_apps":["Private"]}}"#,
+    )
+    .unwrap();
     let rig = Rig::start(dir);
     let status = json!(rig.engine.status().unwrap());
     assert!(
@@ -2227,6 +2277,8 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), bad);
     let mut edited = rig.engine.settings().unwrap();
+    assert!(!edited.capture.save_audio);
+    assert!(edited.is_excluded(Some("Private"), None));
     edited.hotkeys.dictate = "Ctrl+T".into();
     rig.engine.set_settings(edited).unwrap();
     assert!(json!(rig.engine.status().unwrap())["settings_warning"].is_null());
@@ -2234,6 +2286,46 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn damaged_device_settings_stop_capture_until_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = Paths {
+        root: dir.path().to_owned(),
+    };
+    let account = device.scoped(Some(A));
+    account.ensure().unwrap();
+    let mut saved = Settings {
+        math_spell_check: true,
+        ..Settings::default()
+    };
+    saved.hotkeys.dictate = "Ctrl+T".into();
+    saved.save(&account.settings()).unwrap();
+    std::fs::write(dir.path().join("device.json"), b"{broken").unwrap();
+    let rig = Rig::start(dir);
+    let settings = rig.engine.settings().unwrap();
+    assert!(!settings.capture.save_audio);
+    for action in [Action::Dictate, Action::SpellCheck, Action::SolveMath] {
+        rig.press(action);
+        assert!(matches!(rig.next(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(
+        std::fs::read_dir(rig.profile().join("audio"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(settings.hotkeys.dictate, "Ctrl+T");
+    assert!(settings.math_spell_check);
+    rig.engine.set_settings(settings).unwrap();
+    assert!(rig.engine.status().unwrap().settings_warning.is_none());
+    let (reloaded, warning) = Settings::profile(&device, &account);
+    assert!(warning.is_none());
+    assert_eq!(reloaded.hotkeys.dictate, "Ctrl+T");
+    assert!(reloaded.math_spell_check);
+    assert!(!reloaded.capture.save_audio);
 }
 
 #[test]
@@ -2258,6 +2350,89 @@ fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
     settings.hotkeys.cancel = "Escape".into();
     rig.engine.set_settings(settings).unwrap();
     assert_eq!(rig.engine.status().unwrap().shortcut_errors, []);
+}
+
+#[test]
+fn startup_with_unbound_core_shortcuts_keeps_other_keys_and_recovers_individually() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.hotkeys.dictate.clear();
+    settings.hotkeys.spell_check.clear();
+    settings.save(&dir.path().join("settings.json")).unwrap();
+    let rig = Rig::start(dir);
+    let status = rig.engine.status().unwrap();
+    assert_eq!(status.missing_shortcuts, [DICTATE, SPELL_CHECK]);
+    assert_eq!(status.shortcut_errors, []);
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+
+    settings.hotkeys.dictate = "Ctrl+K".into();
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        [SPELL_CHECK]
+    );
+    settings.hotkeys.spell_check = "Ctrl+J".into();
+    rig.engine.set_settings(settings).unwrap();
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn clearing_shortcuts_releases_keys_and_reset_preserves_preferences() {
+    let rig = Rig::with_fn();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.capture.save_audio = false;
+    settings.hotkeys.dictate.clear();
+    settings.hotkeys.solve_math.clear();
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+    assert!(
+        rig.fake
+            .world()
+            .bindings
+            .iter()
+            .any(|(name, _)| name == SPELL_CHECK)
+    );
+    let status = rig.engine.status().unwrap();
+    assert_eq!(status.shortcut_errors, []);
+    assert_eq!(status.missing_shortcuts, [DICTATE]);
+    assert_eq!(status.default_hotkeys, Channel::current().hotkeys());
+    settings.hotkeys = status.default_hotkeys;
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.settings().unwrap(), settings);
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+}
+
+#[test]
+fn cancel_from_window_after_unbinding_cancel_during_recording() {
+    let rig = Rig::new();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    let mut settings = rig.engine.settings().unwrap();
+    settings.hotkeys.cancel.clear();
+    rig.engine.set_settings(settings).unwrap();
+    assert!(
+        !rig.fake
+            .world()
+            .bindings
+            .iter()
+            .any(|(name, _)| name == CANCEL)
+    );
+    rig.engine.cancel_active().unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().pastes, []);
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
 }
 
 #[test]
@@ -2409,7 +2584,7 @@ async fn history_retries_an_existing_wav_without_recording_or_pasting() {
         w.live.error = Some("disconnected".into());
     });
     let paths = Paths {
-        root: rig.dir.path().to_owned(),
+        root: rig.profile(),
     };
     assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
     rig.engine.flush_log();
@@ -2468,7 +2643,7 @@ async fn retry_refuses_missing_corrupt_or_silent_recordings_before_ai() {
     rig.fake.world().samples = Some(vec![0.0; 3_000]);
     rig.dictate();
     let id = Uuid::parse_str(rig.runs()[0]["run_id"].as_str().unwrap()).unwrap();
-    let path = rig.dir.path().join("audio").join(format!("{id}.wav"));
+    let path = rig.profile().join("audio").join(format!("{id}.wav"));
     assert!(
         rig.engine
             .retry_recording(id, RetryMode::Full)
@@ -2504,7 +2679,7 @@ async fn retry_refuses_missing_corrupt_or_silent_recordings_before_ai() {
 async fn retry_polish_uses_saved_raw_text_without_audio_capture_or_paste() {
     let rig = Rig::new();
     let paths = Paths {
-        root: rig.dir.path().to_owned(),
+        root: rig.profile(),
     };
     let mut settings = rig.engine.settings().unwrap();
     settings.capture.save_audio = false;
@@ -2540,7 +2715,7 @@ async fn retry_polish_uses_saved_raw_text_without_audio_capture_or_paste() {
 async fn retry_polish_reports_failure_and_keeps_the_source_recording() {
     let rig = Rig::new();
     let paths = Paths {
-        root: rig.dir.path().to_owned(),
+        root: rig.profile(),
     };
     rig.dictate();
     let id = Uuid::parse_str(rig.runs()[0]["run_id"].as_str().unwrap()).unwrap();
@@ -2880,4 +3055,272 @@ fn bare_arithmetic_requires_the_selection_shortcut() {
     rig.press(Action::SolveMath);
     rig.assert_pasted(&rig.finish(), "52,000 + 46,000 = 98,000");
     rig.assert_pasted(&rig.dictate(), " 52,000 + 46,000");
+}
+
+impl Rig {
+    async fn login(&self, owner: Uuid) {
+        self.fake.world().owner = owner;
+        self.engine
+            .account(Some(("code".into(), "verifier".into())))
+            .await
+            .unwrap();
+    }
+
+    fn client(&self) -> Engine {
+        self.engine.scoped(self.engine.status().unwrap().epoch)
+    }
+}
+
+#[tokio::test]
+async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("settings.json");
+    let before = br#"{"math_spell_check":true,"microphone":"device"}"#;
+    std::fs::write(&legacy, before).unwrap();
+    let rig = Rig::start(dir);
+    let a = rig.client();
+    let mut prefs = a.settings().unwrap();
+    assert!(!prefs.math_spell_check);
+    assert_eq!(prefs.microphone.as_deref(), Some("device"));
+    prefs.math_dictation = true;
+    prefs.microphone = Some("usb".into());
+    a.set_settings(prefs.clone()).unwrap();
+    let UiEvent::Done {
+        run_id: Some(id), ..
+    } = rig.dictate()
+    else {
+        panic!("missing result")
+    };
+    a.flush_log();
+    let paths = a.protected_paths().unwrap();
+    let wav = history::audio(&paths, &id.to_string()).unwrap();
+    let file = history::attach(&paths, id, "note.png", b"synthetic").unwrap();
+    let feedback = history::Feedback {
+        helpful: true,
+        note: "private".into(),
+        attachments: vec![history::Attachment {
+            id: file,
+            name: "note.png".into(),
+        }],
+    };
+    history::save_feedback(&paths, id, &feedback).unwrap();
+    history::set_version(&paths, id, Version::Raw).unwrap();
+    std::fs::write(paths.root.join("pending"), b"unsynced").unwrap();
+    a.sign_out().await.unwrap();
+    assert!(a.protected_paths().is_err());
+    assert!(rig.client().protected_paths().is_err());
+    rig.fake.world().selection = "2+2=".into();
+    rig.press(Action::SolveMath);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    rig.login(B).await;
+    let b = rig.client();
+    assert!(!b.settings().unwrap().math_dictation);
+    assert_eq!(b.settings().unwrap().microphone.as_deref(), Some("usb"));
+    assert!(a.set_settings(prefs).is_err());
+    assert!(a.sign_out().await.is_err());
+    assert!(a.missing_spell_inputs().await.is_err());
+    let profile = b.profile().unwrap();
+    assert_eq!(profile.owner, B);
+    let other = profile.paths;
+    b.flush_log();
+    assert!(history::recent(&other).unwrap().is_empty());
+    assert!(history::require_run(&other, id).is_err());
+    assert!(history::attach(&other, id, "note.png", b"x").is_err());
+    assert!(history::save_feedback(&other, id, &feedback).is_err());
+    assert!(!other.root.join("pending").exists());
+    assert!(history::audio(&other, &id.to_string()).is_err());
+    assert!(history::set_version(&other, id, Version::Raw).is_err());
+    assert!(history::attachment(&other, id, file).is_err());
+    for mode in [RetryMode::Full, RetryMode::Polish] {
+        assert!(b.retry_recording(id, mode).await.is_err());
+    }
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    drop((a, b));
+    let key = rig.fake.world().keychain.clone();
+    drop(rig.engine);
+    let rig = Rig::configure(rig.dir, |w| {
+        w.owner = B;
+        w.keychain = key;
+        w.refresh_error = Some(Error::Offline);
+    });
+    assert_eq!(rig.client().protected_paths().unwrap().root, other.root);
+    rig.engine.sign_out().await.unwrap();
+    rig.login(A).await;
+    let restored = rig.client().protected_paths().unwrap();
+    assert_eq!(history::audio(&restored, &id.to_string()).unwrap(), wav);
+    let item = history::require_run(&restored, id).unwrap();
+    assert!(item.raw);
+    assert_eq!(item.feedback, Some(feedback));
+    assert_eq!(
+        std::fs::read(history::attachment(&restored, id, file).unwrap()).unwrap(),
+        b"synthetic"
+    );
+    assert_eq!(
+        std::fs::read(restored.root.join("pending")).unwrap(),
+        b"unsynced"
+    );
+    assert!(rig.engine.settings().unwrap().math_dictation);
+    assert_eq!(std::fs::read(legacy).unwrap(), before);
+    let second = Rig::new();
+    assert!(history::audio(&second.client().protected_paths().unwrap(), &id.to_string()).is_err());
+}
+
+#[tokio::test]
+async fn sign_out_aborts_pending_delivery_and_old_commands_even_when_same_owner_returns() {
+    let rig = Rig::new();
+    let a = rig.client();
+    let blocked = rig.held_spell_check();
+    a.sign_out().await.unwrap();
+    rig.login(A).await;
+    assert!(blocked.send(Error::Offline).is_err());
+    assert!(a.protected_paths().is_err());
+    assert!(a.set_settings(Settings::default()).is_err());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    assert!(rig.client().protected_paths().is_ok());
+}
+
+#[test]
+fn unknown_token_does_not_unlock_history_before_verification() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let (ready, done) = mpsc::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.keychain = Some("legacy-refresh".into());
+        w.refresh_wait = Some((started, wait));
+        w.prefetched = Some(ready);
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stale = rig.client();
+    assert!(!rig.engine.status().unwrap().signed_in);
+    assert!(stale.protected_paths().is_err());
+    resume.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        rig.ui.recv_timeout(Duration::from_secs(5)),
+        Ok(UiEvent::AccountChanged)
+    ));
+    assert!(stale.protected_paths().is_err());
+    assert!(
+        rig.client()
+            .protected_paths()
+            .unwrap()
+            .root
+            .ends_with(A.to_string())
+    );
+}
+
+#[test]
+fn refresh_cannot_reassign_a_profile() {
+    let (tx, rx) = mpsc::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.owner = B;
+        w.cleared = Some(tx);
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(rig.client().protected_paths().is_err());
+    assert!(rig.fake.world().keychain.is_none());
+}
+
+#[tokio::test]
+async fn reset_drives_the_recorder_past_an_already_completed_delivery() {
+    let mut queue = Queue::new();
+    let (control, mut release) = watch::channel(Recording::Held);
+    queue.control = Some((Instant::now(), control));
+    let (finished, stopped) = oneshot::channel();
+    queue.capture = Some(stopped);
+    let (saved, receipt) = oneshot::channel();
+    queue.jobs.push_back(Box::pin(async { UiEvent::Idle }));
+    queue.jobs.push_back(Box::pin(async move {
+        release
+            .wait_for(|r| *r == Recording::Stopped(None))
+            .await
+            .unwrap();
+        saved.send(()).unwrap();
+        drop(finished);
+        std::future::pending().await
+    }));
+    queue.reset().await;
+    receipt.await.unwrap();
+}
+
+#[tokio::test]
+async fn sign_out_saves_a_second_recording_behind_a_stalled_first_job() {
+    let rig = blocked(Block::Live, Action::Dictate);
+    rig.fake.world().blocked = None;
+    let paths = rig.client().protected_paths().unwrap();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.finish(), UiEvent::Listening));
+    rig.engine.sign_out().await.unwrap();
+    assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 2);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[tokio::test]
+async fn sign_out_stops_capture_and_preserves_the_original_recording() {
+    let rig = Rig::new();
+    let paths = rig.client().protected_paths().unwrap();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    rig.engine.sign_out().await.unwrap();
+    rig.login(B).await;
+    assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(rig.client().protected_paths().unwrap().audio())
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[tokio::test]
+async fn sign_out_interrupts_refresh_before_it_can_install_a_credential() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.refresh_wait = Some((started, wait));
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    rig.client().sign_out().await.unwrap();
+    assert!(resume.send(()).is_err());
+    assert!(rig.fake.world().keychain.is_none());
+    assert!(rig.client().protected_paths().is_err());
+}
+
+#[tokio::test]
+async fn switching_accounts_cancels_a_detached_history_retry() {
+    let rig = Rig::new();
+    let UiEvent::Done {
+        run_id: Some(id), ..
+    } = rig.dictate()
+    else {
+        panic!("missing dictation")
+    };
+    let a = rig.client();
+    a.flush_log();
+    let paths = a.protected_paths().unwrap();
+    let (entered, started) = mpsc::channel();
+    let (fail, failure) = oneshot::channel();
+    rig.fake.world().held_polish = Some((entered, failure));
+    let retry = tokio::spawn(async move { a.retry_recording(id, RetryMode::Polish).await });
+    tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    rig.engine.sign_out().await.unwrap();
+    rig.login(B).await;
+    assert!(retry.await.unwrap().is_err());
+    assert!(fail.send(Error::Offline).is_err());
+    rig.engine.flush_log();
+    assert_eq!(history::recent(&paths).unwrap().len(), 1);
+    assert!(
+        history::recent(&rig.client().protected_paths().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(rig.fake.world().pastes.len(), 1);
 }

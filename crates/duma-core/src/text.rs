@@ -243,19 +243,36 @@ fn corrected(input: &[String], result: &[String], source: &str) -> bool {
             || (!protected(old) && !protected(new)))
 }
 
-// A list instruction consumes its count only when every item survives as a bullet.
+// Each spoken marker needs a real bullet at that position, with its content intact.
 fn bulleted(input: &[String], result: &[String], output: &str) -> bool {
-    let [count, kind, content @ ..] = input else {
+    let [first, second, content @ ..] = input else {
         return false;
     };
-    matches!(kind.as_str(), "bullet" | "bullets")
-        && content == result
-        && count.parse::<usize>() == Ok(output.lines().count())
-        && output.lines().all(|line| {
-            line.trim()
-                .strip_prefix(['-', '*', '•'])
-                .is_some_and(|item| item.starts_with(' '))
-        })
+    let mut remaining = input;
+    for line in output.lines() {
+        let Some(item) = line.trim().strip_prefix(['-', '*', '•']) else {
+            return false;
+        };
+        if !item.starts_with(' ') || item.trim().is_empty() {
+            return false;
+        }
+        if first == "bullet" && second == "point" {
+            let [marker, point, rest @ ..] = remaining else {
+                return false;
+            };
+            if marker != first || point != second {
+                return false;
+            }
+            let Some(next) = rest.strip_prefix(normalize(item).as_slice()) else {
+                return false;
+            };
+            remaining = next;
+        }
+    }
+    remaining.is_empty()
+        || (matches!(second.as_str(), "bullet" | "bullets")
+            && content == result
+            && first.parse::<usize>() == Ok(output.lines().count()))
 }
 
 #[derive(Clone, Copy)]
@@ -352,11 +369,41 @@ fn schedule(words: &[String]) -> Option<(&[String], &[String])> {
     Some((if event == ["it"] { &[] } else { event }, when))
 }
 
-fn natural_cleanup(mut source: &[String], mut target: &[String], output: &str) -> bool {
-    let mut previous = None;
+// Only drop an interruption of an ongoing verb phrase. "I like going",
+// "looks like" and "you know the password" all have substantive meanings.
+fn interruption(previous: Option<&String>, source: &[String]) -> Option<usize> {
+    let previous = previous?.as_str();
+    let ongoing = matches!(previous, "am" | "is" | "are" | "was" | "were");
+    match source {
+        [like, verb, ..] if like == "like" && ongoing && verb.ends_with("ing") => Some(1),
+        [you, know, verb, ..]
+            if you == "you"
+                && know == "know"
+                && ((ongoing && verb.ends_with("ing"))
+                    || matches!(previous, "i" | "we" | "they" | "he" | "she" | "it")) =>
+        {
+            Some(2)
+        }
+        _ => None,
+    }
+}
+
+fn natural_cleanup(input: &[String], mut target: &[String], output: &str) -> bool {
+    let mut source = input;
     while let Some((word, rest)) = source.split_first() {
+        let before = &input[..input.len() - source.len()];
         if target.first() == Some(word) {
             target = &target[1..];
+        } else if let Some(n) = (1..=8.min(before.len()).min(source.len()))
+            .rev()
+            .find(|&n| before.ends_with(&source[..n]))
+        {
+            // Bound the lookback and only remove an exact adjacent repetition.
+            source = &source[n..];
+            continue;
+        } else if let Some(n) = interruption(before.last(), source) {
+            source = &source[n..];
+            continue;
         } else if word == "new"
             && rest.first().is_some_and(|kind| {
                 (kind == "line" && output.contains('\n'))
@@ -365,13 +412,9 @@ fn natural_cleanup(mut source: &[String], mut target: &[String], output: &str) -
         {
             source = &rest[1..];
             continue;
-        } else if previous != Some(word)
-            && !(previous.is_none() && word == "so")
-            && !(word == "comma" && output.contains(','))
-        {
+        } else if !(before.is_empty() && word == "so" || word == "comma" && output.contains(',')) {
             return schedule(source).is_some_and(|event| schedule(target) == Some(event));
         }
-        previous = Some(word);
         source = rest;
     }
     target.is_empty()
@@ -568,6 +611,54 @@ mod tests {
         }
         assert!(dictation_guard("send 1, 000 copies", "Send 1,000 copies.").is_err());
         assert!(dictation_guard("send 12,34 copies", "Send 1234 copies.").is_err());
+    }
+
+    #[test]
+    fn cleanup_distinguishes_interruptions_repetitions_and_list_layout_from_content() {
+        for (spoken, result) in [
+            (
+                "so I was like going to the store",
+                "So I was going to the store.",
+            ),
+            (
+                "we were you know waiting for Sam",
+                "We were waiting for Sam.",
+            ),
+            ("I, you know, want to help", "I want to help."),
+            ("I want to I want to go", "I want to go."),
+            ("we met at the at the store", "We met at the store."),
+            ("bullet point milk bullet point eggs", "- milk\n- eggs"),
+            (
+                "bullet point call Pat bullet point do not send",
+                "• Call Pat\n• Do not send",
+            ),
+        ] {
+            assert_eq!(dictation_guard(spoken, result), Ok(()), "{spoken}");
+        }
+        for (spoken, result) in [
+            ("I like going", "I am going."),
+            ("I like going", "I going."),
+            ("it looks like rain", "It looks rain."),
+            ("you know the password", "The password."),
+            ("do you know the password", "Do the password."),
+            ("I was like going to call Pat", "I was going to call Pam."),
+            ("I was like going to send", "I am going to send."),
+            ("I want to I need to go", "I want to go."),
+            ("I want to I want to go", "I will go."),
+            ("we were you know not going", "We were going."),
+            ("bullet point milk bullet point eggs", "Milk, eggs."),
+            ("bullet point milk bullet point eggs", "- milk eggs"),
+            (
+                "bullet point milk and tea bullet point eggs",
+                "- milk\n- and tea eggs",
+            ),
+            ("bullet point milk bullet point eggs", "- eggs\n- milk"),
+        ] {
+            assert!(
+                dictation_guard(spoken, result).is_err(),
+                "{spoken} -> {result}"
+            );
+        }
     }
 
     #[test]
