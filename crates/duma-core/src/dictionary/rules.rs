@@ -98,8 +98,9 @@ fn prose(before: &str, after: &str) -> bool {
     // Accept a list marker or a spaced dash following words, never a
     // hyphenated identifier, a numeric operand or a lone variable.
     static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:[-*]|[\pL \t]*\pL\p{Ll}[ \t]+-)$").expect("prose separator")
+        Regex::new(r"^(?:[-*]|[\pL \t]*\pL{2}[ \t]+-)$").expect("prose separator")
     });
+    let emphasis = before.ends_with('*') && after.starts_with('*');
     let (before, after) = [("(", ")"), ("**", "**"), ("*", "*")]
         .into_iter()
         .find_map(|(open, close)| Some((before.strip_suffix(open)?, after.strip_prefix(close)?)))
@@ -113,6 +114,22 @@ fn prose(before: &str, after: &str) -> bool {
         return false;
     }
     let left = before.trim_end_matches([' ', '\t']);
+    // A balanced pair of stars can still be multiplication or exponentiation.
+    // Keep a pair of numeric or single-variable operands literal, even with spaces.
+    let operand = |s: &str| {
+        let s = s.trim_end_matches([',', ';', ':', '.', '!', '?']);
+        s.parse::<f64>().is_ok() || (s.chars().count() == 1 && s.starts_with(char::is_alphabetic))
+    };
+    if emphasis
+        && left.rsplit([' ', '\t', '\n']).next().is_some_and(operand)
+        && after
+            .trim_start_matches([' ', '\t'])
+            .split([' ', '\t', '\n'])
+            .next()
+            .is_some_and(operand)
+    {
+        return false;
+    }
     if !left.ends_with(op) {
         return true;
     }

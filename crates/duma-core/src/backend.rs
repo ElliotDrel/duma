@@ -758,17 +758,25 @@ fn recovered_text(
     match source["run"]["action"].as_str() {
         Some("dictate") => {
             let spoken = input(&evidence["transcript"]["text"])?;
-            if !exact && crate::text::dictation_guard(&spoken, &text).is_err() {
-                text = dictionary.cleanup(&spoken);
+            if !exact {
+                if !dictionary.preserves(&spoken, &text)
+                    || crate::text::dictation_guard(&spoken, &text).is_err()
+                {
+                    text = dictionary.cleanup(&spoken);
+                }
+                text = dictionary.apply(&text).0;
             }
             Ok((text, Some(spoken)))
         }
         Some("spell_check") => {
             if !exact {
                 let original = input(&evidence["spell_input"])?;
-                if crate::text::spell_guard(&original, &text).is_err() {
+                if !dictionary.preserves(&original, &text)
+                    || crate::text::spell_guard(&original, &text).is_err()
+                {
                     text = original;
                 }
+                text = dictionary.apply(&text).0;
             }
             Ok((text, None))
         }
