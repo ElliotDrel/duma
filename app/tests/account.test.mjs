@@ -1,0 +1,26 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { emit } from "@tauri-apps/api/event";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { api, currentEpoch, startSession } from "../src/api.ts";
+
+test("switching accounts unmounts the view and rejects late playback and queued edits", async () => {
+  const actions = [];
+  globalThis.window = { crypto, location: { reload: () => actions.push("reload") } };
+  const playback = Promise.withResolvers();
+  mockIPC((command, args) => {
+    if (command === "status") return { epoch: "session-a" };
+    assert.equal(args.epoch, "session-a");
+    actions.push(command);
+    if (command === "recording_audio") return playback.promise;
+  }, { shouldMockEvents: true });
+
+  await startSession(() => () => actions.push("unmount"));
+  const audio = api.audio("run-a");
+  await emit("duma://account-changed");
+  playback.resolve(new ArrayBuffer(4));
+  await assert.rejects(audio, /Account changed/);
+  await assert.rejects(api.feedback("run-a", { helpful: true, note: "private" }), /Account changed/);
+  assert.equal(currentEpoch(), "");
+  assert.deepEqual(actions, ["recording_audio", "unmount", "reload"]);
+});

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Main window and overlay",
   "windows": ["main", "overlay"],
-  "permissions": ["core:default", "opener:default"]
+  "permissions": ["core:default"]
 }

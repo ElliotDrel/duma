@@ -1,7 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { api, type Rating } from "./api";
+import { api, currentEpoch, invoke, type Rating } from "./api";
 import { keyboard } from "./keyboard";
 import "./feedback.css";
 
@@ -23,8 +22,8 @@ const orphans = new Map<string, Rating>();
 // One listener for the whole History list. A save in the other window can
 // update a displayed rating, but must never replace a note being written.
 const receive = new Map<string, (feedback: Rating) => void>();
-void listen<{ id: string; feedback: Rating }>("duma://feedback-saved", ({ payload }) => {
-  receive.get(payload.id)?.(payload.feedback);
+void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-saved", ({ payload }) => {
+  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback);
 });
 
 type Props = {

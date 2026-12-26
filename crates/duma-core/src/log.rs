@@ -16,13 +16,14 @@ use crate::paths::Channel;
 pub const SCHEMA_VERSION: u32 = 4;
 
 enum WriteRequest {
-    Line(Value),
+    Line(PathBuf, Value),
     Flush(Sender<()>),
 }
 
 #[derive(Clone, Debug)]
 pub struct EventLog {
     tx: Sender<WriteRequest>,
+    dir: PathBuf,
 }
 
 pub fn now_rfc3339() -> String {
@@ -43,7 +44,7 @@ impl EventLog {
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
-                        WriteRequest::Line(line) => {
+                        WriteRequest::Line(dir, line) => {
                             let date = line["ts"]
                                 .as_str()
                                 .and_then(|t| t.get(..10))
@@ -62,9 +63,17 @@ impl EventLog {
                     }
                 }
             })?;
-        let log = Self { tx };
+        let log = Self { tx, dir };
         log.event("log_opened", json!({ "channel_name": channel }));
         Ok(log)
+    }
+
+    #[must_use]
+    pub(crate) fn scoped(&self, dir: PathBuf) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            dir,
+        }
     }
 
     /// The worker acknowledges after all earlier write attempts, including failed ones.
@@ -88,7 +97,9 @@ impl EventLog {
         } else if !data.is_null() {
             line.insert("data".into(), data);
         }
-        let _ = self.tx.send(WriteRequest::Line(Value::Object(line)));
+        let _ = self
+            .tx
+            .send(WriteRequest::Line(self.dir.clone(), Value::Object(line)));
     }
 }
 

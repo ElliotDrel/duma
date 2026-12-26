@@ -1,5 +1,5 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs.
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as nativeInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type InputDevice = { id: string; name: string; is_default: boolean };
@@ -34,6 +34,7 @@ export type Settings = {
 };
 
 export type Status = {
+  epoch: string;
   signed_in: boolean;
   email: string | null;
   settings_warning: string | null;
@@ -55,14 +56,47 @@ export type UiEvent =
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
+// A webview never adopts a new login. Tear down React (including playback),
+// then discard its JS heap, queued callbacks and unsaved editor state.
+let epoch = "";
+export function currentEpoch() { return epoch; }
+
+export async function startSession(mount: () => () => void) {
+  let unmount: (() => void) | undefined;
+  let closed = false;
+  const reset = () => {
+    if (closed) return;
+    closed = true;
+    epoch = "";
+    unmount?.();
+    window.location.reload();
+  };
+  await listen("duma://account-changed", reset);
+  const initial = await nativeInvoke<Status>("status");
+  if (closed) return;
+  epoch = initial.epoch;
+  unmount = mount();
+}
+
+export async function invoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  const initial = epoch;
+  if (!initial) throw new Error("Account changed");
+  const result = await nativeInvoke<T>(command, { ...args, epoch: initial });
+  if (epoch !== initial) throw new Error("Account changed");
+  return result;
+}
+
 export const api = {
+  revealFolder: (logs: boolean) => invoke<void>("reveal_folder", { logs }),
   recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
   setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),
   attach: async (id: string, file: File): Promise<Attachment> => {
     const name = file.name || "Screenshot.png";
-    const attachment = await invoke<string>("attach_feedback", await file.arrayBuffer(), {
-      headers: { "x-run-id": id, "x-file-name": encodeURIComponent(name) },
+    const initial = epoch;
+    const attachment = await nativeInvoke<string>("attach_feedback", await file.arrayBuffer(), {
+      headers: { "x-epoch": initial, "x-run-id": id, "x-file-name": encodeURIComponent(name) },
     });
+    if (epoch !== initial) throw new Error("Account changed");
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
@@ -73,7 +107,14 @@ export const api = {
   copy: (id: string, side: "original" | "final", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
-  status: () => invoke<Status>("status"),
+  status: async () => {
+    const status = await invoke<Status>("status");
+    if (status.epoch !== epoch) {
+      window.location.reload();
+      throw new Error("Account changed");
+    }
+    return status;
+  },
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   signIn: () => invoke<void>("sign_in"),
