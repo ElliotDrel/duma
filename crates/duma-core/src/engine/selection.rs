@@ -29,7 +29,11 @@ pub(super) struct Capture {
     pub source: Result<String>,
 }
 
-pub(super) fn read(desktop: &impl Ports, settings: &Settings) -> Capture {
+pub(super) fn read(
+    desktop: &impl Ports,
+    settings: &Settings,
+    steps: &mut duma_platform::ClipboardTimings,
+) -> Capture {
     let started = Instant::now();
     let focus = capture(desktop, settings);
     let focused = Instant::now();
@@ -81,7 +85,7 @@ pub(super) fn read(desktop: &impl Ports, settings: &Settings) -> Capture {
             ("copy_prohibited", Err(anyhow!(unreadable)))
         } else {
             method = "clipboard";
-            match desktop.copy_selection(&focus, &mut copy) {
+            match desktop.copy_selection(&focus, &mut copy, steps) {
                 Ok(Some(s)) if !s.trim().is_empty() => ("selected", Ok(s)),
                 Ok(_) if state.selected_text.is_some() => ("whitespace", Err(anyhow!(empty))),
                 Ok(_) => ("copy_empty", Err(anyhow!(unreadable))),

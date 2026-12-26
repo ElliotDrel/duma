@@ -30,8 +30,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 pub use insert::{
-    ClipboardAfter, CopyTrace, InsertReport, PasteOutcome, capture_selection_via_clipboard,
-    insert_text, replace_selection,
+    ClipboardAfter, ClipboardTimings, CopyTrace, InsertReport, PasteOutcome,
+    capture_selection_via_clipboard, insert_text, replace_selection,
 };
 use native::ClipboardSnapshot;
 #[cfg(any(windows, target_os = "macos"))]

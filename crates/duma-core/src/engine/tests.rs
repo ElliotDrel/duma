@@ -271,14 +271,25 @@ impl Ports for Fake {
     fn preserves_format(&self, _: &mut Focus, _: &str, _: &str) -> bool {
         self.world().change != TargetChange::NeedsPlain
     }
-    fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport> {
+    fn replace(
+        &self,
+        text: &str,
+        original: &Focus,
+        source: &str,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<InsertReport> {
         let mut current = self.focus();
         self.read(&mut current);
         if let Some(reason) = original.replacement_block(&current, source) {
             anyhow::bail!(reason);
         }
         anyhow::ensure!(self.world().selection == source, "wrong_source");
-        self.paste(text, original, duma_platform::ClipboardAfter::Restore)
+        self.paste(
+            text,
+            original,
+            duma_platform::ClipboardAfter::Restore,
+            steps,
+        )
     }
     fn focus(&self) -> Focus {
         let w = self.world();
@@ -329,6 +340,7 @@ impl Ports for Fake {
         &self,
         target: &Focus,
         trace: &mut duma_platform::CopyTrace,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<Option<String>> {
         assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
         let held = self.world().held_copy.take();
@@ -339,6 +351,7 @@ impl Ports for Fake {
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
         w.copies += 1;
+        steps.insert("copy_wait_ms", 9);
         trace.restored = true;
         Ok(Some(w.selection.clone()))
     }
@@ -358,9 +371,11 @@ impl Ports for Fake {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
+            steps.insert("backup_ms", 7);
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
         }
         let app = w.app.clone();
@@ -375,6 +390,11 @@ impl Ports for Fake {
         w.before.push_str(text);
         w.selection.clear();
         Ok(InsertReport {
+            observation: if w.unverified {
+                "other_change"
+            } else {
+                "exact_replacement"
+            },
             paste_outcome: if w.unverified {
                 PasteOutcome::Unverified
             } else {
@@ -737,6 +757,7 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
+    assert_eq!(rig.runs()[0]["evidence"]["copy_timings"]["copy_wait_ms"], 9);
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
@@ -1033,6 +1054,7 @@ fn k4_readable_field_supplies_polish_context_and_smart_spacing() {
     rig.dictate();
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["context"]["before_cursor"], "Intro");
+    assert!(!rig.runs()[0].to_string().contains("Intro"));
     assert_eq!(w.requests[0]["mode"], "dictate");
     assert_eq!(w.requests[0]["run_id"], rig.runs()[0]["run_id"]);
     assert_eq!(w.pastes[0].1, " Hello, world!");
@@ -1219,6 +1241,12 @@ fn backup_failure_explains_why_nothing_was_pasted() {
         matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so Duma left it untouched")
     );
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    let run = &rig.runs()[0];
+    assert_eq!(
+        run["evidence"]["failed_paste_timings"],
+        json!({"backup_ms": 7})
+    );
+    assert!(run["timings"].get("press_to_paste_ms").is_none());
 }
 
 #[test]
@@ -2105,6 +2133,7 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         let report = &rig.runs()[0]["run"]["outcome"]["delivery"];
         assert_eq!(report["paste_outcome"], expected);
         let run = &rig.runs()[0];
+        assert!(run["evidence"].get("field_context").is_none());
         let times = &run["timings"];
         let started = times["paste_started"].as_u64().unwrap();
         let released = times["key_released"].as_u64().unwrap();
@@ -2121,6 +2150,8 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
             "job_started",
             "socket_started",
             "prepared",
+            "delivery_queued",
+            "delivery_lock_started",
             "delivery_started",
             "http_started",
         ] {
@@ -2724,9 +2755,25 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
     fake.world().selection = "test".into();
     let mut original = fake.focus();
     fake.read(&mut original);
-    assert!(fake.replace("edit", &original, "typo").is_err());
+    assert!(
+        fake.replace(
+            "edit",
+            &original,
+            "typo",
+            &mut duma_platform::ClipboardTimings::new()
+        )
+        .is_err()
+    );
     fake.world().before.push('x');
-    assert!(fake.replace("edit", &original, "test").is_err());
+    assert!(
+        fake.replace(
+            "edit",
+            &original,
+            "test",
+            &mut duma_platform::ClipboardTimings::new()
+        )
+        .is_err()
+    );
     assert_eq!(fake.world().pastes.len(), 0);
 }
 
