@@ -53,6 +53,7 @@ struct World {
     refresh_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     cleared: Option<mpsc::Sender<()>>,
     token_error: Option<Error>,
+    secret_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
     newest: Option<Result<Value, Error>>,
@@ -141,7 +142,14 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        let reply = self.wait_for_model(path).await?;
+        // A concurrent request may refresh access before this reply arrives.
+        if !path.starts_with("/auth/v1/token?") {
+            assert_eq!(
+                bearer.unwrap(),
+                format!("fake-access-{}", self.world().refreshes)
+            );
+        }
+        let reply = self.wait_for_server(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             self.wait_for_refresh().await;
         }
@@ -170,7 +178,6 @@ impl Backend for Fake {
                 "expires_in":w.first_access_ttl.take().unwrap_or(3600),"user":{"id":w.owner,"email":"duma@example.com"}}),
             );
         }
-        assert_eq!(bearer.unwrap(), format!("fake-access-{}", w.refreshes));
         match path {
             "/functions/v1/token" => {
                 assert!(body.is_none());
@@ -1485,6 +1492,81 @@ fn rejected_refresh_clears_session() {
 }
 
 #[test]
+fn pending_speech_token_never_blocks_spell_check_or_recovery() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.secret_wait = Some((started, wait));
+        w.selection = "helo world".into();
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "new text", "New text.")));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "New text.");
+    assert_eq!(rig.fake.world().secrets, 0);
+    resume.send(()).unwrap();
+    rig.assert_pasted(&rig.dictate(), " Hello, world!");
+    assert_eq!(rig.runs().len(), 3);
+    let w = rig.fake.world();
+    assert_eq!((w.refreshes, w.secrets, w.requests.len()), (1, 1, 2));
+}
+
+#[test]
+fn access_rotation_preserves_a_pending_speech_request_for_the_same_owner() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.first_access_ttl = Some(-1);
+        w.secret_wait = Some((started, wait));
+        w.selection = "helo world".into();
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    assert_eq!(rig.fake.world().refreshes, 2);
+    resume.send(()).unwrap();
+    rig.assert_pasted(&rig.dictate(), " Hello, world!");
+    assert_eq!(rig.runs().len(), 2);
+    assert_eq!(rig.fake.world().secrets, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_discards_a_late_speech_token() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let backend = Fake::default();
+    backend.world().secret_wait = Some((started, wait));
+    backend.world().owner = A;
+    backend.world().keychain = Some(stored(A, "test-session"));
+    let session = backend::Session::new(backend.load().unwrap());
+    let fetch = tokio::spawn({
+        let session = Arc::clone(&session);
+        let backend = backend.clone();
+        async move { session.secret(&backend).await }
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    session.revoke();
+    tokio::time::timeout(Duration::from_secs(3), session.sign_out(&backend))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), fetch)
+        .await
+        .expect("revocation must cancel the pending request")
+        .unwrap();
+    assert_eq!(result, Err(Error::SignedOut));
+    assert!(resume.send(()).is_err(), "late speech reply still accepted");
+    assert_eq!(backend.world().secrets, 0);
+    assert!(matches!(
+        session.secret(&backend).await,
+        Err(Error::SignedOut)
+    ));
+    assert!(backend.world().keychain.is_none());
+}
+
+#[test]
 fn secret_prefetched_once_and_replaced_near_expiry() {
     for (ttl, expected) in [(600, 1), (60, 2)] {
         let (tx, rx) = mpsc::channel();
@@ -2279,7 +2361,14 @@ enum Block {
     Model,
 }
 impl Fake {
-    async fn wait_for_model(&self, path: &str) -> Result<Option<String>, Error> {
+    async fn wait_for_server(&self, path: &str) -> Result<Option<String>, Error> {
+        if path == "/functions/v1/token" {
+            let wait = self.world().secret_wait.take();
+            if let Some((started, resume)) = wait {
+                started.send(()).unwrap();
+                resume.await.map_err(|_| Error::SignedOut)?;
+            }
+        }
         if path != "/functions/v1/polish" {
             return Ok(None);
         }

@@ -687,6 +687,43 @@ fn identical_text_at_the_same_offset_in_another_verified_field_is_a_new_check() 
     assert_eq!(rig.runs().len(), 2);
 }
 
+#[test]
+#[ignore = "matched cold and warm timings with injected latency, run with --ignored --nocapture"]
+fn speech_prefetch_timing() {
+    for _ in 0..3 {
+        let (tx, rx) = mpsc::channel();
+        let (release, wait) = oneshot::channel();
+        let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+            w.secret_wait = Some((tx, wait));
+            w.selection = "helo world".into();
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let resume = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(450));
+            release.send(()).unwrap();
+        });
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        resume.join().unwrap();
+        rig.fake.world().selection = "helo world".into();
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        let rows = rig.runs();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let t = &row["timings"];
+            assert!(t["press_to_observed_ms"].is_number());
+            println!(
+                "access sent={} obs={} clipboard={} waited={}",
+                t["press_to_paste_ms"],
+                t["press_to_observed_ms"],
+                t["paste_finished"],
+                t["http_started"].as_u64().unwrap() - t["access_started"].as_u64().unwrap()
+            );
+        }
+    }
+}
+
 // Reproduce the deadline comparison without a service, real audio or a desktop.
 #[test]
 #[ignore = "injected response delays, run with --ignored --nocapture"]

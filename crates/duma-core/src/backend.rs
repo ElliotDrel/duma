@@ -314,6 +314,19 @@ struct Cache {
     secret: Option<Token>,
 }
 
+impl Cache {
+    // A late 401 must not discard credentials refreshed by a concurrent request.
+    fn invalidate(&mut self, access: &str) {
+        if self
+            .access
+            .as_ref()
+            .is_some_and(|token| token.value == access)
+        {
+            self.access = None;
+        }
+    }
+}
+
 #[derive(serde::Serialize, Deserialize)]
 struct Stored {
     owner: uuid::Uuid,
@@ -331,6 +344,7 @@ pub(crate) struct Session {
     // Status must stay responsive while a token request is in flight.
     account: watch::Sender<Account>,
     cache: Mutex<Cache>,
+    realtime: Mutex<()>,
 }
 impl Session {
     pub(crate) fn new(refresh: Option<String>) -> Arc<Self> {
@@ -355,6 +369,7 @@ impl Session {
                 revoked: false,
                 email: None,
             }),
+            realtime: Mutex::new(()),
             cache: Mutex::new(Cache {
                 refresh,
                 ..Cache::default()
@@ -525,6 +540,12 @@ impl Session {
         let session = Arc::clone(self);
         let backend = backend.clone();
         tokio::spawn(async move {
+            // Only another microphone needs the pending realtime token.
+            // Spell check and recovery can use access as soon as it is valid.
+            let _realtime = match kind {
+                Credential::Realtime => Some(session.realtime.lock().await),
+                Credential::Access => None,
+            };
             let mut cache = session.cache.lock().await;
             if session.account().revoked {
                 return Err(Error::SignedOut);
@@ -539,14 +560,21 @@ impl Session {
             if kind == Credential::Access {
                 return Ok(access);
             }
+            drop(cache);
             let response = tokio::select! {
                 biased;
                 () = session.revoked() => return Err(Error::SignedOut),
                 result = backend.send(TOKEN, Some(&access), None) => result,
+            };
+            let mut cache = session.cache.lock().await;
+            // Refresh can rotate access while this request is in flight. The
+            // session is bound to one owner and revoked on an account switch.
+            if session.account().revoked || cache.refresh.is_none() {
+                return Err(Error::SignedOut);
             }
-            .inspect_err(|error| {
+            let response = response.inspect_err(|error| {
                 if *error == Error::Unauthorized {
-                    cache.access = None;
+                    cache.invalidate(&access);
                 }
             })?;
             let secret: Token = serde_json::from_value(response).map_err(|_| Error::Other)?;
@@ -581,7 +609,7 @@ impl Session {
             result = backend.send(path, Some(&access), body) => result,
         };
         if matches!(result, Err(Error::Unauthorized)) {
-            self.cache.lock().await.access = None;
+            self.cache.lock().await.invalidate(&access);
         }
         result
     }
