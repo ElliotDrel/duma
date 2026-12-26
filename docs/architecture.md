@@ -1,17 +1,19 @@
 # Duma v1 architecture
 
+[Product vision](vision.md) · [Open decisions](discussion.md)
+
 > **Desktop client implemented.** The hosted Supabase project exists and its public URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs). The hosted `runs` table and both functions are deployed. [Google OAuth and the server secret](../supabase/README.md) are configured for the private trial.
 
-Decided with Elliot on 2026-11-20. KISS: the fewest moving parts that make the core work well. Anything not listed here is a [future issue](https://github.com/ElliotDrel/duma/issues?q=label%3Afuture), not v1.
+This describes the private Mac milestone and shared desktop code as of December 21, 2026. The November design has evolved. Future scope remains open.
 
 ## Core features
 
-1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](../README.md#first-run). Duma records, transcribes, polishes and pastes at the current cursor.
+1. **Dictate** by holding the shortcut or using [hands-free mode on Mac](guide.md#first-run). Duma records, transcribes, polishes and pastes at the current cursor.
 2. **Spell check:** select text, press the hotkey. Duma replaces the selection with the corrected text (Universal Spell Check behavior).
 3. **Solve math selection** fills equations locally without spell check or a network request.
 4. **Paste last** recovers the latest result. A saved result may never have been pasted, including when cancellation happens after the server receives the request.
 
-Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit watch.
+The current build has no personal dictionary, threads, voice edits, presets, undo or post-paste edit tracking.
 
 ## Moving parts
 
@@ -39,9 +41,9 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 
 **Math mode.** The standalone shortcut shares selection capture and delivery with spell check and skips sign-in and polish. Two independent opt-in preferences add `context.math_mode` to the corresponding polish request. The model preserves unfinished equations and formats spoken math. The desktop solves after cleanup and, for dictation, cursor spacing. Local History keeps the final text. The cloud stores the model output before solving. On another device Paste last can therefore return an unfilled equation. Standalone solves have no cloud run.
 
-**Paste last.** After a blocked or unverified paste, Duma prioritizes the local result for recovery without waiting for the network. Otherwise Duma requests the newest non-null output and its UUID v7. It strips wrapper tags, reapplies the dictation guard against the saved transcript and uses the checked result if there’s no local result since launch or the ID is newer than the last dictation or spell check started here, whatever its outcome. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
+**Paste last.** After a blocked or unverified paste, Duma prioritizes the local result for recovery without waiting for the network. Otherwise Duma requests the newest non-null output and its UUID v7. That run wins if there is no local result in memory or its ID exceeds the last ID tracked locally. Duma advances that ID when it accepts a cloud result or reaches the finish step for dictation, spell check or math, even on failure. An action still being prepared has no effect on this comparison. Duma uses the matching nonempty result from the 100 most recent local History entries to preserve solved math and cursor spacing. If there is no match in that window, it strips wrapper tags from the cloud output and reapplies the dictation guard against the saved transcript. Otherwise, including when the lookup fails or returns nothing, Duma uses the exact local result in memory. Changing accounts clears both the result and the run ID.
 
-**Paste last raw dictation** uses the last transcript in memory, skipping spell checks. After restart it looks up the latest completed dictation for the signed-in account. A matching local history entry preserves exact whitespace. Changing accounts clears both caches. Both shortcuts leave the pasted text on the clipboard.
+**Paste last raw dictation** uses the last transcript in memory, skipping spell checks. After restart it looks up the latest completed dictation for the signed-in account. A matching result in the same 100-entry window can preserve the original transcript’s exact whitespace. Changing accounts clears both caches. Both shortcuts leave the pasted text on the clipboard.
 
 **Remove AI Polish** stores only the run ID in the local `history.sqlite3` database. **Add AI Polish** removes that preference. History and Paste last use the saved choice. Neither action edits run logs, syncs preferences or calls the model.
 
@@ -50,7 +52,7 @@ Nothing else in v1: no dictionary, threads, voice edits, presets, undo, or edit 
 - **Run ID.** At key-down Duma creates a UUID v7. It identifies the local run log entry, the optional audio file and the request to `polish`.
 - **Cloud (`runs` table, per run):** run id, user, mode (`dictate` / `spellcheck`), transcript or input text, polished text, app name, model, stage timings, error, created at. Row-level security: users read only their own runs.
 - **Local files.** Settings, optional `audio/{run_id}.wav` files and the JSONL event log live in the app data folder. Logs can contain transcripts, spell-check and math selections, output and field context. Excluded apps contribute no field text or window title. Duma streams audio to OpenAI for live transcription and when you choose **Retry from audio**.
-- **History.** Compare the saved transcript or exact spell-check selection with the prepared result. Keep blocked results available for copying and mark the original attempt as **Not pasted**. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste. Failed dictations and failed spell checks with valid captured input remain visible. A retry uses either the original WAV or the raw transcript for polish alone. It stores a new run with the previous run ID in `evidence.source_run_id` and the WAV ID in `run.audio.reused` when available. It reads no current field and never inserts text.
+- **History.** Compare the saved transcript or exact spell-check selection with the prepared result. Except in password fields, keep blocked results available for copying and mark the original attempt as **Not pasted**. For older checks missing their selection, read the signed-in user’s input by matching run ID. Never infer a selection from nearby field text. Unchanged checks have no paste. Failed dictations and failed spell checks with valid captured input remain visible. A retry uses either the original WAV or the raw transcript for polish alone. It stores a new run with the previous run ID in `evidence.source_run_id` and the WAV ID in `run.audio.reused` when available. It reads no current field and never inserts text.
 - **Feedback.** Save a rating immediately on click. Sync the temporary file, rename it and sync its directory before reporting success on Mac. Store the latest rating and optional note in `feedback/{run_id}.json` beside the local logs. The pill and History share a feedback editor. Save notes on Done, on leaving and every 15 seconds while dirty. Attachments live in `feedback/{run_id}/{attachment_id}/`. Duma does not upload feedback or use it to update the model automatically.
 - **Credentials.** The OpenAI API key stays on the backend. Duma keeps session credentials out of Settings and logs.
 
@@ -64,7 +66,7 @@ Start with the local `logs/duma-YYYY-MM-DD.jsonl` file near the reported time. M
 
 ## Paying for users' AI
 
-Enable [hard limit enforcement](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform) on the OpenAI project before broadening access. Alerts alone do not stop requests, and enforcement can lag. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
+Elliot reports a shared provider hard limit and accepts that one user could exhaust the allowance. Keep that limit in place. Verify enforcement in the release review before expanding access. This audit did not check live provider settings. See [shared AI costs](vision.md#shared-ai-costs) for the product decision. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
 
 ## Speed
 
@@ -74,7 +76,7 @@ Use `timings` for monotonic offsets, `evidence.transcript` for socket events rel
 
 ## Non-negotiables
 
-- Paste at the current cursor or selection. Never target a known password field.
+- Never target a known password field. The current build pastes at the current cursor or selection. The [approved insertion rules](vision.md#insertion-rules) restrict replacements to the original target.
 - Restore the clipboard after automatic pastes unless the user has copied something newer.
 - No OpenAI API key on the computer or in the repo. The only credential the app stores is the refresh token in the OS credential store. No secret in any log.
 - Confirm the actual inserted text in the target app. A field change alone cannot prove correct delivery.
