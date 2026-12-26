@@ -22,9 +22,14 @@ def execute(bundle, today, weeks, adapter, *, audio=None, repeats=1, force=False
         clip = (audio or {}).get(case["id"])
         if not clip or hashlib.sha256(clip).hexdigest() != case["request"].get("audio_sha256"):
             raise ValueError("missing or changed WAV")
-        with wave.open(io.BytesIO(clip)) as source:
-            if not source.getnframes():
-                raise ValueError("empty WAV")
+        try:
+            with wave.open(io.BytesIO(clip)) as source:
+                frames = source.getnframes()
+                size = frames * source.getnchannels() * source.getsampwidth()
+                if not size or len(source.readframes(frames)) != size:
+                    raise ValueError("empty or truncated WAV")
+        except (wave.Error, EOFError) as exc:
+            raise ValueError("invalid WAV") from exc
         clips[case["id"]] = clip
     for job in work:
         case = cases[job["id"]]

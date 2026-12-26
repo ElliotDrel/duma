@@ -35,6 +35,11 @@ class ExecutionTest(unittest.TestCase):
         for audio in ({}, {"list-audio": b"wrong"}):
             with self.assertRaisesRegex(ValueError, "WAV"):
                 execute(data, day, 2, model, audio=audio)
+        request = data["cases"][0]["request"]
+        request["audio_sha256"] = hashlib.sha256(clip[:-2]).hexdigest()
+        with self.assertRaisesRegex(ValueError, "truncated WAV"):
+            execute(data, day, 2, model, audio={"list-audio": clip[:-2]})
+        request["audio_sha256"] = hashlib.sha256(clip).hexdigest()
         self.assertEqual(calls, [])
         fixed = execute(data, day, 2, model, audio={"list-audio": clip})
         self.assertEqual(len(calls), 6)
@@ -48,6 +53,13 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(compare(tuned, day, 2)["tasks"][1]["usd_per_success"], .0001)
         self.assertEqual(data["saved"], [])
 
+    def test_blind_review_requires_one_delivery_per_linked_task(self):
+        for index in (2, 8):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "one delivered"):
+                data = sample()
+                data["cases"][index]["task"] = "other" if index == 2 else "chat-list"
+                compare(data, date(2026, 12, 25), 2, blind=True)
+
     def test_task_cost_includes_failed_attempts_and_requires_complete_observations(self):
         day = date(2026, 12, 25)
         data = sample()
@@ -55,7 +67,11 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(tasks[0]["successes"], 1)
         self.assertEqual(tasks[1]["successes"], 0)
         self.assertIsNone(tasks[1]["usd_per_success"])
-        self.assertGreater(tasks[1]["usd"], 0)
+        self.assertAlmostEqual(tasks[1]["usd"], .00058)
         self.assertAlmostEqual(tasks[0]["usd_per_success"], .00058)
+        data["saved"][0]["text"] = None
+        missing = compare(data, day, 2)["tasks"][0]
+        self.assertEqual(missing["missing"], 1)
+        self.assertIsNone(missing["usd_per_success"])
         data["saved"].pop(0)
         self.assertIsNone(compare(data, day, 2)["tasks"][0]["usd_per_success"])

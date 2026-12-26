@@ -86,7 +86,7 @@ def task_cost(tasks, rates):
         if len(delivered) != 1:
             raise ValueError("each linked task needs exactly one delivered result")
         dollars += sum(cost(row["usage"], rates) for _, row, _ in stages if row is not None)
-        if any(row is None for _, row, _ in stages):
+        if any(result == "missing" for _, _, result in stages):
             missing += 1
         elif delivered == ["pass"]:
             successes += 1
@@ -192,6 +192,7 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
                               regression=scores[0] == "pass" and scores[1] in ("meaning", "format", "fail")))
             if reveal:
                 pairs[-1]["outputs"] = texts
+    task_metrics = [task_cost(rows, rate) for rows, rate in zip(tasks, data["rates"], strict=True)]
     if blind:
         return reviews
     groups = {}
@@ -202,7 +203,7 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
                 removed=sorted(prior.keys() - {c["id"] for c in cases}),
                 comparison=data["pass"], models=models, pairs=pairs, **groups,
                 rates=data["rates"],
-                tasks=[task_cost(rows, rate) for rows, rate in zip(tasks, data["rates"], strict=True)],
+                tasks=task_metrics,
                 metrics={stage: [metrics(rows, rate) for rows, rate in
                                  zip(by_model, data["rates"], strict=True)]
                          for stage, by_model in results.items()},
