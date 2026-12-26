@@ -284,7 +284,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     {
         // A spell check is only listed once it has a selection worth showing.
         ("failed", "")
-    } else if action == "dictate" && result["status"] == "cancelled" {
+    } else if result["status"] == "cancelled" {
         ("cancelled", "")
     } else if action == "dictate" && result["status"] == "interrupted" {
         ("interrupted", "")
@@ -385,7 +385,9 @@ fn read(paths: &Paths, limit: usize, wanted: Option<Uuid>) -> io::Result<Vec<His
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
             if let Some(mut item) = history_item(paths, line)
-                && wanted.is_none_or(|id| id == item.id)
+                // Cancelled selections are private, but lookup by run ID must
+                // still block a late cloud result from becoming Paste last.
+                && wanted.map_or(item.action == "dictate" || item.outcome != "cancelled", |id| id == item.id)
             {
                 item.raw = item.action == "dictate" && raw.contains(&item.id.to_string());
                 history.push(item);
