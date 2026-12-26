@@ -552,7 +552,7 @@ mod tests {
         let items = recent(&paths).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].outcome, "cancelled");
-        assert!(items[0].text.is_empty());
+        assert_eq!(items[0].text, "");
         let items = &items[1..];
         assert_eq!(items[0].action, "dictate");
         assert_eq!(items[0].original.as_deref(), Some("hello"));

@@ -1067,6 +1067,11 @@ impl State {
             // A newer job drops the previous sender. Only an explicit stop cancels.
             Ok(_) = cancel.wait_for(|r| *r == Recording::Stopped(None)) => None,
         };
+        // Queue reset polls the recorder once before dropping pending deliveries.
+        // Close its writer and log under the old owner before another login.
+        if job.stop_if_revoked(action) {
+            return UiEvent::Idle;
+        }
         job.mark("prepared");
         if let Some(wait) = prior {
             let _ = wait.await;

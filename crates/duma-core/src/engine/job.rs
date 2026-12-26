@@ -181,6 +181,35 @@ impl<P: Ports> Job<P> {
         (self.snapshot.ui)(UiEvent::Working { label });
     }
 
+    fn finish_capture(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            self.mark("audio_save_started");
+            self.audio = match capture.finish() {
+                Ok(Some(path)) => Audio::Saved(path),
+                Ok(None) => Audio::Skipped,
+                Err(error) => {
+                    let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
+                    if recording::marker(&self.snapshot.paths, self.id).is_file()
+                        && let Ok(ms) = recording::repair(&path)
+                    {
+                        self.evidence.insert("partial_audio_ms".into(), json!(ms));
+                    }
+                    Audio::Failed(error.to_string())
+                }
+            };
+            self.mark("audio_save_done");
+        }
+    }
+
+    pub(super) fn stop_if_revoked(&mut self, action: Action) -> bool {
+        if self.current() {
+            return false;
+        }
+        self.finish_capture();
+        self.log(action, &Outcome::Cancelled);
+        true
+    }
+
     /// Delivers and logs the run, and returns what the UI should show once the engine is idle.
     pub(super) fn finish(
         mut self,
@@ -188,8 +217,7 @@ impl<P: Ports> Job<P> {
         result: Option<Result<Ready>>,
         last: &mut Last,
     ) -> UiEvent {
-        if !self.current() {
-            self.log(action, &Outcome::Cancelled);
+        if self.stop_if_revoked(action) {
             return UiEvent::Idle;
         }
         self.mark("delivery_started");
@@ -249,23 +277,7 @@ impl<P: Ports> Job<P> {
                 error: error.to_string(),
             }
         });
-        if let Some(capture) = self.capture.take() {
-            self.mark("audio_save_started");
-            self.audio = match capture.finish() {
-                Ok(Some(path)) => Audio::Saved(path),
-                Ok(None) => Audio::Skipped,
-                Err(error) => {
-                    let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
-                    if recording::marker(&self.snapshot.paths, self.id).is_file()
-                        && let Ok(ms) = recording::repair(&path)
-                    {
-                        self.evidence.insert("partial_audio_ms".into(), json!(ms));
-                    }
-                    Audio::Failed(error.to_string())
-                }
-            };
-            self.mark("audio_save_done");
-        }
+        self.finish_capture();
         self.log(action, &outcome);
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) if action == Action::SolveMath => {
@@ -350,6 +362,8 @@ impl<P: Ports> Job<P> {
             Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
                 let mut text = run.text;
                 // The server saves polish before local math and cursor spacing.
+                // The just-cancelled run may still be queued on the log writer.
+                self.snapshot.log.flush().recv()?;
                 let local = history::find(&self.snapshot.paths, run.id)?;
                 if local.as_ref().is_some_and(|item| {
                     matches!(
@@ -511,8 +525,18 @@ impl<P: Ports> Job<P> {
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
-        let focus =
-            tokio::task::spawn_blocking(move || (capture(&desktop, &settings), Instant::now()));
+        // Buffer audio off the microphone thread until key-down focus confirms
+        // that saving is permitted, independently of the slower field read.
+        let (allow, permission) = std::sync::mpsc::channel();
+        let focus = tokio::task::spawn_blocking(move || {
+            let mut focus = desktop.focus();
+            let permitted = !redact_if_excluded(&mut focus, &settings) && !focus.info.is_secure;
+            let _ = allow.send(permitted);
+            if permitted {
+                desktop.read(&mut focus);
+            }
+            (focus, Instant::now())
+        });
         let (tx, rx) = mpsc::unbounded_channel();
         let mut chunks = Chunks::live(tx);
         if self.snapshot.settings.capture.save_audio {
@@ -521,6 +545,7 @@ impl<P: Ports> Job<P> {
                 self.id,
                 self.started_at.clone(),
                 std::sync::Arc::clone(&self.snapshot.ui),
+                permission,
                 &mut chunks,
             ) {
                 Ok(capture) => self.capture = Some(capture),

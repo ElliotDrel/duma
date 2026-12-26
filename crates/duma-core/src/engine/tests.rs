@@ -59,7 +59,7 @@ struct World {
     requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
-    unplugged: bool,
+    stop_error: Option<&'static str>,
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
@@ -220,10 +220,12 @@ impl Ports for Fake {
             .samples
             .take()
             .unwrap_or_else(|| vec![0.2, 0.4]);
-        let unplugged = self.world().unplugged;
+        let stop_error = self.world().stop_error;
         Ok(Box::new(move || {
             chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
-            anyhow::ensure!(!unplugged, "microphone disconnected");
+            if let Some(error) = stop_error {
+                anyhow::bail!(error);
+            }
             Ok((samples, json!({"device_name":"fake"})))
         }))
     }
@@ -1273,9 +1275,7 @@ fn secret_prefetched_once_and_replaced_near_expiry() {
 async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
     let rig = Rig::new();
     rig.dictate();
-    let paths = Paths {
-        root: rig.dir.path().into(),
-    };
+    let paths = rig.client().protected_paths().unwrap();
     let id = history_of(&rig)[0].id;
     let original = history::audio(&paths, &id.to_string()).unwrap();
     rig.engine.sign_out().await.unwrap();
@@ -1859,6 +1859,7 @@ fn a7_excluded_dictation_and_paste_last_never_read_or_log_the_field() {
     rig.fake.world().app = "Bitwarden".into();
     rig.fake.world().before = "private-value".into();
     rig.dictate();
+    assert!(!history_of(&rig)[0].has_audio);
     rig.press(Action::PasteLast);
     rig.finish();
     let w = rig.fake.world();
@@ -1974,19 +1975,22 @@ fn a8_cancel_polishing() {
     assert_eq!(item.outcome, "cancelled");
     assert!(item.has_audio && item.original.is_some());
     rig.fake.world().newest = Some(Ok((item.id, "cancelled".into())));
-    rig.press(Action::PasteLast);
-    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
-    assert!(rig.fake.world().pastes.is_empty());
+    rig.fake.world().newest_dictation = Some(item.id);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
 fn unplugged_mic_keeps_available_samples_without_delivery() {
     let rig = Rig::new();
-    rig.fake.world().unplugged = true;
+    rig.fake.world().stop_error = Some("microphone disconnected");
     assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
     let item = &history_of(&rig)[0];
     assert!(item.has_audio && item.failure.is_some());
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 #[test]
 fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
@@ -2795,6 +2799,65 @@ async fn sign_out_stops_capture_and_preserves_the_original_recording() {
             .count(),
         0
     );
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.engine.sign_out().await.unwrap();
+    rig.login(A).await;
+    let rows = history::recent(&paths).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].has_audio);
+    assert_eq!(rows[0].outcome, "cancelled");
+    assert!(history::audio(&paths, &rows[0].id.to_string()).is_ok());
+}
+
+#[tokio::test]
+async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result() {
+    let rig = Rig::new();
+    let paths = rig.client().protected_paths().unwrap();
+    let id = Uuid::now_v7();
+    let (allow, permission) = mpsc::channel();
+    allow.send(true).unwrap();
+    let mut chunks = recording::Chunks::live(tokio::sync::mpsc::unbounded_channel().0);
+    let capture = recording::Capture::start(
+        paths.clone(),
+        id,
+        crate::log::now_rfc3339(),
+        Arc::new(|_| {}),
+        permission,
+        &mut chunks,
+    )
+    .unwrap();
+    chunks.send(vec![123; 12_500]);
+    drop(chunks);
+    capture.transcript("partial speech");
+    let wav = capture.finish().unwrap().unwrap();
+    let bytes = std::fs::read(&wav).unwrap();
+
+    rig.engine.sign_out().await.unwrap();
+    rig.login(B).await;
+    assert!(recording::marker(&paths, id).exists());
+    assert!(history::require_run(&rig.client().protected_paths().unwrap(), id).is_err());
+    rig.engine.sign_out().await.unwrap();
+    rig.login(A).await;
+    assert!(!recording::marker(&paths, id).exists());
+    let row = history::require_run(&paths, id).unwrap();
+    assert_eq!(row.outcome, "interrupted");
+    assert_eq!(row.original.as_deref(), Some("partial speech"));
+    assert_eq!(history::audio(&paths, &id.to_string()).unwrap(), bytes);
+    rig.fake.world().newest = Some(Ok((id, "unconfirmed".into())));
+    rig.fake.world().newest_dictation = Some(id);
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    let alternative = rig
+        .client()
+        .retry_recording(id, RetryMode::Full)
+        .await
+        .unwrap();
+    assert_ne!(alternative, id);
+    assert_eq!(std::fs::read(wav).unwrap(), bytes);
     assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 

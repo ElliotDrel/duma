@@ -60,6 +60,7 @@ impl Capture {
         id: Uuid,
         started: String,
         ui: UiSink,
+        permission: mpsc::Receiver<bool>,
         chunks: &mut Chunks,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -69,6 +70,9 @@ impl Capture {
                 let Some(Update::Samples(first)) = rx.iter().next() else {
                     return Ok(None);
                 };
+                if !permission.recv()? {
+                    return Ok(None);
+                }
                 let path = paths.audio().join(format!("{id}.wav"));
                 fs::create_dir_all(pending(&paths))?;
                 let file = File::create_new(&path)?;
@@ -137,7 +141,7 @@ fn available(path: &Path) -> Option<u64> {
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             dir.as_ptr(),
-            &mut free,
+            &raw mut free,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
@@ -202,8 +206,8 @@ pub(super) fn recover(paths: &Paths) -> Result<()> {
 fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
     let checkpoint = marker(paths, id);
     if history::find(paths, id)?.is_none() {
-        let data = fs::read_to_string(&checkpoint)?;
-        let (started, text) = data.split_once('\n').unwrap_or_default();
+        let contents = fs::read_to_string(&checkpoint)?;
+        let (started, text) = contents.split_once('\n').unwrap_or_default();
         let transcript = serde_json::from_str::<String>(text).ok();
         let path = paths.audio().join(format!("{id}.wav"));
         let duration = repair(&path);
@@ -219,7 +223,10 @@ fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
                 "evidence":{"transcript":{"text":transcript},"recording":{"duration_ms":duration.as_ref().ok()}}
             }),
         );
-        let date = &line["ts"].as_str().unwrap_or_default()[..10];
+        let date = line["ts"]
+            .as_str()
+            .and_then(|ts| ts.get(..10))
+            .ok_or_else(|| anyhow::anyhow!("Invalid event time"))?;
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -249,11 +256,14 @@ mod tests {
     fn start(paths: &Paths, id: Uuid) -> (Capture, Chunks) {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let mut chunks = Chunks::live(tx);
+        let (allow, permission) = mpsc::channel();
+        allow.send(true).unwrap();
         let capture = Capture::start(
             paths.clone(),
             id,
             crate::log::now_rfc3339(),
             Arc::new(|_| {}),
+            permission,
             &mut chunks,
         )
         .unwrap();
