@@ -45,7 +45,7 @@ test('partial failure, cancellation and timeout stay separate from successful re
   const timed = run('dictate', 1300, 'other_change');
   delete timed.timings.polish_done;
   timed.timings.polish_timeout = 2000;
-  timed.run.outcome.delivery.paste_observed_ms = 50; // inconsistent stale timestamp
+  timed.run.outcome.delivery.paste_observed_ms = 50; // unverified despite a timestamp
   const failed = { event: 'run_completed', run: { action: 'dictate', outcome: { status: 'failed' } },
     evidence: { failed_paste_timings: { backup_ms: 7 } } };
   const cancelled = { event: 'run_completed', run: { action: 'paste_last', outcome: { status: 'cancelled' } } };
@@ -59,4 +59,24 @@ test('partial failure, cancellation and timeout stay separate from successful re
   assert.equal(g.stages_ms.failed_paste_backup.median, 7);
   assert.equal(last.cancelled, 1);
   assert.equal(last.coverage, null);
+});
+
+test('partial rows do not obscure separate focus and selection samples', async () => {
+  const row = run('spell_check', 100);
+  Object.assign(row.timings, { focus_started: 5, focus_ready: 25, selection_ready: 32 });
+  const partial = { event: 'run_completed', run: { action: 'spell_check', outcome: { status: 'failed' } },
+    evidence: null, timings: null };
+  const { spell_check: g } = await summarize([partial, row]);
+  assert.equal(g.failed, 1);
+  assert.equal(g.stages_ms.focus.median, 20);
+  assert.deepEqual(g.stages_ms.selection, { n: 1, median: 7, p95: 7 });
+});
+
+test('even an exact confirmation cannot precede dispatch', async () => {
+  const row = run('dictate', 100);
+  row.run.outcome.delivery.paste_observed_ms = 29;
+  const { dictate: g } = await summarize([row]);
+  assert.equal(g.coverage, 0);
+  assert.equal(g.stages_ms.verified, undefined);
+  assert.equal(g.stages_ms.dispatch_to_verified, undefined);
 });

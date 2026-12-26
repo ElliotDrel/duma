@@ -83,7 +83,7 @@ pub struct InsertReport {
     pub restore_error: Option<String>,
     /// Something else wrote the clipboard during the paste window, so the backup was not restored.
     pub clipboard_changed_by_other: bool,
-    /// Time from the start, before the clipboard lock, until the shortcut was sent.
+    /// Time from before the clipboard lock to the start of successful native dispatch.
     pub paste_sent_ms: u64,
     /// Time from the start until the exact replacement was seen; unknown if unconfirmed.
     pub paste_observed_ms: Option<u64>,
@@ -275,10 +275,11 @@ pub fn insert_text(
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
         );
+        let dispatched_at = Instant::now();
         native::send_shortcut(Shortcut::Paste)?;
-        Ok(())
+        Ok(dispatched_at)
     };
-    measure(steps, "send_shortcut_ms", dispatch).map_err(|error: anyhow::Error| {
+    let sent = measure(steps, "send_shortcut_ms", dispatch).map_err(|error: anyhow::Error| {
         measure(steps, "restore_ms", || restore_clipboard(&backup, ours, &mut report));
         let message = if report.restore_error.is_some() {
             "The paste failed and the clipboard could not be restored.".to_owned()
@@ -287,7 +288,6 @@ pub fn insert_text(
             report.restored_clipboard, report.clipboard_changed_by_other, report.restore_error)
             .context(message)
     })?;
-    let sent = Instant::now();
     report.send_shortcut_ms = steps["send_shortcut_ms"];
     report.paste_sent_ms = crate::duration_ms(sent.duration_since(started));
 
@@ -468,6 +468,15 @@ mod tests {
             (outcome, observation),
             (PasteOutcome::Confirmed, "exact_replacement")
         );
+    }
+
+    #[test]
+    fn dispatch_time_counts_against_the_confirmation_deadline() {
+        let sent = Instant::now()
+            .checked_sub(PASTE_GRACE)
+            .expect("past dispatch");
+        let result = watch_paste(sent, Some(""), "hello", || Ok(field("hello")));
+        assert_eq!(result, (PasteOutcome::Unverified, "timeout"));
     }
 
     #[test]

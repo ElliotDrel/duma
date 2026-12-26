@@ -15,10 +15,11 @@ function stats(values) {
 export async function summarize(rows) {
   const groups = new Map();
   for await (const row of rows) {
-    if (row.event !== 'run_completed') continue;
+    if (row?.event !== 'run_completed') continue;
     const { action, outcome } = row.run ?? {};
     if (!['dictate', 'spell_check', 'solve_math', 'paste_last', 'paste_raw'].includes(action)) continue;
-    const { timings: t = {}, evidence: e = {} } = row;
+    const t = row.timings ?? {};
+    const e = row.evidence ?? {};
     const retry = action === 'dictate' && e.source_run_id;
     const key = retry ? 'history_retry' : action;
     if (!groups.has(key)) groups.set(key, {
@@ -42,7 +43,7 @@ export async function summarize(rows) {
     add('to_run_log', span(origin, row.total_ms));
     add('job_started', t.job_started);
     add('focus', span(t.focus_started, t.focus_ready));
-    add('selection', span(t.focus_started, t.selection_ready));
+    add('selection', span(t.focus_ready, t.selection_ready));
     add('mic_open', span(t.mic_opening, t.mic_started ?? t.mic_open_failed));
     add('mic_stop', span(t.mic_stopping, t.mic_stopped ?? t.mic_stop_failed));
     fields('recording_', e.recording, 'open first_audio');
