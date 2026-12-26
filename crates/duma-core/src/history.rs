@@ -31,6 +31,28 @@ pub struct Attachment {
     pub name: String,
 }
 
+// Choices and replica rows share a file. Install the whole schema in one
+// commit, including upgrades from profiles that only have raw preferences.
+fn open(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
+    let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
+    if db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 0 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS choices (root TEXT PRIMARY KEY, run TEXT NOT NULL, edits INTEGER NOT NULL, revision TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS writing (
+        kind TEXT, id TEXT, revision TEXT NOT NULL, data TEXT, dirty INTEGER NOT NULL,
+        PRIMARY KEY(kind,id));
+        CREATE INDEX IF NOT EXISTS waiting ON writing(dirty,kind);
+        CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT NOT NULL,submitted INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS offsets(file TEXT PRIMARY KEY, pos INTEGER NOT NULL);
+        PRAGMA user_version = 1;
+        COMMIT;",
+        )?;
+    }
+    Ok(db)
+}
+
 pub fn require_run(paths: &Paths, id: Uuid) -> io::Result<HistoryItem> {
     find(paths, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Result unavailable"))
 }
@@ -766,6 +788,28 @@ mod tests {
                          "app": {"app_name": "Notes", "window_title": "private"},
                          "field": {"text": "private"}}
         })
+    }
+
+    #[test]
+    fn upgrade_preserves_raw_choices_and_subsequent_reads_need_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        let legacy = rusqlite::Connection::open(paths.root.join("history.sqlite3")).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE raw_dictations (id TEXT PRIMARY KEY);
+            INSERT INTO raw_dictations VALUES ('legacy');",
+            )
+            .unwrap();
+        let saved = versions::choices(&paths).unwrap();
+        assert_eq!(saved["legacy"].1, Some(0));
+        // Simulate a sync writer. Reopening a migrated database remains read-only.
+        legacy
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM writing;")
+            .unwrap();
+        assert_eq!(versions::choices(&paths).unwrap(), saved);
     }
 
     #[test]
