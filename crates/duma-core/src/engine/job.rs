@@ -15,6 +15,7 @@ use super::ports::Ports;
 use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
+use crate::math;
 use crate::text;
 use crate::{backend, config, history};
 
@@ -431,13 +432,7 @@ impl<P: Ports> Job<P> {
             }
         );
         if action == Action::SolveMath {
-            let output = if source.contains('=') {
-                self.solve_math(&source)
-            } else {
-                let output = crate::math::solve_selection(&source);
-                self.note_math(&source, usize::from(output != source), "whole_selection");
-                output
-            };
+            let output = math::finish(source.clone(), math::Mode::Selection, &mut self.evidence);
             self.evidence.insert("selection".into(), json!(source));
             if output == source {
                 return Ok(Ready::Unchanged);
@@ -453,13 +448,21 @@ impl<P: Ports> Job<P> {
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
+        let solve = self.snapshot.settings.math_spell_check;
         if let Err(reason) = text::spell_guard(&source, &output) {
             self.evidence.insert("guard_rejected".into(), json!(reason));
-            bail!("Spell check may have changed the meaning. The selection is unchanged.");
+            // Discard the entire response. Only the original, unchanged equation
+            // can still be solved, and only when the writer enabled spelling math.
+            if !solve || !source.contains('=') || math::same_written_equations(&source, &output) {
+                self.evidence.insert(
+                    "math_status".into(),
+                    json!(if solve { "rejected" } else { "disabled" }),
+                );
+                bail!("Spell check may have changed the meaning. The selection is unchanged.");
+            }
+            output.clone_from(&source);
         }
-        if self.snapshot.settings.math_spell_check {
-            output = self.solve_math(&output);
-        }
+        let output = math::finish(output, math::Mode::Inline(solve), &mut self.evidence);
         if output == source {
             return Ok(Ready::Unchanged);
         }
@@ -603,38 +606,12 @@ impl<P: Ports> Job<P> {
         Ok(spoken.to_owned())
     }
 
-    fn note_math(&mut self, input: &str, count: usize, preprocessing: &str) {
-        self.evidence.insert(
-            "solver".into(),
-            json!({"matched_ranges":count,
-        "equals":input.matches('=').count(),"preprocessing":preprocessing,
-        "reason":if count==0{"no_supported_unanswered_equation"}else{"solved"}}),
-        );
-    }
-
-    fn solve_math(&mut self, text: &str) -> String {
-        let (solved, ranges) = crate::math::solve(text);
-        self.note_math(
-            text,
-            ranges.len(),
-            if matches!(self.stage, Stage::Selection) {
-                "selection"
-            } else {
-                "after_cleanup"
-            },
-        );
-        if !ranges.is_empty() {
-            self.evidence.insert("math_ranges".into(), json!(ranges));
-        }
-        solved
-    }
-
     fn finish_dictation(&mut self, text: String) -> String {
-        if self.snapshot.settings.math_dictation {
-            self.solve_math(&text)
-        } else {
-            text
-        }
+        math::finish(
+            text,
+            math::Mode::Inline(self.snapshot.settings.math_dictation),
+            &mut self.evidence,
+        )
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {

@@ -2842,6 +2842,147 @@ fn solve_selection_is_local_and_keeps_misspellings() {
 }
 
 #[test]
+fn a_multiline_answer_is_not_another_equation_or_an_undo_target() {
+    let rig = Rig::new();
+    let source = "2+2=\n5 and 3+4=";
+    rig.fake.world().selection = source.into();
+    rig.press(Action::SolveMath);
+    rig.assert_pasted(&rig.finish(), "2+2=\n5 and 3+4=7");
+    let items = history_of(&rig);
+    assert_eq!(items[0].original.as_deref(), Some(source));
+    assert_eq!(items[0].math_ranges, [(15, 16)]);
+    assert_eq!(
+        rig.runs()[0]["evidence"]["math_undo"],
+        json!([[[15, 16, ""]]])
+    );
+}
+
+#[test]
+fn math_guard_precedes_both_switches_and_only_local_answers_get_undo_edits() {
+    for (voice, spell) in [(false, false), (false, true), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = voice;
+        settings.math_spell_check = spell;
+        rig.engine.set_settings(settings).unwrap();
+        let original = "2+2= and 2+2=5 and 3*4=";
+        let solved = "2+2=4 and 2+2=5 and 3 * 4=12";
+        {
+            let mut w = rig.fake.world();
+            w.live.text = original.into();
+            w.answer = "2+2=4 and 2+2=4 and 3*4=99".into();
+        }
+        rig.assert_pasted(&rig.dictate(), if voice { solved } else { original });
+        rig.fake.world().selection = original.into();
+        rig.press(Action::SpellCheck);
+        let event = rig.finish();
+        if spell {
+            rig.assert_pasted(&event, solved);
+        } else {
+            assert!(matches!(event, UiEvent::Message { .. }));
+            assert_eq!(rig.fake.world().pastes.len(), 1);
+        }
+        assert_eq!(rig.fake.world().requests.len(), 2);
+        let runs = rig.runs();
+        for (run, enabled) in runs.iter().zip([voice, spell]) {
+            let e = &run["evidence"];
+            assert!(e["guard_rejected"].is_string());
+            if enabled {
+                assert_eq!(e["math_status"], "solved");
+                let undo: Vec<Vec<(usize, usize, String)>> =
+                    serde_json::from_value(e["math_undo"].clone()).unwrap();
+                assert_eq!(undo.len(), 2);
+                let mut restored = solved.encode_utf16().collect::<Vec<_>>();
+                let mut edits = undo.into_iter().flatten().collect::<Vec<_>>();
+                edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+                for (start, end, replacement) in edits {
+                    restored.splice(start..end, replacement.encode_utf16());
+                }
+                assert_eq!(String::from_utf16(&restored).unwrap(), original);
+            } else {
+                assert_eq!(e["math_status"], "disabled");
+                assert!(e["math_undo"].is_null());
+            }
+        }
+    }
+}
+
+#[test]
+fn voice_math_always_requests_polish_and_preserves_uncertain_or_supplied_answers() {
+    for (source, model, expected, status) in [
+        (
+            "two plus two equals five",
+            "2+2=5",
+            "2+2=5",
+            "no_eligible_equation",
+        ),
+        (
+            "two plus three, no, four equals",
+            "2+4=",
+            "Two plus three, no, four equals",
+            "no_equals",
+        ),
+        (
+            "one two plus three equals",
+            "12+3=",
+            "One two plus three equals",
+            "no_equals",
+        ),
+        (
+            "two plus three equals",
+            "23=",
+            "Two plus three equals",
+            "no_equals",
+        ),
+        (
+            "negative point five plus two equals",
+            "-0.5+2=",
+            "-0.5+2=1.5",
+            "solved",
+        ),
+        (
+            "negative two multiplied by three equals",
+            "-2*3=",
+            "-2 * 3=-6",
+            "solved",
+        ),
+        ("2^3=", "2*3=", "2^3=", "no_eligible_equation"),
+        ("x*2=10", "x*2=10 -> x=9", "x * 2=10 -> x=5", "solved"),
+        ("2+2=5", "2+2=4", "2+2=5", "no_eligible_equation"),
+        ("2+2=5", "2+2=", "2+2=5", "no_eligible_equation"),
+        ("2+2", "2+2=", "2+2", "no_equals"),
+    ] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = true;
+        rig.engine.set_settings(settings).unwrap();
+        rig.fake.world().live.text = source.into();
+        rig.fake.world().answer = model.into();
+        rig.assert_pasted(&rig.dictate(), expected);
+        let run = &rig.runs()[0];
+        assert_eq!(rig.fake.world().requests.len(), 1);
+        assert_eq!(run["evidence"]["math_status"], status, "{source}");
+        assert_eq!(history_of(&rig)[0].original.as_deref(), Some(source));
+    }
+}
+
+#[test]
+fn an_unrelated_meaning_change_still_blocks_spell_check_when_math_is_enabled() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    let source = "do not send 2+2=";
+    rig.fake.world().selection = source.into();
+    rig.fake.world().answer = "Send 2+2=".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().selection, source);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    assert_eq!(rig.runs()[0]["evidence"]["math_status"], "rejected");
+}
+
+#[test]
 fn math_runs_only_on_the_enabled_final_output() {
     for (dictate, spell) in [(false, false), (true, false), (false, true), (true, true)] {
         let rig = Rig::new();
