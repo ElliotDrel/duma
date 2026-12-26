@@ -19,6 +19,16 @@ struct Listener {
     recoverable: bool,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum TargetChange {
+    #[default]
+    None,
+    DifferentField,
+    Range,
+    Secure,
+    Unreadable,
+}
+
 const A: Uuid = Uuid::from_u128(1);
 const B: Uuid = Uuid::from_u128(2);
 
@@ -55,7 +65,10 @@ struct World {
     unverified: bool,
     before: String,
     selection: String,
-    copied: Option<String>,
+    /// Native reads that report a placeholder instead of the actual selection.
+    opaque_reads: usize,
+    copies: usize,
+    change: TargetChange,
     /// Holds Copy on its own thread until the test releases it.
     held_copy: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     app: String,
@@ -69,6 +82,7 @@ struct World {
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
     /// Holds the next polish request until the test fails it.
+    release_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     held_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<Error>)>,
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
@@ -279,28 +293,65 @@ impl Ports for Fake {
     fn trusted(&self) -> bool {
         !self.world().listener.denied
     }
+    fn replace(
+        &self,
+        text: &str,
+        original: &Focus,
+        source: &str,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<InsertReport> {
+        let mut current = self.focus();
+        self.read(&mut current);
+        if let Some(reason) = original.replacement_block(&current, source) {
+            anyhow::bail!(reason);
+        }
+        anyhow::ensure!(self.world().selection == source, "wrong_source");
+        self.paste(
+            text,
+            original,
+            duma_platform::ClipboardAfter::Restore,
+            steps,
+        )
+    }
     fn focus(&self) -> Focus {
         let w = self.world();
         let mut focus = Focus::default();
+        focus.app.pid = Some(1);
+        // Simulate losing the original handle between preflight and dispatch.
+        if w.change == TargetChange::DifferentField && w.reads >= 2 {
+            focus.info.role = Some("other_field".into());
+        }
         focus.app.app_name = Some(w.app.clone());
         focus.app.window_title = Some("sensitive-title".into());
-        focus.info.is_secure = w.secure;
+        focus.info.is_secure = w.secure || (w.change == TargetChange::Secure && w.reads > 0);
         focus
     }
     fn read(&self, focus: &mut Focus) {
         let mut w = self.world();
         w.reads += 1;
+        if w.change == TargetChange::Range && w.reads == 2 {
+            w.before.push('a');
+        }
+        if w.change == TargetChange::Unreadable && w.reads > 1 {
+            focus.read_error = Some("unavailable".into());
+            return;
+        }
         if let Some(error) = &w.read_error {
             focus.read_error = Some(error.clone());
             return;
         }
+        let opaque = w.reads <= w.opaque_reads;
         focus.state = FieldState {
-            text: Some(format!("{}{}", w.before, w.selection)),
+            text: (!opaque).then(|| format!("{}{}", w.before, w.selection)),
             selection: Some((
                 w.before.encode_utf16().count(),
                 w.selection.encode_utf16().count(),
             )),
-            selected_text: Some(w.selection.clone()),
+            selected_text: Some(if opaque {
+                " ".into()
+            } else {
+                w.selection.clone()
+            }),
         };
     }
     #[expect(
@@ -310,6 +361,7 @@ impl Ports for Fake {
     fn copy_selection(
         &self,
         target: &Focus,
+        trace: &mut duma_platform::CopyTrace,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<Option<String>> {
         assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
@@ -320,8 +372,10 @@ impl Ports for Fake {
         }
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
+        w.copies += 1;
         steps.insert("copy_wait_ms", 9);
-        Ok(w.copied.take())
+        trace.restored = true;
+        Ok(Some(w.selection.clone()))
     }
     #[expect(
         clippy::panic_in_result_fn,
@@ -678,6 +732,10 @@ fn spell_check_replaces_selection() {
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "  helo world\r\n");
     let run = &rig.runs()[0];
+    #[cfg(any(windows, target_os = "macos"))]
+    assert_eq!(run["os_build"], duma_platform::os_version());
+    assert_eq!(rig.fake.world().copies, 0);
+    assert_eq!(run["evidence"]["capture"]["method"], "accessibility");
     assert_eq!(run["evidence"]["server_timings"]["provider_ms"], 17);
     let t = &run["timings"];
     assert_eq!(
@@ -697,8 +755,8 @@ fn spell_check_replaces_selection() {
 #[test]
 fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     let rig = Rig::new();
-    rig.fake.world().selection = " ".into();
-    rig.fake.world().copied = Some("helo world".into());
+    rig.fake.world().selection = "helo world".into();
+    rig.fake.world().opaque_reads = 1;
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
@@ -706,6 +764,32 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
+}
+
+#[test]
+fn copy_prepares_but_never_authorizes_an_opaque_replacement() {
+    for (action, source, expected) in [
+        (Action::SpellCheck, "helo world", "Hello, world!"),
+        (Action::SolveMath, "2+2=", "2+2=4"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().selection = source.into();
+        rig.fake.world().opaque_reads = usize::MAX;
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        let run = &rig.runs()[0];
+        assert_eq!(run["evidence"]["capture"]["method"], "clipboard");
+        assert_eq!(
+            run["evidence"]["target_check"],
+            "content_changed_or_unreadable"
+        );
+        assert_eq!(rig.fake.world().copies, 1);
+        assert_eq!(rig.fake.world().selection, source);
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+        assert_eq!(rig.fake.world().pastes.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -857,7 +941,7 @@ fn paste_last_uses_most_recent_result() {
 }
 
 #[test]
-fn dictation_and_spell_check_follow_the_cursor_to_another_app() {
+fn only_dictation_and_explicit_paste_follow_the_cursor_to_another_app() {
     let rig = Rig::new();
     rig.fake.world().switch_to = Some("Mail".into());
     rig.assert_pasted(&rig.dictate(), "Hello, world!");
@@ -865,14 +949,12 @@ fn dictation_and_spell_check_follow_the_cursor_to_another_app() {
     rig.fake.world().answer = "fixed".into();
     rig.fake.world().switch_to = Some("Editor".into());
     rig.press(Action::SpellCheck);
-    rig.assert_pasted(&rig.finish(), "fixed");
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
     assert_eq!(
         rig.fake.world().pastes,
-        [
-            ("Mail".into(), "Hello, world!".into()),
-            ("Editor".into(), "fixed".into())
-        ]
+        [("Mail".into(), "Hello, world!".into())]
     );
+    assert_eq!(rig.runs()[1]["evidence"]["target_check"], "app_changed");
     assert_eq!(rig.fake.world().clipboard, "");
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "fixed");
@@ -894,14 +976,16 @@ fn blocked_results_survive_real_clipboard_failures() {
 }
 
 #[test]
-fn spell_check_uses_original_input_and_new_selection_or_caret() {
+fn spell_check_leaves_new_selection_or_caret_untouched() {
     for replacement in ["", "new!"] {
         let rig = Rig::new();
         rig.fake.world().selection = "helo world".into();
         rig.fake.world().reselect = Some(replacement.into());
         rig.press(Action::SpellCheck);
-        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
         assert_eq!(rig.fake.world().requests[0]["text"], "helo world");
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+        assert_eq!(rig.fake.world().selection, replacement);
     }
 }
 
@@ -1791,8 +1875,8 @@ fn a_stalled_copy_never_blocks_the_microphone_shortcut() {
     {
         let mut w = rig.fake.world();
         // Accessibility reports a space, so the check falls back to Copy.
-        w.selection = " ".into();
-        w.copied = Some("helo world".into());
+        w.selection = "helo world".into();
+        w.opaque_reads = 1;
         w.held_copy = Some((entered, held));
     }
     rig.press(Action::SpellCheck);
@@ -2170,6 +2254,11 @@ impl Fake {
             return Ok(None);
         }
         self.pause(Block::Model).await;
+        let release = self.world().release_polish.take();
+        if let Some((entered, resume)) = release {
+            entered.send(()).unwrap();
+            resume.await.unwrap();
+        }
         let held = self.world().held_polish.take();
         if let Some((entered, fail)) = held {
             entered.send(()).unwrap();
@@ -2848,6 +2937,147 @@ fn solve_selection_is_local_and_keeps_misspellings() {
 }
 
 #[test]
+fn a_multiline_answer_is_not_another_equation_or_an_undo_target() {
+    let rig = Rig::new();
+    let source = "2+2=\n5 and 3+4=";
+    rig.fake.world().selection = source.into();
+    rig.press(Action::SolveMath);
+    rig.assert_pasted(&rig.finish(), "2+2=\n5 and 3+4=7");
+    let items = history_of(&rig);
+    assert_eq!(items[0].original.as_deref(), Some(source));
+    assert_eq!(items[0].math_ranges, [(15, 16)]);
+    assert_eq!(
+        rig.runs()[0]["evidence"]["math_undo"],
+        json!([[[15, 16, ""]]])
+    );
+}
+
+#[test]
+fn math_guard_precedes_both_switches_and_only_local_answers_get_undo_edits() {
+    for (voice, spell) in [(false, false), (false, true), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = voice;
+        settings.math_spell_check = spell;
+        rig.engine.set_settings(settings).unwrap();
+        let original = "2+2= and 2+2=5 and 3*4=";
+        let solved = "2+2=4 and 2+2=5 and 3 * 4=12";
+        {
+            let mut w = rig.fake.world();
+            w.live.text = original.into();
+            w.answer = "2+2=4 and 2+2=4 and 3*4=99".into();
+        }
+        rig.assert_pasted(&rig.dictate(), if voice { solved } else { original });
+        rig.fake.world().selection = original.into();
+        rig.press(Action::SpellCheck);
+        let event = rig.finish();
+        if spell {
+            rig.assert_pasted(&event, solved);
+        } else {
+            assert!(matches!(event, UiEvent::Message { .. }));
+            assert_eq!(rig.fake.world().pastes.len(), 1);
+        }
+        assert_eq!(rig.fake.world().requests.len(), 2);
+        let runs = rig.runs();
+        for (run, enabled) in runs.iter().zip([voice, spell]) {
+            let e = &run["evidence"];
+            assert!(e["guard_rejected"].is_string());
+            if enabled {
+                assert_eq!(e["math_status"], "solved");
+                let undo: Vec<Vec<(usize, usize, String)>> =
+                    serde_json::from_value(e["math_undo"].clone()).unwrap();
+                assert_eq!(undo.len(), 2);
+                let mut restored = solved.encode_utf16().collect::<Vec<_>>();
+                let mut edits = undo.into_iter().flatten().collect::<Vec<_>>();
+                edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+                for (start, end, replacement) in edits {
+                    restored.splice(start..end, replacement.encode_utf16());
+                }
+                assert_eq!(String::from_utf16(&restored).unwrap(), original);
+            } else {
+                assert_eq!(e["math_status"], "disabled");
+                assert!(e["math_undo"].is_null());
+            }
+        }
+    }
+}
+
+#[test]
+fn voice_math_always_requests_polish_and_preserves_uncertain_or_supplied_answers() {
+    for (source, model, expected, status) in [
+        (
+            "two plus two equals five",
+            "2+2=5",
+            "2+2=5",
+            "no_eligible_equation",
+        ),
+        (
+            "two plus three, no, four equals",
+            "2+4=",
+            "Two plus three, no, four equals",
+            "no_equals",
+        ),
+        (
+            "one two plus three equals",
+            "12+3=",
+            "One two plus three equals",
+            "no_equals",
+        ),
+        (
+            "two plus three equals",
+            "23=",
+            "Two plus three equals",
+            "no_equals",
+        ),
+        (
+            "negative point five plus two equals",
+            "-0.5+2=",
+            "-0.5+2=1.5",
+            "solved",
+        ),
+        (
+            "negative two multiplied by three equals",
+            "-2*3=",
+            "-2 * 3=-6",
+            "solved",
+        ),
+        ("2^3=", "2*3=", "2^3=", "no_eligible_equation"),
+        ("x*2=10", "x*2=10 -> x=9", "x * 2=10 -> x=5", "solved"),
+        ("2+2=5", "2+2=4", "2+2=5", "no_eligible_equation"),
+        ("2+2=5", "2+2=", "2+2=5", "no_eligible_equation"),
+        ("2+2", "2+2=", "2+2", "no_equals"),
+    ] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_dictation = true;
+        rig.engine.set_settings(settings).unwrap();
+        rig.fake.world().live.text = source.into();
+        rig.fake.world().answer = model.into();
+        rig.assert_pasted(&rig.dictate(), expected);
+        let run = &rig.runs()[0];
+        assert_eq!(rig.fake.world().requests.len(), 1);
+        assert_eq!(run["evidence"]["math_status"], status, "{source}");
+        assert_eq!(history_of(&rig)[0].original.as_deref(), Some(source));
+    }
+}
+
+#[test]
+fn an_unrelated_meaning_change_still_blocks_spell_check_when_math_is_enabled() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    let source = "do not send 2+2=";
+    rig.fake.world().selection = source.into();
+    rig.fake.world().answer = "Send 2+2=".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().selection, source);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    assert_eq!(rig.runs()[0]["evidence"]["math_status"], "rejected");
+}
+
+#[test]
 fn math_runs_only_on_the_enabled_final_output() {
     for (dictate, spell) in [(false, false), (true, false), (false, true), (true, true)] {
         let rig = Rig::new();
@@ -3009,6 +3239,158 @@ fn bare_arithmetic_requires_the_selection_shortcut() {
     rig.press(Action::SolveMath);
     rig.assert_pasted(&rig.finish(), "52,000 + 46,000 = 98,000");
     rig.assert_pasted(&rig.dictate(), " 52,000 + 46,000");
+}
+
+#[test]
+fn selection_failures_are_distinct_and_private() {
+    for (error, status) in [
+        ("not responding", "timeout"),
+        ("unavailable", "read_failed"),
+        ("", "empty"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().before = "unrelated-secret".into();
+        if !error.is_empty() {
+            rig.fake.world().read_error = Some(error.into());
+        }
+        rig.press(Action::SolveMath);
+        rig.finish();
+        let run = &rig.runs()[0];
+        assert_eq!(run["evidence"]["capture"]["status"], status);
+        assert!(!run.to_string().contains("unrelated-secret"));
+        assert!(!run.to_string().contains("sensitive-title"));
+        assert_eq!(rig.fake.world().copies, 0);
+    }
+}
+
+#[test]
+fn math_trace_distinguishes_disabled_unsupported_and_solved() {
+    for (enabled, input, count) in [
+        (false, "1+1=", None),
+        (true, "1^2=", Some(0)),
+        (true, "1+1=; 3+4=", Some(2)),
+    ] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_spell_check = enabled;
+        rig.engine.set_settings(settings).unwrap();
+        rig.fake.world().selection = input.into();
+        rig.fake.world().answer = input.into();
+        rig.press(Action::SpellCheck);
+        rig.finish();
+        let run = &rig.runs()[0];
+        assert_eq!(run["settings"]["math_spell_check"], enabled);
+        assert_eq!(run["settings"]["math_dictation"], false);
+        assert_eq!(run["evidence"]["solver"]["matched_ranges"], json!(count));
+    }
+}
+
+#[test]
+fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
+    let fake = Fake::default();
+    fake.world().selection = "test".into();
+    let mut original = fake.focus();
+    fake.read(&mut original);
+    assert!(
+        fake.replace(
+            "edit",
+            &original,
+            "typo",
+            &mut duma_platform::ClipboardTimings::new()
+        )
+        .is_err()
+    );
+    fake.world().before.push('x');
+    assert!(
+        fake.replace(
+            "edit",
+            &original,
+            "test",
+            &mut duma_platform::ClipboardTimings::new()
+        )
+        .is_err()
+    );
+    assert_eq!(fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn replacements_require_same_field_range_and_access() {
+    for action in [Action::SpellCheck, Action::SolveMath] {
+        for (change, reason) in [
+            (TargetChange::DifferentField, "dispatch_blocked"),
+            (TargetChange::Range, "range_changed"),
+            (TargetChange::Secure, "protected"),
+            (TargetChange::Unreadable, "read_failed"),
+        ] {
+            let rig = Rig::new();
+            {
+                let mut w = rig.fake.world();
+                w.selection = if action == Action::SolveMath {
+                    "2+2="
+                } else {
+                    "helo world"
+                }
+                .into();
+                w.change = change;
+            }
+            rig.press(action);
+            assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+            assert_eq!(rig.fake.world().pastes.len(), 0);
+            let run = &rig.runs()[0];
+            assert_eq!(run["evidence"]["target_check"], reason);
+            assert_eq!(run["run"]["outcome"]["stage"], "delivery");
+            if reason != "protected" {
+                rig.press(Action::PasteLast);
+                rig.assert_pasted(
+                    &rig.finish(),
+                    if action == Action::SolveMath {
+                        "2+2=4"
+                    } else {
+                        "Hello, world!"
+                    },
+                );
+                assert_eq!(rig.fake.world().pastes.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn successful_late_spell_check_cannot_overwrite_new_dictation() {
+    let rig = Rig::new();
+    let (entered, started) = mpsc::channel();
+    let (resume, release) = oneshot::channel();
+    rig.fake.world().release_polish = Some((entered, release));
+    rig.fake.world().selection = "helo".into();
+    rig.press(Action::SpellCheck);
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::Dictate);
+    rig.until(|e| matches!(e, UiEvent::Listening));
+    rig.release();
+    rig.until(secondary_result);
+    rig.fake.world().answer = "hello".into();
+    resume.send(()).unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "hello");
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+}
+
+#[test]
+fn blocked_selection_is_recoverable_without_another_model_call() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "helo world".into();
+    rig.fake.world().backup_failure = true;
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    let run = &rig.runs()[0];
+    assert_eq!(run["evidence"]["prepared_text"], "Hello, world!");
+    rig.fake.world().backup_failure = false;
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    assert_eq!(rig.fake.world().requests.len(), 1);
 }
 
 impl Rig {

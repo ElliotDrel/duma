@@ -15,7 +15,7 @@ use super::ports::Ports;
 use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
-use crate::settings::Settings;
+use crate::math;
 use crate::text;
 use crate::{backend, config, history};
 
@@ -51,65 +51,7 @@ enum Outcome {
     },
 }
 
-fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
-    let app = &mut focus.app;
-    let excluded = settings.is_excluded(app.app_name.as_deref(), app.app_id.as_deref());
-    if excluded || focus.info.is_secure {
-        app.window_title = None;
-    }
-    excluded
-}
-
-fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
-    let mut focus = desktop.focus();
-    if !redact_if_excluded(&mut focus, settings) && !focus.info.is_secure {
-        desktop.read(&mut focus);
-    }
-    focus
-}
-
-/// Accessibility reads and Copy can stall for seconds, so they run off the engine.
-fn read_selection(
-    desktop: &impl Ports,
-    settings: &Settings,
-    session: &backend::Session,
-    steps: &mut duma_platform::ClipboardTimings,
-) -> (Focus, Instant, Option<&'static str>, Result<String>) {
-    let focus = capture(desktop, settings);
-    let focused = Instant::now();
-    let private = settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
-    let (source, text) = if session.account().revoked {
-        (None, Err(anyhow!(backend::SIGN_IN)))
-    } else if private {
-        (
-            None,
-            Err(anyhow!(
-                "Selection shortcuts are unavailable in excluded apps."
-            )),
-        )
-    } else if focus.info.is_secure {
-        (None, Err(anyhow!("Cannot check a password field.")))
-    } else if let Some(text) = focus
-        .state
-        .selected_text
-        .as_ref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        (Some("accessibility"), Ok(text.clone()))
-    // Some editors expose a selected space through Accessibility for a real selection.
-    // Avoid Copy at a known empty caret: editors can copy the entire line.
-    } else if focus.state.selection.is_some_and(|(_, len)| len > 0)
-        && !text::is_terminal(&focus.app)
-    {
-        let copied = desktop
-            .copy_selection(&focus, steps)
-            .and_then(|text| text.ok_or_else(|| anyhow!("Select some text first.")));
-        (Some("clipboard"), copied)
-    } else {
-        (None, Err(anyhow!("Select some text first.")))
-    };
-    (focus, focused, source, text)
-}
+use super::selection::{self, capture};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +86,7 @@ pub(super) struct Job<P> {
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
     audio: Audio,
+    original: Option<(Focus, String)>,
     evidence: serde_json::Map<String, Value>,
 }
 
@@ -158,6 +101,7 @@ impl<P: Ports> Job<P> {
             timings: BTreeMap::from([("job_started", at.elapsed().as_millis())]),
             stage: Stage::SignIn,
             audio: Audio::Skipped,
+            original: None,
             evidence: serde_json::Map::new(),
         }
     }
@@ -281,11 +225,41 @@ impl<P: Ports> Job<P> {
     }
 
     fn log(&self, action: Action, outcome: &Outcome) {
+        let settings = &self.snapshot.settings;
+        let enabled = match action {
+            Action::SolveMath => true,
+            Action::SpellCheck => settings.math_spell_check,
+            Action::Dictate => settings.math_dictation,
+            _ => false,
+        };
+        let recovery = match outcome {
+            Outcome::Failed {
+                stage: Stage::Delivery,
+                ..
+            } => "manual_recovery",
+            Outcome::Completed { delivery, .. }
+                if delivery.paste_outcome == duma_platform::PasteOutcome::Unverified =>
+            {
+                "check_field_first"
+            }
+            Outcome::Failed {
+                stage: Stage::Selection,
+                ..
+            } => "check_access_and_reselect",
+            _ => "none",
+        };
         let mut data = json!({
+            "settings":{"version":1,"math_dictation":settings.math_dictation,"math_spell_check":settings.math_spell_check,"save_audio":settings.capture.save_audio},
+            "solver":{"eligible":enabled,"explicit":action==Action::SolveMath,"skipped":if !enabled {Some("disabled_or_inapplicable")}else if !self.evidence.contains_key("solver"){Some("not_reached")}else{None}},
+            "next_action":recovery,
             "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
             "started_at": self.started_at, "timings": self.timings,
             "run": {"action": action, "outcome": outcome}, "evidence": self.evidence,
         });
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            data["os_build"] = json!(duma_platform::os_version());
+        }
         if action == Action::Dictate {
             data["run"]["audio"] = json!(self.audio);
         } else if matches!(outcome, Outcome::Unchanged) {
@@ -422,9 +396,17 @@ impl<P: Ports> Job<P> {
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
         let session = std::sync::Arc::clone(&self.snapshot.session);
-        let ((focus, focused, from, source), steps) = tokio::task::spawn_blocking(move || {
+        let (
+            selection::Capture {
+                focus,
+                focused,
+                trace,
+                source,
+            },
+            steps,
+        ) = tokio::task::spawn_blocking(move || {
             let mut steps = duma_platform::ClipboardTimings::new();
-            let selection = read_selection(&desktop, &settings, &session, &mut steps);
+            let selection = selection::read(&desktop, &settings, &session, &mut steps);
             (selection, steps)
         })
         .await?;
@@ -435,9 +417,9 @@ impl<P: Ports> Job<P> {
             .insert("focus_ready", focused.duration_since(self.at).as_millis());
         self.mark("selection_ready");
         self.note_focus(&focus);
-        if let Some(from) = from {
-            self.evidence.insert("selection_source".into(), json!(from));
-        }
+        self.evidence
+            .insert("selection_source".into(), trace["method"].clone());
+        self.evidence.insert("capture".into(), trace);
         let source = source?;
         ensure!(!source.trim().is_empty(), "Select some text first.");
         ensure!(
@@ -450,30 +432,41 @@ impl<P: Ports> Job<P> {
             }
         );
         if action == Action::SolveMath {
-            let output = crate::math::solve_selection(&source);
+            let output = math::finish(source.clone(), math::Mode::Selection, &mut self.evidence);
             self.evidence.insert("selection".into(), json!(source));
-            return Ok(if output == source {
-                Ready::Unchanged
-            } else {
-                Ready::Paste(output)
-            });
+            if output == source {
+                return Ok(Ready::Unchanged);
+            }
+            self.original = Some((focus, source));
+            return Ok(Ready::Paste(output));
         }
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
+        self.evidence
+            .insert("input_equals".into(), json!(source.matches('=').count()));
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
+        let solve = self.snapshot.settings.math_spell_check;
         if let Err(reason) = text::spell_guard(&source, &output) {
             self.evidence.insert("guard_rejected".into(), json!(reason));
-            bail!("Spell check may have changed the meaning. The selection is unchanged.");
+            // Discard the entire response. Only the original, unchanged equation
+            // can still be solved, and only when the writer enabled spelling math.
+            if !solve || !source.contains('=') || math::same_written_equations(&source, &output) {
+                self.evidence.insert(
+                    "math_status".into(),
+                    json!(if solve { "rejected" } else { "disabled" }),
+                );
+                bail!("Spell check may have changed the meaning. The selection is unchanged.");
+            }
+            output.clone_from(&source);
         }
-        if self.snapshot.settings.math_spell_check {
-            output = self.solve_math(&output);
-        }
+        let output = math::finish(output, math::Mode::Inline(solve), &mut self.evidence);
         if output == source {
             return Ok(Ready::Unchanged);
         }
+        self.original = Some((focus, source));
         Ok(Ready::Paste(output))
     }
 
@@ -615,20 +608,12 @@ impl<P: Ports> Job<P> {
         Ok(spoken.to_owned())
     }
 
-    fn solve_math(&mut self, text: &str) -> String {
-        let (solved, ranges) = crate::math::solve(text);
-        if !ranges.is_empty() {
-            self.evidence.insert("math_ranges".into(), json!(ranges));
-        }
-        solved
-    }
-
     fn finish_dictation(&mut self, text: String) -> String {
-        if self.snapshot.settings.math_dictation {
-            self.solve_math(&text)
-        } else {
-            text
-        }
+        math::finish(
+            text,
+            math::Mode::Inline(self.snapshot.settings.math_dictation),
+            &mut self.evidence,
+        )
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
@@ -691,7 +676,7 @@ impl<P: Ports> Job<P> {
         // Preserve the original app hint. History's focused field is unrelated.
         let mut focus = Focus::default();
         focus.app.app_name = item.app;
-        self.evidence.insert("app".into(), json!(focus.app));
+        self.evidence.insert("app".into(), app_metadata(&focus));
         let outcome = if let Some(samples) = samples {
             self.retry_audio(&focus, &samples).await
         } else {
@@ -755,7 +740,7 @@ impl<P: Ports> Job<P> {
         self.evidence.insert(
             "target".into(),
             json!({
-                "lookup": focus.lookup, "read_error": focus.read_error,
+                "lookup": focus.lookup,"retries":focus.lookup_retries, "read_error": focus.read_error,
                 "app_id": focus.app.app_id, "pid": focus.app.pid,
                 "selection_utf16": focus.state.selection,
                 "selected_text_available": focus.state.selected_text.is_some(),
@@ -763,11 +748,16 @@ impl<P: Ports> Job<P> {
             }),
         );
         self.evidence.insert("field".into(), json!(focus.info));
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = &focus.field {
+            self.evidence
+                .insert("capture_id".into(), json!(handle.capture_id()));
+        }
     }
 
     fn note_focus(&mut self, focus: &Focus) {
         self.note_target(focus);
-        self.evidence.insert("app".into(), json!(focus.app));
+        self.evidence.insert("app".into(), app_metadata(focus));
     }
 
     async fn polish(
@@ -845,7 +835,45 @@ impl<P: Ports> Job<P> {
             }),
         );
         self.evidence
-            .insert("focus_at_paste".into(), json!(target.app));
+            .insert("focus_at_paste".into(), app_metadata(target));
+        if matches!(action, Action::SpellCheck | Action::SolveMath) {
+            self.mark("paste_started");
+            let (original, source) = self
+                .original
+                .take()
+                .context("Original selection unavailable.")?;
+            let reason = if self
+                .snapshot
+                .settings
+                .is_excluded(target.app.app_name.as_deref(), target.app.app_id.as_deref())
+            {
+                Some("excluded")
+            } else {
+                original.replacement_block(target, &source)
+            };
+            let mut steps = duma_platform::ClipboardTimings::new();
+            let result = if let Some(reason) = reason {
+                Err(anyhow!(reason))
+            } else {
+                self.ports
+                    .replace(text, &original, &source, &mut steps)
+                    .inspect_err(|_| {
+                        self.evidence
+                            .insert("failed_paste_timings".into(), json!(steps));
+                    })
+            };
+            self.mark("paste_finished");
+            self.evidence.insert(
+                "target_check".into(),
+                json!(reason.unwrap_or(if result.is_err() {
+                    "dispatch_blocked"
+                } else {
+                    "matched"
+                })),
+            );
+            let report = result.context("Couldn't safely replace. Use Paste last.")?;
+            return Ok(self.record_delivery(report));
+        }
         ensure!(
             !target.info.is_secure,
             "Duma won’t paste into a password field."
@@ -874,6 +902,10 @@ impl<P: Ports> Job<P> {
             self.evidence
                 .insert("failed_paste_timings".into(), json!(steps));
         })?;
+        Ok(self.record_delivery(report))
+    }
+
+    fn record_delivery(&mut self, report: InsertReport) -> InsertReport {
         let start = self.timings["paste_started"];
         let released = self.timings.get("key_released").copied();
         let sent = start + u128::from(report.paste_sent_ms);
@@ -895,8 +927,12 @@ impl<P: Ports> Job<P> {
                     .insert("release_to_observed_ms", observed.saturating_sub(released));
             }
         }
-        Ok(report)
+        report
     }
+}
+
+fn app_metadata(focus: &Focus) -> Value {
+    json!({"app_name":focus.app.app_name,"app_id":focus.app.app_id,"pid":focus.app.pid})
 }
 
 fn wav_spec() -> hound::WavSpec {
