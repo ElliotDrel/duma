@@ -207,23 +207,6 @@ pub(super) fn variants(
     (labels, options)
 }
 
-/// Snapshot the independent Math branch once, after delivery. Restoring a
-/// saved version later never invokes today's solver on yesterday's input.
-pub(crate) fn alternate_math(original: &str, before: &str) -> Option<String> {
-    if before == original || before.strip_prefix(' ') == Some(original) {
-        return None;
-    }
-    if !crate::math::same_written_equations(before, original) {
-        return None;
-    }
-    let solved = crate::math::finish(
-        original.to_owned(),
-        crate::math::Mode::Inline(true),
-        &mut serde_json::Map::new(),
-    );
-    (solved != original).then_some(solved)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,9 +245,9 @@ mod tests {
             &json!({
                 "steps":[["Spelling", clean], ["Dictionary", before], ["Math", solved]],
                 "dictionary_raw":expanded,
-                "raw_math":alternate_math(raw, before),
-                "dictionary_math":alternate_math(expanded, before),
-                "clean_math":alternate_math(clean, before)
+                "raw_math":format!("{raw}4"),
+                "dictionary_math":format!("{expanded}4"),
+                "clean_math":format!("{clean}4")
             }),
         );
         assert_eq!(variants[4].as_deref(), Some(" teh myemail total 2+2=4"));
@@ -273,8 +256,6 @@ mod tests {
             variants[6].as_deref(),
             Some(" teh writer42@example.org total 2+2=4")
         );
-        assert_eq!(alternate_math("2+3=", before), None);
-        assert_eq!(alternate_math("2+2= and 1+1=", before), None);
     }
 
     #[test]

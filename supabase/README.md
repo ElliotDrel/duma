@@ -13,6 +13,9 @@ hints of at most 128 characters each. The Responses input and its stored trace
 include these terms. Shortcut rules and pending correction evidence stay local.
 The token endpoint carries no dictionary. The desktop configures keywords
 when it opens each transcription session.
+
+Spell check and dictation can include optional `literal_ranges`, ordered half-open UTF-16 offsets into the original plain selection or transcript. For valid ranges the function sends temporary markers to the model and restores each literal before writing the run result or answering the client. Invalid or reordered markers fail the request. The raw provider trace can contain markers. The run input and output remain readable by installed versions. Older servers ignore the extra field, so the desktop also checks the returned literals. No attributed editor data is part of this request.
+
 Traces start at deployment. Earlier runs
 retain their summaries. Signed-in users can read only their own traces.
 Pushing desktop changes to `main` does not deploy these functions.
@@ -21,6 +24,9 @@ Pushing desktop changes to `main` does not deploy these functions.
 with `store: true`. Only a confirmed save permits the provider call. A refusal,
 timeout or database outage stops the request. The [claim migration](migrations/20261226000000_claim_openai_call.sql)
 keeps a late initial write from replacing a completed run or its attempts.
+A polish request makes at most one provider call. A timeout, network failure
+or error response cannot prove that the request was never processed. Only
+an explicit retry can initiate another call.
 The final write records the run summary and every attempt
 in `openai_calls`, including timing, status, request and response IDs and the complete successful
 response with usage. Errors keep structured codes instead of messages that can

@@ -14,6 +14,7 @@ audio = ["dep:handy-recorder", "dep:objc2-core-audio"]
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
+unicode-segmentation = "1"
 handy-keys = "0.3.5"
 handy-recorder = { version = "0.1.1", optional = true }
 

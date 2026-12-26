@@ -91,6 +91,7 @@ fn shortcuts_survive_provider_failure_and_model_changes_with_original_saved() {
         rows.iter()
             .all(|r| r.original.as_deref() == Some("aky flow"))
     );
+    assert_eq!(rows[0].polish, Some("rejected"));
     assert_eq!(rows.last().unwrap().stages, ["Dictionary"]);
     assert!(rows.iter().all(|r| r.variant(0) == Some("aky flow")));
     assert!(rig.runs().iter().all(|run| {
@@ -101,6 +102,26 @@ fn shortcuts_survive_provider_failure_and_model_changes_with_original_saved() {
             == 1
     }));
     assert_eq!(rig.fake.world().requests.len(), 3);
+}
+
+#[test]
+fn fallback_shortcuts_never_bypass_the_original_selection_checks() {
+    for change in [TargetChange::Range, TargetChange::Secure] {
+        let rig = Rig::new();
+        save(&rig, "Akiflow", Some("aky flow"));
+        {
+            let mut w = rig.fake.world();
+            w.selection = "aky flow".into();
+            w.change = change;
+            w.model_error = Some(Error::Offline);
+        }
+        rig.press(Action::SpellCheck);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        let w = rig.fake.world();
+        assert_eq!(w.selection, "aky flow");
+        assert_eq!(w.requests.len(), 1);
+        assert!(w.pastes.is_empty());
+    }
 }
 
 #[test]
@@ -196,6 +217,61 @@ fn four_named_steps_retain_every_choice_and_the_final_answer_offsets() {
     assert_eq!(evidence["math_ranges"], json!([[end - 1, end]]));
     assert_eq!(evidence["math_undo"], json!([[[end - 1, end, ""]]]));
     assert_eq!(rig.fake.world().requests.len(), 1);
+}
+
+#[test]
+fn literal_shortcuts_and_equations_survive_both_writing_paths_and_versions() {
+    let reference = "[myemail 💬](https://example.org/2+2=)";
+    let replacement = "[contact](https://example.org/8+9=)";
+    let source = format!("hello myemail {reference} total 3+4=");
+    let cleaned = source.replacen("hello", "Hello", 1);
+    for action in [Action::SpellCheck, Action::Dictate] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_spell_check = true;
+        settings.math_dictation = true;
+        rig.engine.set_settings(settings).unwrap();
+        save(&rig, replacement, Some("myemail"));
+        rig.fake.world().answer.clone_from(&cleaned);
+        let event = if action == Action::SpellCheck {
+            rig.fake.world().selection.clone_from(&source);
+            rig.press(action);
+            rig.finish()
+        } else {
+            rig.fake.world().live.text.clone_from(&source);
+            rig.dictate()
+        };
+        let expected = format!("Hello {replacement} {reference} total 3+4=7");
+        rig.assert_pasted(&event, &expected);
+        let rows = history_of(&rig);
+        assert_eq!(rows[0].variant(4), Some(format!("{source}7").as_str()));
+        assert_eq!(rows[0].variant(5), Some(format!("{cleaned}7").as_str()));
+        assert_eq!(rows[0].variant(7), Some(expected.as_str()));
+        let runs = rig.runs();
+        let evidence = &runs[0]["evidence"];
+        let end = expected.encode_utf16().count();
+        assert_eq!(evidence["math_ranges"], json!([[end - 1, end]]));
+        assert_eq!(evidence["math_undo"], json!([[[end - 1, end, ""]]]));
+        assert_eq!(evidence["dictionary_rules"].as_array().unwrap().len(), 1);
+        assert!(!evidence["steps"].to_string().contains("__DUMA_KEEP_"));
+        let start = "hello myemail ".encode_utf16().count();
+        let world = rig.fake.world();
+        assert_eq!(world.requests.len(), 1);
+        assert_eq!(
+            world.requests[0]["literal_ranges"],
+            json!([[start, start + reference.encode_utf16().count()]])
+        );
+    }
+}
+
+#[test]
+fn an_old_server_cannot_change_the_case_of_a_dictated_address() {
+    let rig = Rig::new();
+    save(&rig, "Akiflow", Some("aky"));
+    rig.fake.world().live.text = "writer@example.org uses aky".into();
+    rig.fake.world().answer = "Writer@example.org uses aky.".into();
+    rig.assert_pasted(&rig.dictate(), "writer@example.org uses Akiflow");
+    assert_eq!(history_of(&rig)[0].polish, Some("rejected"));
 }
 
 #[test]

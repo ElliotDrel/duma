@@ -1,6 +1,27 @@
 //! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context,
 //! UTF-16 conversions.
 
+use regex::Regex;
+use std::sync::LazyLock;
+
+// One definition for model masking, dictionary rules and local math.
+pub(crate) static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?x)
+    ```(?s:.*?)```|`[^`\n]+`
+    |\[[^\]\r\n]*\]\((?:\\.|[^\s()\\]|\([^()\s]*\))+\)
+    |[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+
+    |["'](?:[A-Za-z]:\\|\\\\|~?/|\.\.?/)[^"'\r\n]+["']
+    |(?:[A-Za-z]:\\|\\\\|~/|\.\.?/|\B/[A-Za-z_.]|[A-Za-z_][\w.-]*/(?:[\w.-]+/|[\w-]+\.[\w-]+))[^\s"<>]*
+    |\b[\w.+-]+@[\w.-]+\.\w+\b
+    |\b[\w-]*[_][\w-]+\b
+    |\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b
+    |\b[A-Za-z0-9_]{20,}\b
+"#,
+    )
+    .expect("literal patterns")
+});
+
 /// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
 pub(crate) fn is_terminal(app: &duma_platform::AppContext) -> bool {
     const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
@@ -110,7 +131,6 @@ fn amount(words: &[String]) -> Option<(usize, usize)> {
 }
 
 fn arithmetic(text: &str) -> bool {
-    use std::sync::LazyLock;
     static BARE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"[0-9)]\s*(?:[-+*/×÷−]\s*[-+0-9(]|%)").expect("bare arithmetic")
     });
@@ -118,7 +138,6 @@ fn arithmetic(text: &str) -> bool {
 }
 
 fn expand_symbols(text: &str) -> String {
-    use std::sync::LazyLock;
     static GROUPED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b[0-9]{1,3}(?:,[0-9]{3})+\b").expect("grouped number")
     });
@@ -485,6 +504,13 @@ fn natural_cleanup(input: &[String], mut target: &[String], output: &str) -> boo
 }
 
 pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+    if LITERAL
+        .find_iter(transcript)
+        .map(|m| m.as_str())
+        .ne(LITERAL.find_iter(output).map(|m| m.as_str()))
+    {
+        return Err("output changed a link, reference or code fragment".into());
+    }
     meaning_guard(transcript, output, Input::Dictation)
 }
 
@@ -494,11 +520,11 @@ pub(crate) fn spell_guard(selection: &str, output: &str) -> Result<(), String> {
 
 /// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
 pub(crate) fn rules_cleanup(transcript: &str) -> String {
-    // Capitalization can rename a variable in a supplied equation.
-    if transcript.contains('=') {
+    // Capitalization can rename a variable, path or address.
+    let text = transcript.trim();
+    if transcript.contains('=') || LITERAL.find(text).is_some_and(|m| m.start() == 0) {
         return transcript.to_owned();
     }
-    let text = transcript.trim();
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -522,28 +548,19 @@ pub(crate) fn join_with_before(before_cursor: Option<&str>, output: &str) -> Str
     }
 }
 
-/// Text before the selection, the selection and the text after, each side bounded to `chars` characters.
-pub(crate) fn context_around(
-    text: &str,
-    selection: Option<(usize, usize)>,
-    chars: usize,
-) -> (String, String, String) {
-    use duma_platform::utf16_to_byte;
-
-    let (a, b) = match selection {
-        Some((start, len)) => (
-            utf16_to_byte(text, start),
-            utf16_to_byte(text, start.saturating_add(len)),
-        ),
-        None => (text.len(), text.len()),
-    };
-    let start = text[..a]
+/// Both dictation context and cursor spacing need only the preceding characters.
+/// Skip the selection and following text entirely, regardless of their size.
+pub(crate) fn before_cursor(text: &str, selection: Option<(usize, usize)>, chars: usize) -> &str {
+    let end = selection.map_or(text.len(), |(offset, _)| {
+        duma_platform::utf16_to_byte(text, offset)
+    });
+    let before = &text[..end];
+    let start = before
         .char_indices()
         .rev()
         .nth(chars)
         .map_or(0, |(i, c)| i + c.len_utf8());
-    let after = text[b..].chars().take(chars).collect();
-    (text[start..a].to_owned(), text[a..b].to_owned(), after)
+    &before[start..]
 }
 
 #[cfg(test)]
@@ -880,34 +897,11 @@ mod tests {
     }
 
     #[test]
-    fn selection_end_clamps_even_when_the_reported_length_overflows() {
-        let (before, selected, after) = context_around("a😀b", Some((1, usize::MAX)), 1);
-        assert_eq!(
-            (before.as_str(), selected.as_str(), after.as_str()),
-            ("a", "😀b", "")
-        );
-    }
-
-    #[test]
-    fn context_counts_characters_around_utf16_offsets() {
-        assert_eq!(
-            context_around("x😀b🌿c", Some((3, 1)), 1),
-            ("😀".into(), "b".into(), "🌿".into())
-        );
-        assert_eq!(
-            context_around("x😀", None, 0),
-            (String::new(), String::new(), String::new())
-        );
-    }
-
-    #[test]
-    fn context_is_bounded() {
-        let (before, selected, after) = context_around("abcdefghij", Some((4, 2)), 3);
-        assert_eq!(
-            (before.as_str(), selected.as_str(), after.as_str()),
-            ("bcd", "ef", "ghi")
-        );
-        let (before, selected, _) = context_around("abc", None, 10);
-        assert_eq!((before.as_str(), selected.as_str()), ("abc", ""));
+    fn cursor_context_is_bounded_and_never_needs_the_selection_end() {
+        assert_eq!(before_cursor("a\u{1f600}b", Some((1, usize::MAX)), 1), "a");
+        assert_eq!(before_cursor("x\u{1f600}b", Some((3, 1)), 1), "\u{1f600}");
+        assert_eq!(before_cursor("x\u{1f600}", None, 0), "");
+        assert_eq!(before_cursor("abcdefghij", Some((4, 2)), 3), "bcd");
+        assert_eq!(before_cursor("abc", None, 10), "abc");
     }
 }

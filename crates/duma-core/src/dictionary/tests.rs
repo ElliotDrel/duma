@@ -27,6 +27,8 @@ fn rules_use_earliest_longest_whole_phrases_and_skip_protected_tokens() {
         "aky\u{301}",
         "a\u{301}ky",
         "https://example.org/aky",
+        "[aky notes](https://example.org/path)",
+        r#""C:\parent folder\some aky files""#,
         "aky@example.org",
         "myemail_name",
         "\x60aky flow\x60",

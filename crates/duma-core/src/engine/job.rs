@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::Ports;
+use super::protected::{self, alternate_math};
 use super::recording::{self, Capture, Chunks};
 use super::selection::{self, capture};
 use super::{Action, Level, Recording, State, UiEvent};
@@ -65,6 +66,7 @@ enum Audio {
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
 pub(super) enum Ready {
+    Cancelled,
     Paste(String),
     Unchanged,
 }
@@ -126,7 +128,7 @@ impl<P: Ports> Job<P> {
         let ui = std::sync::Arc::clone(&self.snapshot.ui);
         let id = self.id;
         self.snapshot.ui = std::sync::Arc::new(move |event| {
-            if *current.borrow() == id {
+            if *current.borrow() == id || matches!(event, UiEvent::Formatting { .. }) {
                 ui(event);
             }
         });
@@ -185,12 +187,12 @@ impl<P: Ports> Job<P> {
                         .state
                         .text
                         .as_deref()
-                        .map(|value| text::context_around(value, target.state.selection, 1).0);
+                        .map(|value| text::before_cursor(value, target.state.selection, 1));
                     self.note_cleanup(&text);
                     text = self.replace_shortcuts(text);
-                    let spaced = text::join_with_before(before.as_deref(), &text);
+                    let spaced = text::join_with_before(before, &text);
                     self.step("Cursor spacing", &text, &spaced);
-                    text = self.finish_dictation(spaced);
+                    text = self.finish_inline(spaced, self.snapshot.settings.math_dictation);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
                 let original = matches!(
@@ -221,7 +223,7 @@ impl<P: Ports> Job<P> {
             }
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
-            None => Ok(Outcome::Cancelled),
+            None | Some(Ok(Ready::Cancelled)) => Ok(Outcome::Cancelled),
         };
         result.unwrap_or_else(|error| {
             if error.chain().len() > 1 {
@@ -351,17 +353,16 @@ impl<P: Ports> Job<P> {
                         .first()
                         .filter(|(label, _)| *label != "Dictionary")
                         .map(|(_, text)| text);
-                    data["evidence"]["dictionary_math"] =
-                        json!(history::alternate_math(&raw, before));
+                    data["evidence"]["dictionary_math"] = json!(alternate_math(&raw, before));
                     data["evidence"]["clean_math"] =
-                        json!(clean.and_then(|clean| history::alternate_math(clean, before)));
+                        json!(clean.and_then(|clean| alternate_math(clean, before)));
                 }
             }
             if let [.., (_, before), ("Math", _)] = self.steps.as_slice()
                 && let Some(input) = data["evidence"]["transcript"]["text"]
                     .as_str()
                     .or_else(|| data["evidence"]["spell_input"].as_str())
-                && let Some(solved) = history::alternate_math(input, before)
+                && let Some(solved) = alternate_math(input, before)
             {
                 data["evidence"]["raw_math"] = json!(solved);
             }
@@ -476,6 +477,10 @@ impl<P: Ports> Job<P> {
             && matches!(recording::marker(paths, run.id).try_exists(), Ok(false))
             && matches!(history::local_paste(paths, run.id), Ok(None))
         {
+            ensure!(
+                raw || !run.text.contains(protected::PREFIX),
+                "That result contains protected references. Use History on the original device."
+            );
             // Only use the server for missing rows or a failed model request.
             if let Some(transcript) = &run.transcript {
                 last.dictation = Some((run.id, transcript.clone()));
@@ -590,15 +595,13 @@ impl<P: Ports> Job<P> {
                 "spell check"
             }
         );
+        let protected = protected::Protected::new(&source)?;
         if action == Action::SolveMath {
-            let output = math::finish(source.clone(), math::Mode::Selection, &mut self.evidence);
+            let output =
+                protected::finish(source.clone(), math::Mode::Selection, &mut self.evidence)?;
             self.step("Math", &source, &output);
             self.evidence.insert("selection".into(), json!(source));
-            if output == source {
-                return Ok(Ready::Unchanged);
-            }
-            self.original = Some((focus, source));
-            return Ok(Ready::Paste(output));
+            return self.ready_edit(focus, source, output).await;
         }
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
@@ -622,7 +625,7 @@ impl<P: Ports> Job<P> {
                 );
                 bail!("Spell check may have changed the meaning. The selection is unchanged.");
             }
-            Ok(output)
+            protected.corrected(&output)
         });
         let output = match result {
             Ok(text) => {
@@ -639,10 +642,52 @@ impl<P: Ports> Job<P> {
             }
             Err(error) => return Err(error),
         };
-        let output = self.apply_math(output, math::Mode::Inline(solve));
+        let output = self.finish_inline(output, solve);
+        self.ready_edit(focus, source, output).await
+    }
+
+    async fn ready_edit(
+        &mut self,
+        mut focus: Focus,
+        source: String,
+        output: String,
+    ) -> Result<Ready> {
         if output == source {
             return Ok(Ready::Unchanged);
         }
+        // AX and AppKit can block. The hotkey loop must still accept
+        // cancellation and a concurrent dictation during style projection.
+        let ports = self.ports.clone();
+        let settings = self.snapshot.settings.clone();
+        let (focus, source, output, ask) = tokio::task::spawn_blocking(move || {
+            let ask = if ports.preserves_format(&mut focus, &source, &output) {
+                false
+            } else {
+                let current = capture(&ports, &settings);
+                focus.replacement_block(&current, &source).is_none()
+                    && !settings.is_excluded(
+                        current.app.app_name.as_deref(),
+                        current.app.app_id.as_deref(),
+                    )
+            };
+            (focus, source, output, ask)
+        })
+        .await?;
+        if ask {
+            let allow = super::choice::ask(&self.snapshot.ui, self.id).await;
+            self.evidence.insert("plain_approved".into(), json!(allow));
+            if !allow {
+                return Ok(Ready::Cancelled);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let focus = {
+            let mut focus = focus;
+            if ask {
+                focus.allow_plain_replacement();
+            }
+            focus
+        };
         self.original = Some((focus, source));
         Ok(Ready::Paste(output))
     }
@@ -680,7 +725,11 @@ impl<P: Ports> Job<P> {
             let focus = selection::capture_with_permission(&desktop, &settings, |permitted| {
                 let _ = allow.send(Some(permitted));
             });
-            (focus, Instant::now())
+            let before = focus.state.text.as_deref().map(|value| {
+                text::before_cursor(value, focus.state.selection, config::MODEL_CONTEXT_CHARS)
+                    .to_owned()
+            });
+            (focus, before, Instant::now())
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let mut chunks = Chunks::live(tx);
@@ -730,14 +779,10 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Transcription;
         self.working("Transcribing");
         let spoken = self.transcript(&mut live).await?;
-        let (focus, focused) = focus.await?;
+        let (focus, before_cursor, focused) = focus.await?;
         self.timings
             .insert("focus_ready", focused.duration_since(self.at).as_millis());
         self.note_focus(&focus);
-        let before_cursor =
-            focus.state.text.as_deref().map(|t| {
-                text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
-            });
         self.stage = Stage::Polish;
         self.working("Cleaning up");
         let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
@@ -836,54 +881,36 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn finish_dictation(&mut self, text: String) -> String {
-        self.apply_math(
-            text,
-            math::Mode::Inline(self.snapshot.settings.math_dictation),
-        )
-    }
-
-    fn apply_math(&mut self, text: String, mode: math::Mode) -> String {
-        if matches!(mode, math::Mode::Inline(false)) || !text.contains('=') {
+    fn finish_inline(&mut self, text: String, enabled: bool) -> String {
+        let mode = math::Mode::Inline(enabled);
+        if !enabled || !text.contains('=') {
             return math::finish(text, mode, &mut self.evidence);
         }
-        let output = math::finish(text.clone(), mode, &mut self.evidence);
+        let Ok(output) = protected::finish(text.clone(), mode, &mut self.evidence) else {
+            // A mask collision cannot authorize edits to a document literal.
+            self.evidence
+                .insert("math_status".into(), json!("protected"));
+            return text;
+        };
         self.step("Math", &text, &output);
         output
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
-        // Short, punctuated speech is already usable. Don't let optional cleanup
-        // hold it for several seconds. Longer passages keep the full cleanup window.
-        let spoken_equation = self.snapshot.settings.math_dictation
-            && (spoken.contains('=')
-                || spoken.split(|c: char| !c.is_alphabetic()).any(|word| {
-                    word.eq_ignore_ascii_case("equals") || word.eq_ignore_ascii_case("equal")
-                }));
+        // Match the live transcript's three-second completion budget. Waiting
+        // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
-        let polished = if !spoken_equation
-            && spoken.ends_with(['.', '?', '!'])
-            && spoken.split_whitespace().count() <= 20
-        {
-            tokio::time::timeout(Duration::from_millis(1200), polish)
-                .await
-                .inspect_err(|_| self.mark("polish_timeout"))
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            polish.await.ok()
-        };
-        // The user already spoke. A failed or rejected polish still delivers their words.
-        match polished {
-            Some(cleaned) => match text::dictation_guard(spoken, &cleaned) {
-                Ok(()) => cleaned,
+        match tokio::time::timeout(Duration::from_secs(3), polish).await {
+            Ok(Ok(cleaned)) => match text::dictation_guard(spoken, &cleaned) {
+                Ok(()) => return cleaned,
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
-                    text::rules_cleanup(spoken)
                 }
             },
-            None => text::rules_cleanup(spoken),
+            Err(_) => self.mark("polish_timeout"),
+            Ok(Err(_)) => {}
         }
+        text::rules_cleanup(spoken)
     }
 
     /// A retry has no live destination. Never capture the current field or paste.
@@ -971,7 +998,8 @@ impl<P: Ports> Job<P> {
                 self.note_cleanup(output_text.trim());
                 let output_text = self.replace_shortcuts(output_text.trim().to_owned());
                 Outcome::Retried {
-                    output_text: self.finish_dictation(output_text),
+                    output_text: self
+                        .finish_inline(output_text, self.snapshot.settings.math_dictation),
                 }
             }
             other => other,
@@ -1071,9 +1099,13 @@ impl<P: Ports> Job<P> {
         if !hints.is_empty() {
             context["vocabulary"] = json!(hints);
         }
+        let ranges = protected::ranges(text);
         self.reserve_result().await??;
         self.mark("polish_sent");
-        let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        let mut body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        if !ranges.is_empty() {
+            body["literal_ranges"] = json!(ranges);
+        }
         self.mark("access_started");
         let result = self
             .snapshot
@@ -1083,7 +1115,11 @@ impl<P: Ports> Job<P> {
                     .insert("http_started", self.at.elapsed().as_millis());
             })
             .await;
-        self.mark("polish_done");
+        self.mark(if matches!(result, Err(backend::Error::Timeout)) {
+            "polish_timeout"
+        } else {
+            "polish_done"
+        });
         let failure = "Spell check failed, so try again.";
         let polished = result.map_err(|error| {
             self.evidence
@@ -1095,13 +1131,20 @@ impl<P: Ports> Job<P> {
         }
         self.evidence.insert("model".into(), json!(polished.model));
         let output = text::strip_wrapping(&polished.text);
-        ensure!(!output.trim().is_empty(), failure);
+        if output.trim().is_empty() {
+            self.evidence.insert("polish_error".into(), json!("Empty"));
+            bail!(failure);
+        }
         // Only the writer may trigger or remove an unconditional shortcut.
         // A model that changes the set of matches cannot control local expansion.
         if !self.dictionary.preserves(text, &output) {
             self.evidence
                 .insert("dictionary_fallback".into(), json!(true));
-            return Ok(text.into());
+            self.evidence.insert(
+                "guard_rejected".into(),
+                json!("output changed a dictionary term or shortcut"),
+            );
+            bail!("AI changed a dictionary term or shortcut.");
         }
         Ok(output)
     }
@@ -1117,6 +1160,9 @@ impl<P: Ports> Job<P> {
         );
         self.evidence
             .insert("focus_at_paste".into(), app_metadata(target));
+        // Serialize account revocation with both kinds of clipboard delivery.
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let _lease = session.lease(self.snapshot.owner)?;
         if matches!(action, Action::SpellCheck | Action::SolveMath) {
             self.mark("paste_started");
             let (original, source) = self
@@ -1159,8 +1205,6 @@ impl<P: Ports> Job<P> {
             !target.info.is_secure,
             "Duma won’t paste into a password field."
         );
-        let session = std::sync::Arc::clone(&self.snapshot.session);
-        let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
             self.mark("clipboard_recovery_started");
             let recovered = self.ports.clipboard(text);
