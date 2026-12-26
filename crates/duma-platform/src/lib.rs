@@ -6,6 +6,8 @@
 
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(any(test, target_os = "macos"))]
+mod formatting;
 #[cfg(target_os = "macos")]
 pub mod globe;
 pub mod hotkeys;
@@ -94,6 +96,8 @@ pub struct FieldInfo {
 /// Everything known about where the user is typing.
 #[derive(Debug, Default)]
 pub struct Focus {
+    #[cfg(target_os = "macos")]
+    formatting: native::rich::Formatting,
     /// How the field was identified, without recording its contents.
     pub lookup: &'static str,
     pub lookup_retries: usize,

@@ -22,6 +22,7 @@ enum TargetChange {
     #[default]
     None,
     DifferentField,
+    NeedsPlain,
     Range,
     Secure,
     Unreadable,
@@ -266,6 +267,9 @@ impl Ports for Fake {
     }
     fn trusted(&self) -> bool {
         !self.world().listener.denied
+    }
+    fn preserves_format(&self, _: &mut Focus, _: &str, _: &str) -> bool {
+        self.world().change != TargetChange::NeedsPlain
     }
     fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport> {
         let mut current = self.focus();
@@ -655,6 +659,49 @@ fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
 }
 
 #[test]
+fn a_missing_reference_blocks_delivery_and_never_sends_the_destination() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "teh [Assistant quote](t3-citation://v1/a)".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.pastes.len(), 0);
+    assert_eq!(w.requests[0]["text"], "teh __DUMA_KEEP_0__");
+}
+
+#[test]
+fn formatting_approval_is_specific_to_the_unchanged_selection() {
+    for (allow, moved) in [(false, false), (true, false), (true, true)] {
+        let rig = Rig::new();
+        rig.fake.world().change = TargetChange::NeedsPlain;
+        rig.fake.world().selection = "helo".into();
+        rig.press(Action::SpellCheck);
+        let UiEvent::Formatting { run_id } = rig.finish() else {
+            panic!("expected plain text choice")
+        };
+        answer_formatting(Uuid::now_v7(), FormattingChoice::Plain);
+        if moved {
+            rig.fake.world().before.push('x');
+        }
+        answer_formatting(
+            run_id,
+            if allow {
+                FormattingChoice::Plain
+            } else {
+                FormattingChoice::Cancel
+            },
+        );
+        let event = rig.finish();
+        if allow && !moved {
+            rig.assert_pasted(&event, "Hello, world!");
+        } else {
+            assert_eq!(rig.fake.world().pastes.len(), 0);
+        }
+        assert_eq!(rig.fake.world().requests.len(), 1);
+    }
+}
+
+#[test]
 fn spell_check_replaces_selection() {
     let rig = Rig::new();
     rig.fake.world().selection = "  helo world\r\n".into();
@@ -675,7 +722,7 @@ fn spell_check_replaces_selection() {
     assert!(t.get("release_to_observed_ms").is_none());
     assert!(t["selection_ready"].is_number());
     let w = rig.fake.world();
-    assert_eq!(w.before, "Hello, world!");
+    assert_eq!(w.before, "  Hello, world!\r\n");
     assert_eq!(w.selection.len(), 0);
     assert_eq!(w.requests[0]["text"], "  helo world\r\n");
     assert_eq!(w.requests[0]["mode"], "spellcheck");

@@ -64,6 +64,7 @@ enum Audio {
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
 pub(super) enum Ready {
+    Cancelled,
     Paste(String),
     Unchanged,
 }
@@ -172,7 +173,7 @@ impl<P: Ports> Job<P> {
             }
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
-            None => Ok(Outcome::Cancelled),
+            None | Some(Ok(Ready::Cancelled)) => Ok(Outcome::Cancelled),
         };
         let outcome = result.unwrap_or_else(|error| {
             if error.chain().len() > 1 {
@@ -306,6 +307,10 @@ impl<P: Ports> Job<P> {
                 if let Some(item) = &local {
                     text.clone_from(&item.text);
                 }
+                ensure!(
+                    raw || !text.contains(super::protected::PREFIX),
+                    "That result contains protected references. Use History on the original device."
+                );
                 if let Some(mut transcript) = run.transcript {
                     if let Some(item) = local {
                         transcript = item.original.unwrap_or(transcript);
@@ -403,34 +408,65 @@ impl<P: Ports> Job<P> {
                 "spell check"
             }
         );
+        let protected = super::protected::Protected::new(&source)?;
         if action == Action::SolveMath {
-            let output = if source.contains('=') {
-                self.solve_math(&source)
+            let output = if protected.text.contains('=') {
+                self.selection_math(&protected, &protected.text)?
             } else {
-                let output = crate::math::solve_selection(&source);
-                self.note_math(&source, usize::from(output != source), "whole_selection");
-                output
+                let output = crate::math::solve_selection(&protected.text);
+                self.note_math(
+                    &protected.text,
+                    usize::from(output != protected.text),
+                    "whole_selection",
+                );
+                protected.restore(&output)?
             };
             self.evidence.insert("selection".into(), json!(source));
-            if output == source {
-                return Ok(Ready::Unchanged);
-            }
-            self.original = Some((focus, source));
-            return Ok(Ready::Paste(output));
+            return self.ready_edit(focus, source, output).await;
         }
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
         self.evidence
             .insert("input_equals".into(), json!(source.matches('=').count()));
-        let result = self.polish("spellcheck", &source, &focus, None).await;
+        let result = self
+            .polish("spellcheck", &protected.text, &focus, None)
+            .await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let mut output = result?;
-        if self.snapshot.settings.math_spell_check {
-            output = self.solve_math(&output);
-        }
+        let cleaned = super::protected::layout(&protected.text, &result?)?;
+        let output = if self.snapshot.settings.math_spell_check {
+            self.selection_math(&protected, &cleaned)?
+        } else {
+            protected.restore(&cleaned)?
+        };
+        self.ready_edit(focus, source, output).await
+    }
+
+    async fn ready_edit(
+        &mut self,
+        mut focus: Focus,
+        source: String,
+        output: String,
+    ) -> Result<Ready> {
         if output == source {
             return Ok(Ready::Unchanged);
+        }
+        if !self.ports.preserves_format(&mut focus, &source, &output) {
+            let current = capture(&self.ports, &self.snapshot.settings);
+            if focus.replacement_block(&current, &source).is_none()
+                && !self.snapshot.settings.is_excluded(
+                    current.app.app_name.as_deref(),
+                    current.app.app_id.as_deref(),
+                )
+            {
+                let allow = super::choice::ask(&self.snapshot.ui, self.id).await;
+                self.evidence.insert("plain_approved".into(), json!(allow));
+                if !allow {
+                    return Ok(Ready::Cancelled);
+                }
+                #[cfg(target_os = "macos")]
+                focus.allow_plain_replacement();
+            }
         }
         self.original = Some((focus, source));
         Ok(Ready::Paste(output))
@@ -593,8 +629,17 @@ impl<P: Ports> Job<P> {
         );
     }
 
-    fn solve_math(&mut self, text: &str) -> String {
-        let (solved, ranges) = crate::math::solve(text);
+    fn selection_math(
+        &mut self,
+        protected: &super::protected::Protected<'_>,
+        text: &str,
+    ) -> Result<String> {
+        let (solved, ranges) = protected.solve(text)?;
+        self.record_ranges(text, &ranges);
+        Ok(solved)
+    }
+
+    fn record_ranges(&mut self, text: &str, ranges: &[(usize, usize)]) {
         self.note_math(
             text,
             ranges.len(),
@@ -607,12 +652,13 @@ impl<P: Ports> Job<P> {
         if !ranges.is_empty() {
             self.evidence.insert("math_ranges".into(), json!(ranges));
         }
-        solved
     }
 
     fn finish_dictation(&mut self, text: String) -> String {
         if self.snapshot.settings.math_dictation {
-            self.solve_math(&text)
+            let (solved, ranges) = crate::math::solve(&text);
+            self.record_ranges(&text, &ranges);
+            solved
         } else {
             text
         }

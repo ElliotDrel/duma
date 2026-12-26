@@ -261,6 +261,15 @@ fn deliver(
     report.clipboard_formats_backed_up = backup.format_count();
 
     let step = Instant::now();
+    #[cfg(target_os = "macos")]
+    let ours = {
+        let rtf = source.and(target.formatting.result.as_deref());
+        if rtf.is_some() {
+            report.method = "attributed_rtf";
+        }
+        native::set_clipboard_payload(text, &backup, rtf)?
+    };
+    #[cfg(not(target_os = "macos"))]
     let ours = native::set_clipboard_text(text, &backup)?;
     report.clipboard_write_ms = crate::duration_ms(step.elapsed());
     let step = Instant::now();

@@ -49,6 +49,19 @@ function Overlay() {
     return () => { window.clearTimeout(dismiss); void unlisten.then(f => f()); void meter.then(f => f()); };
   }, []);
 
+  if (!review && event.type === "formatting") {
+    const choose = (choice: "plain" | "cancel") => {
+      void invoke("formatting_choice", { runId: event.run_id, choice });
+      setEvent({ type: "idle" });
+    };
+    return <div className="stage">
+      <div className="pill formatting" role="group" aria-label="Replacement formatting">
+        <span>Formatting may be lost.</span>
+        <button onClick={() => choose("cancel")}>Cancel</button>
+        <button onClick={() => choose("plain")}>Replace as plain text</button>
+      </div>
+    </div>;
+  }
   const result = review ?? (event.type === "done" ? event : null);
   const status = secondary ?? (event === review ? null : event);
   if (!review && event.type === "idle") return null;

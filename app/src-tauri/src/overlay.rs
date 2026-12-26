@@ -213,6 +213,21 @@ fn hide_after(app: &AppHandle, delay: Duration) {
     }
 }
 
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects the calling window"
+)]
+pub(super) fn formatting_choice(
+    window: tauri::WebviewWindow,
+    run_id: uuid::Uuid,
+    choice: duma_core::engine::FormattingChoice,
+) {
+    if window.label() == LABEL {
+        duma_core::engine::answer_formatting(run_id, choice);
+    }
+}
+
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     // Secondary status fits inside the existing click-through recording window.
@@ -234,6 +249,7 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
     match event {
         UiEvent::ShowSettings | UiEvent::Level { .. } | UiEvent::Secondary { .. } => (),
         UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app, None),
+        UiEvent::Formatting { .. } => show(app, Some((430.0, 42.0))),
         UiEvent::Done { run_id, .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.
             show(app, run_id.map(|_| RESULT));

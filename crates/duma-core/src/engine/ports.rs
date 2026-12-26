@@ -30,6 +30,9 @@ pub(super) trait Ports: Clone + Send + 'static {
         trace: &mut duma_platform::CopyTrace,
     ) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
+    fn preserves_format(&self, _focus: &mut Focus, _source: &str, _output: &str) -> bool {
+        true
+    }
     fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport>;
     fn paste(
         &self,
@@ -166,6 +169,10 @@ impl Ports for Native {
         trace: &mut duma_platform::CopyTrace,
     ) -> Result<Option<String>> {
         duma_platform::capture_selection_via_clipboard(target, trace)
+    }
+    #[cfg(target_os = "macos")]
+    fn preserves_format(&self, focus: &mut Focus, source: &str, output: &str) -> bool {
+        focus.prepare_formatting(source, output)
     }
     fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport> {
         duma_platform::replace_selection(text, original, source)
