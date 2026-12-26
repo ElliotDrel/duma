@@ -74,7 +74,58 @@ pub struct Settings {
     pub capture: Capture,
 }
 
+// Device overrides are shared across accounts. Never copy legacy writing
+// preferences into a new profile or overwrite the old settings file.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Device {
+    microphone: Option<String>,
+    show_menu_bar_icon: bool,
+    hotkeys: Option<Hotkeys>,
+}
+
 impl Settings {
+    pub(crate) fn profile(
+        device: &crate::paths::Paths,
+        paths: &crate::paths::Paths,
+    ) -> Result<Self> {
+        let mut settings = Self::load(&paths.settings())?;
+        let overrides = device.root.join("device.json");
+        let path = if overrides.try_exists()? {
+            overrides
+        } else {
+            device.settings()
+        };
+        if path.try_exists()? {
+            let prefs: Device = serde_json::from_slice(&std::fs::read(path)?)?;
+            settings.microphone = prefs.microphone;
+            settings.show_menu_bar_icon = prefs.show_menu_bar_icon;
+            if let Some(mut keys) = prefs.hotkeys {
+                if keys.solve_math.is_empty() {
+                    keys.solve_math = Hotkeys::default().solve_math;
+                }
+                settings.hotkeys = keys;
+            }
+        }
+        Ok(settings)
+    }
+
+    pub(crate) fn save_profile(
+        &self,
+        device: &crate::paths::Paths,
+        paths: &crate::paths::Paths,
+    ) -> Result<()> {
+        let prefs = Device {
+            microphone: self.microphone.clone(),
+            show_menu_bar_icon: self.show_menu_bar_icon,
+            hotkeys: Some(self.hotkeys.clone()),
+        };
+        let tmp = device.root.join("device.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&prefs)?)?;
+        std::fs::rename(tmp, device.root.join("device.json"))?;
+        self.save(&paths.settings())
+    }
+
     /// Preserve malformed files before offering temporary defaults.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let bytes = match std::fs::read(path) {

@@ -26,7 +26,8 @@ ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-native-roots"] }
 hound = "3.5"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
-rusqlite = { version = "0.44.0", default-features = false }
+# Bundled: Windows has no system SQLite to link against.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 num-rational = "0.4.2"
 num-traits = "0.2.19"
 regex = "1"

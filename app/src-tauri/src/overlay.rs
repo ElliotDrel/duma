@@ -102,8 +102,13 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     clippy::fn_params_excessive_bools,
     reason = "Tauri injects the calling window"
 )]
-pub(super) fn feedback_editor(window: tauri::WebviewWindow, editing: bool) {
-    if window.label() != LABEL {
+pub(super) fn feedback_editor(
+    epoch: uuid::Uuid,
+    engine: tauri::State<'_, duma_core::engine::Engine>,
+    window: tauri::WebviewWindow,
+    editing: bool,
+) {
+    if window.label() != LABEL || engine.scoped(epoch).protected_paths().is_err() {
         return;
     }
     if editing {
@@ -232,7 +237,10 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         return;
     }
     match event {
-        UiEvent::ShowSettings | UiEvent::Level { .. } | UiEvent::Secondary { .. } => (),
+        UiEvent::AccountChanged
+        | UiEvent::ShowSettings
+        | UiEvent::Level { .. }
+        | UiEvent::Secondary { .. } => (),
         UiEvent::Listening | UiEvent::HandsFree | UiEvent::Working { .. } => show(app, None),
         UiEvent::Done { run_id, .. } => {
             // Paste shortcuts can complete without a preceding listening or working event.
