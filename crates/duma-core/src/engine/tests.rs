@@ -24,6 +24,7 @@ enum TargetChange {
     #[default]
     None,
     DifferentField,
+    NeedsPlain,
     Range,
     Secure,
     Unreadable,
@@ -289,6 +290,9 @@ impl Ports for Fake {
     }
     fn trusted(&self) -> bool {
         !self.world().listener.denied
+    }
+    fn preserves_format(&self, _: &mut Focus, _: &str, _: &str) -> bool {
+        self.world().change != TargetChange::NeedsPlain
     }
     fn replace(
         &self,
@@ -735,6 +739,66 @@ fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
 }
 
 #[test]
+fn an_old_server_dropping_a_reference_cannot_authorize_delivery() {
+    let rig = Rig::new();
+    rig.fake.world().selection = "teh [Assistant quote](t3-citation://v1/a)".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    let w = rig.fake.world();
+    assert_eq!(w.pastes.len(), 0);
+    assert_eq!(w.requests[0]["text"], w.selection);
+    assert_eq!(
+        w.requests[0]["literal_ranges"],
+        json!([[4, w.selection.encode_utf16().count()]])
+    );
+}
+
+#[test]
+fn a_meaning_change_is_rejected_before_asking_to_flatten_formatting() {
+    let rig = Rig::new();
+    rig.fake.world().change = TargetChange::NeedsPlain;
+    rig.fake.world().selection = "helo".into();
+    // The fake model adds a word that was never selected.
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn formatting_approval_is_specific_to_the_unchanged_selection() {
+    for (allow, moved) in [(false, false), (true, false), (true, true)] {
+        let rig = Rig::new();
+        rig.fake.world().change = TargetChange::NeedsPlain;
+        rig.fake.world().selection = "helo world".into();
+        rig.press(Action::SpellCheck);
+        let UiEvent::Formatting { run_id, open: true } = rig.finish() else {
+            panic!("expected plain text choice")
+        };
+        answer_formatting(Uuid::now_v7(), FormattingChoice::Plain);
+        if moved {
+            rig.fake.world().before.push('x');
+        }
+        answer_formatting(
+            run_id,
+            if allow {
+                FormattingChoice::Plain
+            } else {
+                FormattingChoice::Cancel
+            },
+        );
+        assert!(matches!(rig.next(),UiEvent::Formatting{run_id:id,open:false} if id==run_id));
+        let event = rig.finish();
+        if allow && !moved {
+            rig.assert_pasted(&event, "Hello, world!");
+        } else {
+            assert_eq!(rig.fake.world().pastes.len(), 0);
+        }
+        assert_eq!(rig.fake.world().requests.len(), 1);
+    }
+}
+
+#[test]
 fn spell_check_replaces_selection() {
     let rig = Rig::new();
     rig.fake.world().selection = "  helo world\r\n".into();
@@ -755,7 +819,7 @@ fn spell_check_replaces_selection() {
     assert!(t.get("release_to_observed_ms").is_none());
     assert!(t["selection_ready"].is_number());
     let w = rig.fake.world();
-    assert_eq!(w.before, "Hello, world!");
+    assert_eq!(w.before, "  Hello, world!\r\n");
     assert_eq!(w.selection.len(), 0);
     assert_eq!(w.requests[0]["text"], "  helo world\r\n");
     assert_eq!(w.requests[0]["mode"], "spellcheck");
@@ -1000,14 +1064,16 @@ fn spell_check_leaves_new_selection_or_caret_untouched() {
 }
 
 #[test]
-fn short_complete_dictation_survives_stalled_cleanup() {
+fn provider_timeout_is_distinct_from_a_failed_or_rejected_edit() {
     let rig = Rig::new();
-    let (tx, _rx) = mpsc::channel();
-    rig.fake.world().blocked = Some((Block::Model, tx));
+    rig.fake.world().model_error = Some(Error::Timeout);
     rig.fake.world().live.text = "The blue elephant is yellow.".into();
     rig.assert_pasted(&rig.dictate(), "The blue elephant is yellow.");
     let run = &rig.runs()[0];
     assert!(run["timings"]["polish_timeout"].is_number());
+    assert!(run["timings"]["polish_done"].is_null());
+    assert_eq!(history_of(&rig)[0].polish, Some("timeout"));
+    assert_eq!(rig.fake.world().requests.len(), 1);
     assert!(run["timings"]["release_to_paste_ms"].is_number());
     assert_eq!(rig.fake.world().pastes.len(), 1);
 }
@@ -1032,17 +1098,18 @@ fn second_dictation_starts_while_first_is_polishing_and_pastes_in_order() {
     let rig = Rig::new();
     let (tx, rx) = mpsc::channel();
     rig.fake.world().live.text = "Hello, world!".into();
-    rig.fake.world().blocked = Some((Block::Model, tx));
+    let (fail, result) = oneshot::channel();
+    rig.fake.world().held_polish = Some((tx, result));
     rig.press(Action::Dictate);
     assert!(matches!(rig.next(), UiEvent::Listening));
     rig.release();
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    rig.fake.world().blocked = None;
     rig.fake.world().live.text = "Another sentence.".into();
     rig.fake.world().answer = "Another sentence.".into();
     rig.press(Action::Dictate);
     assert!(matches!(rig.finish(), UiEvent::Listening));
     rig.release();
+    fail.send(Error::Timeout).unwrap();
     let UiEvent::Secondary {
         run_id: Some(first),
         working: false,
@@ -2055,6 +2122,7 @@ fn only_local_math_can_supply_an_answer() {
         rig.fake.world().live.text = "one hundred and twenty plus three equals".into();
         rig.fake.world().answer = model.into();
         rig.assert_pasted(&rig.dictate(), expected);
+        assert_eq!(rig.fake.world().requests.len(), 1);
         assert_eq!(
             rig.runs()[0]["evidence"]["guard_rejected"].is_string(),
             rejected
@@ -2089,6 +2157,8 @@ fn failed_polish_still_delivers_the_spoken_words() {
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
     let pasted = rig.fake.world().pastes[0].1.clone();
     assert_eq!(pasted.trim(), crate::text::rules_cleanup(&spoken));
+    assert_eq!(history_of(&rig)[0].polish, Some("failed"));
+    assert_eq!(rig.fake.world().requests.len(), 1);
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.fake.world().pastes[1].1, pasted);

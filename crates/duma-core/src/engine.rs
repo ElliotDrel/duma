@@ -1,7 +1,10 @@
 //! One owner handles both hotkeys and UI commands, including while a job is pending.
+mod choice;
 mod job;
 mod ports;
+mod protected;
 mod selection;
+pub use choice::{FormattingChoice, answer_formatting};
 #[cfg(test)]
 mod tests;
 
@@ -254,6 +257,10 @@ impl Event {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
     AccountChanged,
+    Formatting {
+        run_id: uuid::Uuid,
+        open: bool,
+    },
     ShowSettings,
     Listening,
     HandsFree,

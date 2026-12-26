@@ -6,6 +6,8 @@
 
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(any(test, target_os = "macos"))]
+mod formatting;
 #[cfg(target_os = "macos")]
 pub mod globe;
 pub mod hotkeys;
@@ -34,11 +36,11 @@ pub use insert::{
 use native::ClipboardSnapshot;
 #[cfg(any(windows, target_os = "macos"))]
 pub use native::os_version;
-#[cfg(target_os = "macos")]
-pub use native::running_pid;
 pub use native::{
     FieldHandle, accessibility_trusted, focus as focus_without_text, request_accessibility,
 };
+#[cfg(target_os = "macos")]
+pub use native::{running_pid, set_dock_icon};
 
 /// Stamped on every key event Duma injects, so its own Ctrl/Cmd+V can be told apart from the user's keys.
 #[cfg(any(windows, target_os = "macos"))]
@@ -94,6 +96,8 @@ pub struct FieldInfo {
 /// Everything known about where the user is typing.
 #[derive(Debug, Default)]
 pub struct Focus {
+    #[cfg(target_os = "macos")]
+    formatting: native::rich::Formatting,
     /// How the field was identified, without recording its contents.
     pub lookup: &'static str,
     pub lookup_retries: usize,

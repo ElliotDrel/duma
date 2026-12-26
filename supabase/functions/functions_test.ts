@@ -485,6 +485,7 @@ for (const action of [token, polish]) {
       if (action === polish) {
         const saved = result.calls.at(-1)!;
         assert.equal(saved.body.run.error_code, code);
+        assert.equal(saved.body.attempts.length, 1);
         assert.equal(saved.body.run.result, null);
         assert.doesNotMatch(
           JSON.stringify(saved.body),
@@ -495,21 +496,25 @@ for (const action of [token, polish]) {
   });
 }
 
-Deno.test("retry a transient model failure once between the two writes", async () => {
-  let attempts = 0;
-  const result = await invoke(polish, {
-    ai: () =>
-      ++attempts === 1
-        ? new Response(null, { status: 503 })
-        : Response.json(success),
-  });
-  assert.equal(result.status, 200);
-  assert.equal(result.calls.length, 5);
-  assert.equal(attempts, 2);
-  const records = result.calls.at(-1)!.body.attempts;
-  assert.equal(records[0].status, 503);
-  assert.equal(records[1].status, 200);
-  assert.deepEqual(records[1].response, success);
+Deno.test("network and server errors never start a second provider call", async () => {
+  for (const status of [0, 408, 409, 503, 504]) {
+    const result = await invoke(polish, {
+      ai: () => {
+        if (!status) throw new TypeError("network interrupted");
+        return new Response(null, { status });
+      },
+    });
+    if (status === 408 || status === 504) expectError(result, 504, "timeout");
+    else expectError(result, 502, "upstream");
+    assert.equal(
+      result.calls.filter((c) => c.url.endsWith("/v1/responses")).length,
+      1,
+    );
+    const records = result.calls.at(-1)!.body.attempts;
+    assert.equal(records.length, 1);
+    if (status) assert.equal(records[0].status, status);
+    else assert.equal(records[0].failure, "network");
+  }
 });
 
 Deno.test("trace preserves provider IDs and usage but never sends them to the desktop", async () => {
@@ -550,19 +555,14 @@ Deno.test("auth errors can echo API keys, never store them", async () => {
 });
 
 Deno.test("successful polish reports numeric server timings without extra requests", async () => {
-  let attempts = 0;
   const result = await invoke(polish, {
-    ai: () =>
-      ++attempts === 1
-        ? new Response(null, { status: 503 })
-        : Response.json({ ...success, id: "resp_id" }),
+    ai: () => Response.json({ ...success, id: "resp_id" }),
   });
   assert.deepEqual(
     result.calls.map((call) => new URL(call.url).pathname),
     [
       "/auth/v1/user",
       "/rest/v1/rpc/save_openai_call",
-      "/v1/responses",
       "/v1/responses",
       "/rest/v1/rpc/save_openai_call",
     ],
@@ -573,7 +573,6 @@ Deno.test("successful polish reports numeric server timings without extra reques
     "initial_db_ms",
     "parse_ms",
     "provider_attempt_1_ms",
-    "provider_attempt_2_ms",
     "provider_ms",
     "total_ms",
   ]);
@@ -585,8 +584,7 @@ Deno.test("successful polish reports numeric server timings without extra reques
   assert.deepEqual(saved.run.stages.server_timings, beforeWrite);
   assert.equal(saved.run.stages.polish_ms, timings.provider_ms);
   assert.equal(saved.attempts[0].elapsed_ms, timings.provider_attempt_1_ms);
-  assert.equal(saved.attempts[1].elapsed_ms, timings.provider_attempt_2_ms);
-  assert.equal(saved.attempts[1].response_id, "resp_id");
+  assert.equal(saved.attempts[0].response_id, "resp_id");
 });
 
 Deno.test("math instructions leave the calculation to the desktop", () => {
@@ -601,5 +599,42 @@ Deno.test("math instructions leave the calculation to the desktop", () => {
         ? /Never calculate or supply an answer/
         : /Never solve/,
     );
+  }
+});
+
+Deno.test("selection literals stay outside provider input and never persist as markers", async () => {
+  const ref = "[Assistant quote](t3-citation://v1/a)";
+  const text = "teh " + ref;
+  const body = {
+    ...run,
+    mode: "spellcheck",
+    text,
+    literal_ranges: [[4, text.length]],
+  };
+  const answer = (output_text: string) => () =>
+    Response.json({ status: "completed", output_text });
+  const { data, calls } = await invoke(polish, {
+    body,
+    ai: answer("the __DUMA_KEEP_0__"),
+  });
+  assert.equal(calls[1].body.run.source_text, text);
+  assert.doesNotMatch(calls[2].body.input, /t3-citation/);
+  assert.match(calls[2].body.input, /__DUMA_KEEP_0__/);
+  const preserve =
+    /Keep every supplied __DUMA_KEEP_n__ token exactly as written, once and in its original order/;
+  assert.match(calls[2].body.instructions, preserve);
+  const literal = "__DUMA_KEEP_0__ 2+2=";
+  assert.doesNotMatch(prompt("spellcheck", literal, {}).instructions, preserve);
+  const math = prompt("spellcheck", literal, { math_mode: true }, true);
+  assert.match(math.instructions, preserve);
+  assert.match(math.instructions, /Never solve/);
+  assert.equal(data.text, "the " + ref);
+  assert.equal(calls[3].body.run.result, data.text);
+  for (
+    const bad of ["none", "__DUMA_KEEP_1__", "__DUMA_KEEP_0____DUMA_KEEP_0__"]
+  ) {
+    const failed = await invoke(polish, { body, ai: answer(bad) });
+    assert.equal(failed.status, 502);
+    assert.equal(failed.calls[3].body.run.result, null);
   }
 });

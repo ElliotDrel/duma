@@ -61,6 +61,8 @@ fn a_longer_reversal_never_reaches_the_editor() {
     rig.dictate();
     check_editor(&rig, "Notes:\nPlease approve the plan", 1, CLIPBOARD);
     assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
+    assert_eq!(history_of(&rig)[0].polish, Some("rejected"));
+    assert_eq!(rig.fake.world().requests.len(), 1);
 }
 
 #[test]
@@ -239,10 +241,18 @@ fn cancel_drops_the_response_and_leaves_no_result() {
 #[test]
 fn timeout_keeps_fallback_despite_late_answer() {
     let rig = editor();
-    let pending = hold(&rig, "This is complete.");
+    // Distinguish three valid versions, including the server's late punctuation.
+    let original = "this is complete.";
+    let late = "This is complete!";
+    let pending = hold(&rig, original);
+    // Wait for the model receiver to close before starting the UI event watchdog.
+    assert_eq!(
+        pending.received.recv_timeout(Duration::from_secs(6)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
     completed(&rig);
     assert!(
-        pending.answer.send("Late answer".into()).is_err(),
+        pending.answer.send(late.into()).is_err(),
         "timed out polish still listening"
     );
     assert!(
@@ -252,7 +262,56 @@ fn timeout_keeps_fallback_despite_late_answer() {
     let items = history_of(&rig);
     assert_eq!(items.len(), 1, "fallback History entries");
     assert_eq!(items[0].text, "This is complete.");
+    assert_eq!(items[0].polish, Some("timeout"));
     check_editor(&rig, "Notes:\nThis is complete.", 1, CLIPBOARD);
+    let id = items[0].id;
+    assert_eq!(items[0].original.as_deref(), Some(original));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, original, late)));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "This is complete.");
+    let paths = Paths {
+        root: rig.profile(),
+    };
+    for (version, expected) in [
+        (Version::Raw, original),
+        (Version::Polished, "This is complete."),
+    ] {
+        history::set_version(&paths, id, version).unwrap();
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), original);
+    assert_eq!(rig.fake.world().pastes.len(), 5);
+    let items = history_of(&rig);
+    assert_eq!(items[0].polish, Some("timeout"));
+    assert_eq!(items[0].text, "This is complete.");
+    assert_eq!(rig.runs().len(), 5);
+}
+
+#[test]
+fn short_polish_survives_both_sides_of_the_old_deadline() {
+    for (spoken, answer, delay) in [
+        ("Yes.", "Yes.", 1150),
+        ("hello, Ada.", "Hello, Ada!", 1250),
+        ("Friday, sorry, Monday.", "Monday.", 1250),
+        ("Duma", "Duma.", 0),
+        ("- first\n- second.", "- First\n- Second.", 0),
+    ] {
+        let rig = editor();
+        let pending = hold(&rig, spoken);
+        std::thread::sleep(Duration::from_millis(delay));
+        pending.reply(answer);
+        completed(&rig);
+        let rows = history_of(&rig);
+        assert_eq!(rows[0].polish, Some("completed"), "{spoken}");
+        assert_eq!(rows[0].original.as_deref(), Some(spoken));
+        assert_eq!(rows[0].text, answer);
+        check_editor(&rig, &format!("Notes:\n{answer}"), 1, CLIPBOARD);
+        let w = rig.fake.world();
+        assert_eq!(w.requests.len(), 1);
+        assert_eq!(w.requests[0]["text"], spoken);
+    }
 }
 
 #[test]
@@ -620,4 +679,103 @@ fn identical_text_at_the_same_offset_in_another_verified_field_is_a_new_check() 
     assert_eq!(rig.fake.world().model_started, 2);
     assert_eq!(rig.fake.world().pastes.len(), 1);
     assert_eq!(rig.runs().len(), 2);
+}
+
+// Reproduce the deadline comparison without a service, real audio or a desktop.
+#[test]
+#[ignore = "injected response delays, run with --ignored --nocapture"]
+fn polish_timing() {
+    for (spoken, reply, delay, expected) in [
+        ("Yes.", "Yes.", 1150, "Yes."),
+        ("hello, Ada.", "Hello, Ada!", 1250, "Hello, Ada!"),
+        ("Friday, sorry, Monday.", "Monday.", 1250, "Monday."),
+        ("do not approve.", "Approve.", 200, "Do not approve."),
+        (
+            "Already punctuated.",
+            "Already punctuated.",
+            0,
+            "Already punctuated.",
+        ),
+        (
+            "- first\n- second.",
+            "- First\n- Second.",
+            200,
+            "- First\n- Second.",
+        ),
+        ("Duma.", "Duma.", 0, "Duma."),
+        (
+            "This is complete.",
+            "This is complete!",
+            8500,
+            "This is complete.",
+        ),
+        ("hello, Ada.", "Hello, Ada!", 1750, "Hello, Ada!"),
+        ("Friday, sorry, Monday.", "Monday.", 2500, "Monday."),
+        (
+            "Friday, sorry, Monday.",
+            "Monday.",
+            4000,
+            "Friday, sorry, Monday.",
+        ),
+    ] {
+        let rig = editor();
+        let pending = hold(&rig, spoken);
+        if matches!(
+            pending.received.recv_timeout(Duration::from_millis(delay)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            pending.reply(reply);
+        }
+        completed(&rig);
+        let row = &rig.runs()[0];
+        let t = &row["timings"];
+        let text = history_of(&rig)[0].text.clone();
+        println!(
+            "trial {delay} sent={} obs={} clipboard={} timeout={} rejected={} text={text:?}",
+            t["release_to_paste_ms"],
+            t["release_to_observed_ms"],
+            t["paste_finished"].as_u64().unwrap() - t["key_released"].as_u64().unwrap(),
+            t["polish_timeout"].is_number(),
+            row["evidence"]["guard_rejected"].is_string()
+        );
+        assert_eq!(text, expected);
+        check_editor(&rig, &format!("Notes:\n{expected}"), 1, CLIPBOARD);
+    }
+}
+
+#[test]
+fn overlapping_formatting_answers_only_authorize_their_own_selection() {
+    let rig = editor();
+    rig.fake.world().change = TargetChange::NeedsPlain;
+    let request = |input: &str, answer: &str| {
+        rig.fake.world().selection = input.into();
+        rig.fake.world().answer = answer.into();
+        rig.press(Action::SpellCheck);
+        let UiEvent::Formatting { run_id, open: true } = rig.finish() else {
+            panic!("missing formatting choice");
+        };
+        run_id
+    };
+    let first = request("helo world", "Hello world.");
+    rig.press(Action::SpellCheck);
+    rig.until(|e| secondary(e) == Some("Spell check already requested"));
+    let second = request("helo there", "Hello there.");
+    assert_ne!(first, second);
+    // The first selection is stale, even though its prompt is still open.
+    answer_formatting(first, FormattingChoice::Plain);
+    assert!(matches!(rig.next(),UiEvent::Formatting{run_id,open:false} if run_id==first));
+    assert!(matches!(
+        rig.next(),
+        UiEvent::Secondary {
+            level: Level::Error,
+            ..
+        }
+    ));
+    assert!(rig.fake.world().pastes.is_empty());
+    answer_formatting(second, FormattingChoice::Plain);
+    assert!(matches!(rig.next(),UiEvent::Formatting{run_id,open:false} if run_id==second));
+    assert!(matches!(rig.finish(),UiEvent::Done {run_id:Some(id),..} if id==second));
+    assert_eq!(rig.fake.world().model_started, 2);
+    assert_eq!(rig.runs().len(), 2);
+    check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
 }
