@@ -6,7 +6,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::DataExchange::{
@@ -36,7 +38,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    HWND_MESSAGE, PostMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPY, WM_PASTE,
 };
 use windows::core::{AgileReference, BOOL, Interface, PWSTR, w};
 
@@ -73,6 +75,26 @@ fn automation() -> Result<IUIAutomation> {
     Ok(automation)
 }
 
+static REPLAY_FIELD: OnceLock<isize> = OnceLock::new();
+
+pub(crate) fn set_replay_field(window: isize) {
+    let _ = REPLAY_FIELD.set(window);
+}
+
+fn replay_field() -> Option<HWND> {
+    let window = REPLAY_FIELD.get()?.cast_unsigned();
+    Some(HWND(std::ptr::with_exposed_provenance_mut(window)))
+}
+
+fn focused_element(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationElement> {
+    if let Some(field) = replay_field() {
+        // SAFETY: automation is live in this apartment, and a closed window returns an error.
+        return unsafe { automation.ElementFromHandle(field) };
+    }
+    // SAFETY: The caller's interface is live in this COM apartment.
+    unsafe { automation.GetFocusedElement() }
+}
+
 /// Windows UI Automation needs no separate Accessibility grant.
 pub fn accessibility_trusted() -> bool {
     true
@@ -107,8 +129,7 @@ pub fn focus() -> Focus {
             return focus;
         }
     };
-    // SAFETY: automation was initialized in this COM apartment.
-    let Ok(element) = (unsafe { automation.GetFocusedElement() }) else {
+    let Ok(element) = focused_element(&automation) else {
         return focus;
     };
     let local = LocalField(element);
@@ -135,8 +156,7 @@ impl FieldHandle {
     pub fn is_focused(&self) -> Result<bool> {
         let automation = self.automation.resolve()?;
         let element = self.element.resolve()?;
-        // SAFETY: The agile reference resolved automation in this apartment.
-        let focused = unsafe { automation.GetFocusedElement() }?;
+        let focused = focused_element(&automation)?;
         // SAFETY: Both element interfaces and automation are valid in this apartment.
         Ok(unsafe { automation.CompareElements(&focused, &element) }?.as_bool())
     }
@@ -233,7 +253,7 @@ fn prefix_len(document: &IUIAutomationTextRange, range: &IUIAutomationTextRange)
 
 fn app_context() -> AppContext {
     // SAFETY: This is a read-only query for the foreground window.
-    let hwnd = unsafe { GetForegroundWindow() };
+    let hwnd = replay_field().unwrap_or_else(|| unsafe { GetForegroundWindow() });
     if hwnd.0.is_null() {
         return AppContext::default();
     }
@@ -366,6 +386,15 @@ fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 /// Sends Ctrl+V or Ctrl+C as one atomic `SendInput` batch. Elevated targets drop it silently (UIPI);
 /// check `AppContext::is_elevated` first.
 pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
+    if let Some(field) = replay_field() {
+        let message = match shortcut {
+            Shortcut::Paste => WM_PASTE,
+            Shortcut::Copy => WM_COPY,
+        };
+        // SAFETY: These messages carry no pointers, and a closed window returns an error.
+        return unsafe { PostMessageW(Some(field), message, WPARAM(0), LPARAM(0)) }
+            .context("pasting into the replay field");
+    }
     let vk = match shortcut {
         Shortcut::Paste => VK_V,
         Shortcut::Copy => VK_C,

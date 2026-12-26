@@ -12,6 +12,7 @@ pub mod history;
 pub mod log;
 mod math;
 pub mod paths;
+mod replay;
 mod secrets;
 pub mod settings;
 mod text;

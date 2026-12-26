@@ -3,8 +3,10 @@
   "productName": "Duma",
   "identifier": "app.duma.desktop",
   "build": {
-    "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": {
+      "script": "pnpm build",
+      "wait": true
+    },
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
@@ -23,8 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src blob:; connect-src ipc: http://ipc.localhost",
-      "devCsp": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src blob:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420"
+      "csp": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src blob:; connect-src ipc: http://ipc.localhost"
     }
   },
   "plugins": {

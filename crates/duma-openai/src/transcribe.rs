@@ -22,7 +22,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 pub const SAMPLE_RATE: u32 = 24_000;
 /// Minimum audio length for a commit (100 ms).
 pub const MIN_SAMPLES: usize = 2_400;
-const URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
+pub const URL: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// After commit, how long to wait for the final transcript.
@@ -59,12 +59,12 @@ impl Connection {
         clippy::result_large_err,
         reason = "the caller logs the full failed session, including timings"
     )]
-    pub async fn open(client_secret: &str) -> Result<Self, Transcript> {
+    pub async fn open(url: &str, client_secret: &str) -> Result<Self, Transcript> {
         let started = Instant::now();
         let mut record = Transcript::default();
         match timeout(
             CONNECT_TIMEOUT,
-            open_inner(client_secret, &mut record, started),
+            open_inner(url, client_secret, &mut record, started),
         )
         .await
         {
@@ -102,8 +102,11 @@ impl Connection {
     }
 }
 
-fn handshake(client_secret: &str) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
-    let mut request = URL.into_client_request()?;
+fn handshake(
+    url: &str,
+    client_secret: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let mut request = url.into_client_request()?;
     let mut bearer = format!("Bearer {client_secret}")
         .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
     bearer.set_sensitive(true);
@@ -120,8 +123,13 @@ fn connection_error(error: &SocketError) -> anyhow::Error {
     }
 }
 
-async fn open_inner(client_secret: &str, record: &mut Transcript, started: Instant) -> Result<Ws> {
-    let request = handshake(client_secret)?;
+async fn open_inner(
+    url: &str,
+    client_secret: &str,
+    record: &mut Transcript,
+    started: Instant,
+) -> Result<Ws> {
+    let request = handshake(url, client_secret)?;
     let (mut ws, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
         .map_err(|error| connection_error(&error))?;
@@ -368,7 +376,7 @@ mod tests {
 
     #[test]
     fn secret_is_only_in_the_sensitive_authorization_header() {
-        let request = handshake("test-secret").unwrap();
+        let request = handshake(URL, "test-secret").unwrap();
         assert_eq!(request.uri(), URL);
         let bearer = &request.headers()["Authorization"];
         assert_eq!(bearer, "Bearer test-secret");

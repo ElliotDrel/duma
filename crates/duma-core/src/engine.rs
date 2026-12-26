@@ -391,9 +391,14 @@ impl Engine {
         Self::spawn(paths, ui, startup, |events, ui| {
             #[cfg(not(feature = "audio"))]
             let _ = ui;
-            let client = Http::new(crate::config::URL, crate::config::KEY)
-                .context("creating HTTP client")?;
+            let replay = crate::replay::get();
+            let url = replay.map_or(crate::config::URL, |replay| &replay.api);
+            let client = Http::new(url, crate::config::KEY).context("creating HTTP client")?;
             let (tx, rx) = mpsc::channel();
+            if let Some(replay) = replay {
+                duma_platform::set_replay_field(replay.field);
+                crate::replay::keys(tx.clone());
+            }
             let weak = events.downgrade();
             std::thread::Builder::new()
                 .name("duma-keys".into())

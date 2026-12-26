@@ -408,7 +408,11 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         .find(|w| w.label == "main")
         .ok_or("missing main window config")?;
     tauri::WebviewWindowBuilder::from_config(&handle, main_config)
-        .and_then(|builder| builder.title(Channel::current().display_name()).build())
+        .and_then(|builder| {
+            overlay::keep_dev_profile(builder)
+                .title(Channel::current().display_name())
+                .build()
+        })
         .map_err(|error| format!("creating main window: {error}"))?;
     if show_tray {
         build_tray(&handle).map_err(|error| format!("creating tray: {error}"))?;
@@ -468,7 +472,8 @@ pub fn run() -> tauri::Result<()> {
     let mut context = tauri::generate_context!();
     // Set the identity before Tauri creates webview profiles or initializes plugins.
     let config = context.config_mut();
-    config.identifier = Channel::current().identifier(&config.identifier);
+    let channel = Channel::current();
+    config.identifier = Paths::for_channel(channel).identifier(channel, &config.identifier);
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
     if startup == Startup::Normal {

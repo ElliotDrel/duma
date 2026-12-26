@@ -36,6 +36,17 @@ pub use native::{
 #[cfg(target_os = "macos")]
 pub use native::{os_version, running_pid};
 
+/// Treats one window as the focused text field and pastes into it by message instead of keystroke.
+/// The end-to-end check runs on a hidden desktop, which has neither focus nor keyboard input.
+#[cfg_attr(
+    not(windows),
+    expect(unused_variables, reason = "only Windows has hidden desktops")
+)]
+pub fn set_replay_field(window: isize) {
+    #[cfg(windows)]
+    native::set_replay_field(window);
+}
+
 /// Stamped on every key event Duma injects, so its own Ctrl/Cmd+V can be told apart from the user's keys.
 #[cfg(any(windows, target_os = "macos"))]
 const INJECTED_MARKER: usize = 0x0D0A_D0A0;

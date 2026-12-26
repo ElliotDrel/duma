@@ -2,10 +2,11 @@
 use anyhow::Result;
 use duma_openai::transcribe::{self, Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::backend::{Backend, Http};
+use crate::replay;
 
 pub(super) type Stop = Box<dyn FnOnce() -> Result<(Vec<f32>, Value)>>;
 pub(super) trait Ports: Clone + Send + 'static {
@@ -54,20 +55,22 @@ impl Ports for Native {
     fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
         let ui = std::sync::Arc::clone(&self.ui);
         ui(super::UiEvent::Working { label: "Starting" });
+        let on_chunk = move |samples: &[f32]| {
+            ui(super::UiEvent::Level {
+                peak: duma_platform::audio::level(samples),
+            });
+            let _ = chunks.send(transcribe::pcm16(samples).collect());
+        };
+        if let Some(replay) = replay::get() {
+            let stop = replay::play(&replay.microphone, on_chunk)?;
+            return Ok(Box::new(|| Ok((stop(), json!({"device_name": "replay"})))));
+        }
         // Bracket input with mute. Opening or closing a Bluetooth mic can
         // change which output device Core Audio exposes.
         #[cfg(target_os = "macos")]
         let mute = duma_platform::audio::mute_output();
-        let recording = duma_platform::audio::start(
-            device,
-            transcribe::SAMPLE_RATE,
-            Box::new(move |samples| {
-                ui(super::UiEvent::Level {
-                    peak: duma_platform::audio::level(samples),
-                });
-                let _ = chunks.send(transcribe::pcm16(samples).collect());
-            }),
-        )?;
+        let recording =
+            duma_platform::audio::start(device, transcribe::SAMPLE_RATE, Box::new(on_chunk))?;
         Ok(Box::new(move || {
             let stopped = recording.stop();
             #[cfg(target_os = "macos")]
@@ -84,7 +87,8 @@ impl Ports for Native {
         audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> Transcript {
-        let connection = match Connection::open(secret).await {
+        let url = replay::get().map_or(transcribe::URL, |replay| &replay.realtime);
+        let connection = match Connection::open(url, secret).await {
             Ok(connection) => connection,
             Err(record) => return record,
         };

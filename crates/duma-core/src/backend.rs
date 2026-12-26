@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot, watch};
 
+use crate::paths::Channel;
 use crate::{config, secrets};
 
 pub(crate) const SIGN_IN: &str = "Sign in to Duma in Settings first.";
@@ -388,6 +389,13 @@ impl Session {
             && token.expires_at > now() + MARGIN
         {
             return Ok(token.value.clone());
+        }
+        // Dev builds in every worktree share one sign-in, and refreshing replaces its token.
+        // Spending the replaced one would sign them all out, so use whatever is saved now.
+        if Channel::current() == Channel::Dev
+            && let Ok(Some(saved)) = backend.load()
+        {
+            cache.refresh = Some(saved);
         }
         let token = cache.refresh.as_deref().ok_or(Error::SignedOut)?;
         let body = json!({"refresh_token":token});

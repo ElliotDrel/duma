@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use duma_core::engine::UiEvent;
-use duma_core::paths::Channel;
+use duma_core::paths::{Channel, Paths};
 use tauri::{AppHandle, Manager, WebviewUrl};
 
 const LABEL: &str = "overlay";
@@ -42,10 +42,23 @@ fn position(app: &AppHandle, (width, height): (f64, f64)) -> Option<(f64, f64)> 
     ))
 }
 
+/// A dev build's web view profile lives in its data folder, so deleting the folder leaves nothing behind.
+/// macOS ignores this.
+pub(super) fn keep_dev_profile<'a>(
+    builder: tauri::WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let channel = Channel::current();
+    match channel {
+        Channel::Prod => builder,
+        Channel::Dev => builder.data_directory(Paths::for_channel(channel).root.join("webview")),
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     let (x, y) = position(app, (WIDTH, HEIGHT)).unwrap_or((200.0, 200.0));
-    tauri::WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
+    let url = WebviewUrl::App("overlay.html".into());
+    keep_dev_profile(tauri::WebviewWindowBuilder::new(app, LABEL, url))
         .title(Channel::current().display_name())
         .inner_size(WIDTH, HEIGHT)
         .position(x, y)

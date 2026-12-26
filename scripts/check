@@ -9,7 +9,10 @@ Usage: scripts/check [step...]
 
 Steps (default: app rust functions):
   app        Frontend install, unit tests, typecheck and build (app/dist)
-  rust       cargo fmt --check, clippy -D warnings, cargo test (builds app/dist first if missing)
+  rust       cargo fmt --check, clippy -D warnings, cargo test (builds app/dist first if missing).
+             On Windows the tests include e2e.
+  e2e        Build the app and drive it from recorded audio to inserted text. Runs on a hidden
+             Windows desktop, so it's safe beside other worktrees and while you use the computer.
   functions  deno fmt --check, lint and test for supabase/functions
   smoke      Build the desktop app and run --startup-smoke in a throwaway data folder.
              Opens a tray icon and windows for a few seconds, so CI runs it; locally run it
@@ -41,6 +44,12 @@ rust() {
   cargo test --workspace
 }
 
+e2e() {
+  app
+  step "e2e: recorded audio to inserted text"
+  cargo test -p duma --test e2e
+}
+
 functions() {
   command -v deno >/dev/null || { echo "functions needs Deno 2: brew install deno" >&2; exit 1; }
   step "functions: fmt, lint, test"
@@ -52,7 +61,7 @@ functions() {
 smoke() {
   [ -f app/dist/index.html ] || app
   step "smoke: build and --startup-smoke"
-  cargo build -p duma --features custom-protocol
+  cargo build -p duma
   local data status=0
   data=$(mktemp -d)
   DUMA_DATA_DIR="$data" ./target/debug/duma --startup-smoke || status=$?
@@ -63,7 +72,7 @@ smoke() {
 for s in "$@"; do
   case "$s" in
     -h | --help | help) usage; exit 0 ;;
-    app | rust | functions | smoke | all) ;;
+    app | rust | e2e | functions | smoke | all) ;;
     *) echo "Unknown step: $s" >&2; usage >&2; exit 2 ;;
   esac
 done

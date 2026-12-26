@@ -1,9 +1,11 @@
 //! Where Duma keeps its data. Prod and Dev channels never share a folder, so a dev build can run
 //! beside the installed app (the Universal Spell Check pattern).
 //!
-//! - Windows: `%LOCALAPPDATA%\Duma` / `Duma.Dev`
-//! - macOS: `~/Library/Application Support/Duma` / `Duma.Dev`
+//! - Windows: `%LOCALAPPDATA%\Duma`
+//! - macOS: `~/Library/Application Support/Duma`
+//! - Debug builds: `target/duma-dev` in their own checkout, so worktrees never share one either
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
 use crate::settings::Hotkeys;
@@ -23,14 +25,6 @@ impl Channel {
             Self::Dev
         } else {
             Self::Prod
-        }
-    }
-
-    /// Tauri also uses this identifier for its single-instance mutex or socket.
-    pub fn identifier(self, bundle_id: &str) -> String {
-        match self {
-            Self::Prod => bundle_id.to_owned(),
-            Self::Dev => format!("{bundle_id}.dev"),
         }
     }
 
@@ -95,9 +89,28 @@ impl Paths {
         if let Some(root) = std::env::var_os("DUMA_DATA_DIR") {
             return Self { root: root.into() };
         }
+        if cfg!(debug_assertions) {
+            let checkout = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+            return Self {
+                root: [checkout, "target", "duma-dev"].iter().collect(),
+            };
+        }
         let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
         Self {
             root: base.join(channel.data_folder()),
+        }
+    }
+
+    /// Tauri also uses this identifier for its single-instance mutex or socket. One dev instance runs
+    /// per data folder, so a second worktree starts its own app instead of focusing the first.
+    pub fn identifier(&self, channel: Channel, bundle_id: &str) -> String {
+        match channel {
+            Channel::Prod => bundle_id.to_owned(),
+            Channel::Dev => {
+                let mut folder = DefaultHasher::new();
+                self.root.hash(&mut folder);
+                format!("{bundle_id}.dev-{:x}", folder.finish())
+            }
         }
     }
 
@@ -127,8 +140,10 @@ mod tests {
         let prod = Channel::Prod;
         let dev = Channel::Dev;
         let bundle = "app.duma.desktop";
-        assert_eq!(prod.identifier(bundle), bundle);
-        assert_ne!(dev.identifier(bundle), prod.identifier(bundle));
+        let [one, two] = ["one", "two"].map(|root| Paths { root: root.into() });
+        assert_eq!(one.identifier(prod, bundle), bundle);
+        assert_ne!(one.identifier(dev, bundle), bundle);
+        assert_ne!(one.identifier(dev, bundle), two.identifier(dev, bundle));
         assert_ne!(dev.data_folder(), prod.data_folder());
         assert_ne!(dev.display_name(), prod.display_name());
         let mut shortcuts = std::collections::HashSet::new();

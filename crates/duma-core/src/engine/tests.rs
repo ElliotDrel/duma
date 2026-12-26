@@ -1197,7 +1197,10 @@ fn startup_binds_before_refresh_and_records_while_offline() {
         matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Check your internet connection"))
     );
     assert!(rig.engine.status().unwrap().signed_in);
-    assert_eq!(rig.fake.world().credential_reads, 1);
+    {
+        let w = rig.fake.world();
+        assert_eq!(w.credential_reads, 1 + w.refreshes);
+    }
     assert_eq!(
         rig.fake.world().keychain.as_deref(),
         Some("fake-credential")
