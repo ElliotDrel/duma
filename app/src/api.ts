@@ -15,6 +15,7 @@ export type HistoryItem = {
   stages: string[];
   variants: (string | null)[];
   selected: number | null;
+  polish: "completed" | "timeout" | "failed" | "rejected" | null;
   feedback: Rating | null;
   draft?: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
@@ -58,6 +59,7 @@ export type Status = {
 };
 
 export type UiEvent =
+  | { type: "formatting"; run_id: string; open: boolean }
   | { type: "listening" | "hands_free" }
   | { type: "working"; label: string }
   | { type: "secondary"; label: string; level: "info" | "warning" | "error"; working: boolean }
@@ -83,6 +85,7 @@ export async function startSession(mount: () => () => void) {
   await listen("duma://account-changed", reset);
   const initial = await nativeInvoke<Status>("status");
   if (closed) return;
+  document.documentElement.dataset.channel = initial.channel;
   epoch = initial.epoch;
   unmount = mount();
 }

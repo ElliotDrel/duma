@@ -204,6 +204,12 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === item.text && !alternative ? "No changes" : null}
+        {item.polish && <span>{{
+          completed: "AI polish completed",
+          timeout: "Local cleanup · AI polish timed out",
+          failed: "Local cleanup · AI polish failed",
+          rejected: "Local cleanup · AI edit may have changed the meaning",
+        }[item.polish]}</span>}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>

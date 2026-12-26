@@ -13,8 +13,8 @@ const LIMIT: usize = 100;
 
 pub(crate) mod sync;
 mod versions;
+pub(crate) use versions::preferred;
 pub use versions::{Version, set_version};
-pub(crate) use versions::{alternate_math, preferred};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
@@ -154,6 +154,7 @@ pub struct HistoryItem {
     pub stages: Vec<String>,
     pub variants: Vec<Option<String>>,
     pub selected: Option<usize>,
+    pub polish: Option<&'static str>,
     pub text: String,
     pub outcome: String,
     pub duration_ms: u64,
@@ -248,6 +249,22 @@ fn prior_feedback(paths: &Paths, id: Uuid) -> Option<Feedback> {
     serde_json::from_slice(&fs::read(feedback_path(paths, id)).ok()?).ok()
 }
 
+// Keep old entries with no evidence unlabeled.
+fn polish_label(row: &Value) -> Option<&'static str> {
+    let evidence = &row["evidence"];
+    if row["timings"]["polish_timeout"].is_number() || evidence["polish_error"] == "Timeout" {
+        Some("timeout")
+    } else if evidence["guard_rejected"].is_string() {
+        Some("rejected")
+    } else if evidence["polish_error"].is_string() {
+        Some("failed")
+    } else if evidence["model"].is_string() {
+        Some("completed")
+    } else {
+        None
+    }
+}
+
 fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     // A partial final line while the logger is writing must not hide older runs.
     let row: Value = serde_json::from_slice(line).ok()?;
@@ -334,6 +351,9 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         original: original.map(str::to_owned),
         math_ranges: serde_json::from_value(evidence["math_ranges"].clone()).unwrap_or_default(),
         raw: false,
+        polish: (action == "dictate" && !text.is_empty())
+            .then(|| polish_label(&row))
+            .flatten(),
         text: text.to_owned(),
         outcome: outcome.to_owned(),
         timings: timings(&row),
@@ -468,6 +488,7 @@ fn read(
             i
         }) && wanted.is_none_or(|id| id == item.id)
             && !history.iter().any(|local| local.id == item.id)
+            && !crate::engine::unresolved(paths, item.id)
             && include(&item)
         {
             item.select(&choices);

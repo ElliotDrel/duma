@@ -6,11 +6,12 @@ import { api, currentEpoch, startSession } from "../src/api.ts";
 
 test("switching accounts unmounts the view and rejects late playback and queued edits", async () => {
   const actions = [];
+  globalThis.document = { documentElement: { dataset: {} } };
   globalThis.window = { crypto, location: { reload: () => actions.push("reload") } };
   const playback = Promise.withResolvers();
   const feedback = Promise.withResolvers();
   mockIPC((command, args) => {
-    if (command === "status") return { epoch: "session-a" };
+    if (command === "status") return { epoch: "session-a", channel: "dev" };
     assert.equal(args.epoch, "session-a");
     actions.push(command);
     if (command === "recording_audio") return playback.promise;
@@ -18,6 +19,7 @@ test("switching accounts unmounts the view and rejects late playback and queued 
   }, { shouldMockEvents: true });
 
   await startSession(() => () => actions.push("unmount"));
+  assert.equal(document.documentElement.dataset.channel, "dev");
   const audio = api.audio("run-a");
   const save = api.feedback("run-a", { helpful: true, note: "private" });
   await emit("duma://account-changed");
