@@ -48,25 +48,39 @@ pub(crate) enum Mode {
 }
 
 pub(crate) fn finish(text: String, mode: Mode, evidence: &mut Map<String, Value>) -> String {
-    let reason = match mode {
-        Mode::Inline(false) => "disabled",
-        Mode::Inline(true) if !text.contains('=') => "no_equals",
-        _ => {
-            let result = match mode {
-                Mode::Selection => solve_selection(&text),
-                Mode::Inline(_) => solve(&text),
-            };
-            if !result.ranges.is_empty() {
-                evidence.insert("math_ranges".into(), json!(result.ranges));
-                evidence.insert("math_undo".into(), json!(result.undo));
-                evidence.insert("math_status".into(), json!("solved"));
-                return result.text;
-            }
-            "no_eligible_equation"
-        }
+    if matches!(mode, Mode::Inline(false)) {
+        evidence.insert("math_status".into(), json!("disabled"));
+        return text;
+    }
+    let equals = text.matches('=').count();
+    let (result, preprocessing) = match mode {
+        Mode::Selection if equals == 0 => (solve_selection(&text), "whole_selection"),
+        Mode::Selection => (solve(&text), "selection"),
+        Mode::Inline(_) if equals == 0 => (Solution::default(), "after_cleanup"),
+        Mode::Inline(_) => (solve(&text), "after_cleanup"),
     };
+    let count = result.ranges.len();
+    let reason = if count != 0 {
+        "solved"
+    } else if equals == 0 && matches!(mode, Mode::Inline(_)) {
+        "no_equals"
+    } else {
+        "no_eligible_equation"
+    };
+    evidence.insert(
+        "solver".into(),
+        json!({
+            "matched_ranges": count, "equals": equals, "preprocessing": preprocessing,
+            "reason": if count == 0 { "no_supported_unanswered_equation" } else { "solved" },
+        }),
+    );
     evidence.insert("math_status".into(), json!(reason));
-    text
+    if count == 0 {
+        return text;
+    }
+    evidence.insert("math_ranges".into(), json!(result.ranges));
+    evidence.insert("math_undo".into(), json!(result.undo));
+    result.text
 }
 
 // Don't restart inside an unsupported expression or a word. Keep newlines as boundaries.

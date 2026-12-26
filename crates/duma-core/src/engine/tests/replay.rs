@@ -110,20 +110,22 @@ fn unreadable_field_never_claims_confirmation() {
 }
 
 #[test]
-fn changed_selection_currently_receives_the_original_correction() {
-    // Characterize the current risk. Assert no paste when #71 verifies the target.
+fn changed_selection_blocks_replacement_and_preserves_recovery() {
     let rig = editor();
     rig.fake.world().selection = "helo world".into();
     rig.fake.world().reselect = Some("different text".into());
     rig.pulse(SPELL_CHECK, Instant::now());
-    completed(&rig);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
     let row = &rig.runs()[0];
     assert_eq!(row["evidence"]["spell_input"], "helo world");
     assert_eq!(
         row["evidence"]["target_at_paste"]["selection_utf16"],
         json!([7, 14])
     );
-    check_editor(&rig, "Notes:\nHello, world!", 1, CLIPBOARD);
+    assert_eq!(row["evidence"]["target_check"], "range_changed");
+    assert_eq!(history_of(&rig)[0].outcome, "not_pasted");
+    assert_eq!(history_of(&rig)[0].text, "Hello, world!");
+    check_editor(&rig, "Notes:\ndifferent text", 0, CLIPBOARD);
 }
 
 #[test]
