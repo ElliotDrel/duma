@@ -477,6 +477,40 @@ mod tests {
         assert!(cause.is_some_and(|cause| !cause.is_empty()), "{error}");
     }
 
+    // SCRATCH: counts handshake bytes through a local relay. The bearer is a placeholder, so the API answers 401.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn scratch_handshake_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::install_crypto_provider();
+        async fn once(connector: Option<Connector>) -> (u64, u64, u128) {
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = relay.local_addr().unwrap();
+            let count = tokio::spawn(async move {
+                let (mut near, _) = relay.accept().await.unwrap();
+                let mut far = TcpStream::connect("api.openai.com:443").await.unwrap();
+                let (mut up, mut down) = (0, 0);
+                let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+                loop {
+                    tokio::select! {
+                        n = near.read(&mut a) => { let n = n.unwrap_or(0); if n == 0 { break } up += n as u64; far.write_all(&a[..n]).await.unwrap(); }
+                        n = far.read(&mut b) => { let n = n.unwrap_or(0); if n == 0 { break } down += n as u64; if near.write_all(&b[..n]).await.is_err() { break } }
+                    }
+                }
+                (up, down)
+            });
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let started = Instant::now();
+            let result = tokio_tungstenite::client_async_tls_with_config(handshake("placeholder").unwrap(), tcp, None, connector).await;
+            let took = ms(started);
+            println!("{}", result.err().map(|e| connection_error(&e).to_string()).unwrap_or_default());
+            let (up, down) = count.await.unwrap();
+            (up, down, took)
+        }
+        for _ in 0..3 { println!("before {:?}", once(None).await); }
+        for _ in 0..4 { println!("after  {:?}", once(Some(tls().unwrap())).await); }
+    }
+
     #[test]
     fn pcm16_clamps() {
         assert_eq!(
