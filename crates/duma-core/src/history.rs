@@ -34,18 +34,62 @@ pub struct Attachment {
     pub name: String,
 }
 
+// Choices and replica rows share a file. Install the whole schema in one
+// commit, including upgrades from profiles that only have raw preferences.
+fn open(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
+    let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
+    if db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 0 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS choices (root TEXT PRIMARY KEY, run TEXT NOT NULL, edits INTEGER NOT NULL, revision TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS writing (
+        kind TEXT, id TEXT, revision TEXT NOT NULL, data TEXT, dirty INTEGER NOT NULL,
+        PRIMARY KEY(kind,id));
+        CREATE INDEX IF NOT EXISTS waiting ON writing(dirty,kind);
+        CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT NOT NULL,submitted INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS offsets(file TEXT PRIMARY KEY, pos INTEGER NOT NULL);
+        PRAGMA user_version = 1;
+        COMMIT;",
+        )?;
+    }
+    Ok(db)
+}
+
 pub fn require_run(paths: &Paths, id: Uuid) -> io::Result<HistoryItem> {
     find(paths, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Result unavailable"))
 }
 
 pub fn attachment(paths: &Paths, run: Uuid, id: Uuid) -> io::Result<PathBuf> {
-    let file = fs::read_dir(attachment_dir(paths, run, id))?
+    let dir = attachment_dir(paths, run, id);
+    let mut entries = attachment_files(&dir)?;
+    let file = entries
         .next()
         .ok_or_else(|| io::Error::other("Missing file"))??;
-    if !file.file_type()?.is_file() {
-        return Err(io::Error::other("Invalid file"));
+    if !file.file_type()?.is_file() || entries.next().is_some() {
+        return Err(io::Error::other("Invalid attachment"));
     }
     Ok(file.path())
+}
+
+fn desktop_index(name: &std::ffi::OsStr) -> bool {
+    name == ".DS_Store" || name == "Thumbs.db"
+}
+
+fn attachment_files(
+    dir: &std::path::Path,
+) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    // Finder and Explorer can add thumbnails after a file has been saved.
+    Ok(fs::read_dir(dir)?
+        .filter(|entry| !entry.as_ref().is_ok_and(|e| desktop_index(&e.file_name()))))
+}
+
+fn named_attachment(paths: &Paths, run: Uuid, file: &Attachment) -> io::Result<PathBuf> {
+    let path = attachment(paths, run, file.id)?;
+    if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
+        return Err(io::Error::other("Invalid attachment"));
+    }
+    Ok(path)
 }
 
 /// Isolate files by run and attachment. The original name is never a path.
@@ -58,10 +102,11 @@ pub fn attach(
 ) -> io::Result<Uuid> {
     let item = require_run(paths, run)?;
     protect_draft(&item, rated_version(&item, version)?)?;
-    if std::path::Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        != Some(name)
+    if desktop_index(name.as_ref())
+        || std::path::Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            != Some(name)
         || name.contains(['/', '\\', ':', '\0'])
     {
         return Err(io::Error::other("Invalid attachment name"));
@@ -98,10 +143,7 @@ fn feedback_path(paths: &Paths, id: Uuid) -> PathBuf {
 pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
     require_run(paths, id)?;
     for file in &feedback.attachments {
-        let path = attachment(paths, id, file.id)?;
-        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
-            return Err(io::Error::other("Invalid attachment"));
-        }
+        named_attachment(paths, id, file)?;
     }
     let path = feedback_path(paths, id);
     let dir = paths.root.join("feedback");
@@ -515,12 +557,45 @@ pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<O
 }
 
 pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
-    Ok(read(paths, 1, None, |item| {
-        item.eligible()
-            && (latest != Latest::Dictation
-                || (item.action == "dictate" && item.original.is_some()))
-    })?
-    .pop())
+    Ok(read(paths, 1, None, |item| paste_candidate(item, latest))?.pop())
+}
+
+fn paste_candidate(item: &HistoryItem, latest: Latest) -> bool {
+    item.eligible()
+        && (latest != Latest::Dictation || (item.action == "dictate" && item.original.is_some()))
+        && (item.paste_source != PasteSource::Synced
+            || item.source_run_id.is_none()
+                && (item.action != "dictate"
+                    || item.original.as_ref().is_some_and(|s| !s.trim().is_empty())))
+}
+
+/// Sync can commit while a warm shortcut is waiting for the server. Only look
+/// above local work, stopping as soon as the descending replica reaches it.
+pub(crate) fn synced_paste(
+    paths: &Paths,
+    latest: Latest,
+    current: Uuid,
+    started: Uuid,
+) -> io::Result<Option<HistoryItem>> {
+    let mut found = None;
+    sync::remote(paths, None, |line| {
+        let Some(item) = history_item(paths, line, Origin::Synced) else {
+            return true;
+        };
+        if item.id <= started || item.id < current {
+            return false;
+        }
+        if paste_candidate(&item, latest) && !crate::engine::unresolved(paths, item.id) {
+            found = Some(item);
+            return false;
+        }
+        true
+    })
+    .map_err(io::Error::other)?;
+    if let Some(item) = &mut found {
+        item.select(&versions::choices(paths)?);
+    }
+    Ok(found)
 }
 
 fn read_local(
@@ -706,10 +781,7 @@ pub fn submit_feedback(
         feedback
     };
     for file in &submitted.attachments {
-        let path = attachment(paths, id, file.id)?;
-        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
-            return Err(io::Error::other("Invalid attachment"));
-        }
+        named_attachment(paths, id, file)?;
     }
     let draft = if !matches!(purpose, Submission::Rating) {
         None
@@ -786,6 +858,28 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_preserves_raw_choices_and_subsequent_reads_need_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        let legacy = rusqlite::Connection::open(paths.root.join("history.sqlite3")).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE raw_dictations (id TEXT PRIMARY KEY);
+            INSERT INTO raw_dictations VALUES ('legacy');",
+            )
+            .unwrap();
+        let saved = versions::choices(&paths).unwrap();
+        assert_eq!(saved["legacy"].1, Some(0));
+        // Simulate a sync writer. Reopening a migrated database remains read-only.
+        legacy
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM writing;")
+            .unwrap();
+        assert_eq!(versions::choices(&paths).unwrap(), saved);
+    }
+
+    #[test]
     fn feedback_files_are_isolated_and_old_ratings_still_load() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -801,7 +895,16 @@ mod tests {
         let run = id;
         let rating: Feedback = serde_json::from_str(r#"{"helpful":false,"note":"typo"}"#).unwrap();
         assert_eq!(rating.attachments, Vec::new());
-        for name in ["../bad", "/", "a/b", ".", "..", ""] {
+        for name in [
+            "../bad",
+            "/",
+            "a/b",
+            ".",
+            "..",
+            "",
+            ".DS_Store",
+            "Thumbs.db",
+        ] {
             assert!(attach(&paths, run, None, name, b"").is_err());
         }
         for bytes in [b"first", b"other"] {

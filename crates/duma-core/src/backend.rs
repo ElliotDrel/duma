@@ -267,6 +267,7 @@ impl Backend for Http {
             return Err(match response.status().as_u16() {
                 401 => Error::Unauthorized,
                 status @ (400 | 403 | 422) => Error::Rejected(status),
+                413 if path == crate::history::sync::RPC => Error::Rejected(413),
                 429 => Error::Limited,
                 408 | 504 => Error::Timeout,
                 _ => Error::Other,
