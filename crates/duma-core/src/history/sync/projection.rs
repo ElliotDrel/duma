@@ -94,6 +94,9 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
         if let Some(app) = evidence["app"]["app_name"].as_str() {
             data["evidence"]["app"]["app_name"] = json!(app);
         }
+        if let Ok(ids) = serde_json::from_value::<Vec<Uuid>>(evidence["dictionary_rules"].clone()) {
+            data["evidence"]["dictionary_rules"] = json!(ids);
+        }
         if let Ok(steps) =
             serde_json::from_value::<Vec<(String, String)>>(evidence["steps"].clone())
         {

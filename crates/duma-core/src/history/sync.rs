@@ -1,5 +1,6 @@
 //! Account-scoped text replication. No provider requests, clipboard or audio access.
 use super::{Feedback, versions};
+use crate::dictionary::Dictionary;
 use crate::{
     backend::{Backend, Session},
     paths::{Channel, Paths},
@@ -201,6 +202,14 @@ pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result
 fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
     let mut db = open(paths)?;
     projection::scan(paths, &mut db)?;
+    let changes = Dictionary::sync_changes(&paths.root)?;
+    if !changes.is_empty() {
+        let tx = db.transaction()?;
+        for (id, revision, entry) in changes {
+            stage(&tx, "dictionary", id, revision, &json!({"entry":entry}))?;
+        }
+        tx.commit()?;
+    }
     db.execute_batch("INSERT INTO writing SELECT 'choice',root,revision,json_object('run',run,'edits',edits),1 FROM choices WHERE true
        ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,data=excluded.data,dirty=1
        WHERE excluded.revision>writing.revision;")?;
@@ -261,6 +270,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
             WHERE kind=?1 AND id=?2 AND revision=?3",params![r.kind,r.id.to_string(),r.revision.to_string()])?;
     }
     let mut changed = false;
+    let mut terms = vec![];
     for row in rows {
         let id = row.id.to_string();
         let revision = row.revision.to_string();
@@ -289,7 +299,10 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
             }
             "feedback" => files::unpack(paths, row.id, &mut data)?,
             "setting" => ensure!(data["enabled"].is_boolean(), "invalid preference"),
-            "dictionary" => {}
+            "dictionary" => {
+                ensure!(data.get("entry").is_some(), "missing term");
+                terms.push((row.id, row.revision, data["entry"].clone()));
+            }
             _ => continue,
         }
         tx.execute(
@@ -298,6 +311,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
         )?;
         changed = true;
     }
+    Dictionary::apply_sync(&paths.root, terms)?;
     if let Some(seq) = rows.iter().map(|r| r.seq).max() {
         tx.execute("INSERT INTO offsets VALUES('cursor',?1) ON CONFLICT(file) DO UPDATE SET pos=max(pos,excluded.pos)",[seq])?;
     }

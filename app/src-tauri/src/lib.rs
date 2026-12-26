@@ -88,13 +88,15 @@ async fn dictionary(
     change: Option<Change>,
 ) -> CommandResult<Dictionary> {
     let engine = engine.scoped(epoch);
-    engine
+    let book = engine
         .with_profile(|paths| match (revision, change) {
             (Some(revision), Some(change)) => Dictionary::change(&paths.root, revision, change),
             (None, None) => Dictionary::load(&paths.root),
             _ => Err(std::io::Error::other("Reload your dictionary.").into()),
         })
-        .map_err(err)
+        .map_err(err)?;
+    engine.request_sync();
+    Ok(book)
 }
 
 #[tauri::command]

@@ -31,6 +31,19 @@ begin
   perform public.sync_writing(a,'dev',jsonb_build_array(change),pos);
   perform public.sync_writing(a,'dev',jsonb_build_array(change||jsonb_build_object('revision',target,'data','{"enabled":false}'::jsonb)),0);
   assert (select data->>'enabled'='true' from public.writing_state where kind='setting');
+  -- A timed-out model may finish. A subsequent protected delivery and
+  -- cancelled selections must never make their provider output recoverable.
+  for i in 3..5 loop
+    later:=('00000000-0000-7000-8000-'||lpad(i::text,12,'0'))::uuid;
+    insert into public.runs(id,user_id,mode,input,output) values(later,a,'dictate','original','late');
+    perform public.sync_writing(a,'dev',jsonb_build_array(jsonb_build_object(
+        'kind','run','id',later,'revision',later,
+        'data',jsonb_build_object('run',jsonb_build_object('action','dictate',
+            'outcome',jsonb_build_object('status','failed','stage',case when i=5 then 'delivery' else 'polish' end)),
+            'evidence',jsonb_build_object('target',jsonb_build_object('secure',i=4),'transcript',jsonb_build_object('text','original'))))),0);
+    assert public.latest_writing('dev',false)#>>'{0,id}'='00000000-0000-7000-8000-000000000003';
+    assert public.latest_writing('dev',false)#>>'{0,output}'='late';
+  end loop;
   perform set_config('request.jwt.claim.sub',b::text,true);
   assert public.sync_writing(b,'dev','[]',0)->'rows'='[]'::jsonb;
   assert public.latest_writing('dev',false)='[]'::jsonb;

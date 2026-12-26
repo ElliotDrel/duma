@@ -101,15 +101,15 @@ fn sync_preserves_edits_and_tombstones_without_sending_usage_or_correction_logs(
         data,
         json!({"alias":"aky flow","term":"Akiflow","learned_from":null})
     );
-    Dictionary::apply_sync(b.path(), id, revision, data.clone()).unwrap();
+    Dictionary::apply_sync(b.path(), vec![(id, revision, data.clone())]).unwrap();
     assert_eq!(
         Dictionary::load(b.path()).unwrap().apply("AKY FLOW").0,
         "Akiflow"
     );
     Dictionary::change(a.path(), book.revision, Change::Remove { id }).unwrap();
     let (_, newer, removed) = Dictionary::sync_changes(a.path()).unwrap().pop().unwrap();
-    Dictionary::apply_sync(b.path(), id, newer, removed).unwrap();
-    Dictionary::apply_sync(b.path(), id, revision, data).unwrap();
+    Dictionary::apply_sync(b.path(), vec![(id, newer, removed)]).unwrap();
+    Dictionary::apply_sync(b.path(), vec![(id, revision, data)]).unwrap();
     assert!(Dictionary::load(b.path()).unwrap().entries.is_empty());
 }
 

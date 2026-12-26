@@ -37,7 +37,7 @@ Settings save automatically. If Duma cannot read your settings, writing pauses. 
 
 ## Personal dictionary
 
-Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and stays with this account on this computer.
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and syncs with this account. If two computers create conflicting shortcuts while offline, Duma keeps both spellings as hints and pauses conflicting replacements. Edit or remove the conflict to restore the remaining rule.
 
 - **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. Recognition can vary.
 - **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Matching ignores case and skips links, code spans and equation tokens. For overlapping shortcuts, the longest match wins. A shortcut still works if cleanup times out. Duma keeps expansion rules out of model hints.

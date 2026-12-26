@@ -17,6 +17,8 @@ pub struct Entry {
     id: Uuid,
     term: String,
     alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_alias: Option<String>,
     learned_from: Option<String>,
     uses: u64,
     last: Uuid,
@@ -80,6 +82,7 @@ impl Entry {
             id,
             term,
             alias: None,
+            paused_alias: None,
             learned_from: None,
             uses: 0,
             last: id,
@@ -120,6 +123,7 @@ impl Dictionary {
                 "Dictionary changed. Reload before editing."
             );
             book.edit(change)?;
+            book.reconcile_aliases();
             book.revision += 1;
             Ok(())
         })
@@ -343,7 +347,7 @@ impl Dictionary {
                     e.id,
                     e.revision,
                     json!({
-                        "term":e.term,"alias":e.alias,"learned_from":e.learned_from
+                        "term":e.term,"alias":e.alias.as_ref().or(e.paused_alias.as_ref()),"learned_from":e.learned_from
                     }),
                 )
             })
@@ -355,7 +359,56 @@ impl Dictionary {
             .collect())
     }
 
-    pub fn apply_sync(root: &Path, id: Uuid, revision: Uuid, data: Value) -> Result<()> {
+    // Conflicting offline edits keep both spellings. Pause ambiguous or chained
+    // expansions on every device until the writer resolves the conflicting rule.
+    fn reconcile_aliases(&mut self) {
+        let mut counts = HashMap::new();
+        for e in &mut self.entries {
+            if e.alias.is_none() {
+                e.alias = e.paused_alias.take();
+            }
+            if let Some(alias) = &e.alias {
+                *counts.entry(key(alias)).or_insert(0) += 1;
+            }
+        }
+        loop {
+            let rules = Rules::new(self);
+            let blocked: HashSet<_> = self
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.alias.as_ref().is_some_and(|alias| {
+                        counts[&key(alias)] > 1 || !rules.apply(&e.term).1.is_empty()
+                    })
+                })
+                .map(|e| e.id)
+                .collect();
+            if blocked.is_empty() {
+                break;
+            }
+            for e in &mut self.entries {
+                if blocked.contains(&e.id) {
+                    e.paused_alias = e.alias.take();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_sync(root: &Path, changes: Vec<(Uuid, Uuid, Value)>) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        Self::update(root, |book| {
+            for (id, revision, data) in changes {
+                book.merge_entry(id, revision, data)?;
+            }
+            book.reconcile_aliases();
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn merge_entry(&mut self, id: Uuid, revision: Uuid, data: Value) -> Result<()> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Saved {
@@ -364,44 +417,43 @@ impl Dictionary {
             learned_from: Option<String>,
         }
         let saved: Option<Saved> = serde_json::from_value(data)?;
-        Self::update(root, |book| {
-            let current = book
-                .entries
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.revision)
-                .or_else(|| book.removed.get(&id).copied());
-            if current.is_some_and(|v| v >= revision) {
-                return Ok(());
+
+        let current = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.revision)
+            .or_else(|| self.removed.get(&id).copied());
+        if current.is_some_and(|v| v >= revision) {
+            return Ok(());
+        }
+        self.entries.retain(|e| e.id != id);
+        if let Some(saved) = saved {
+            let alias = saved.alias.as_deref().map(checked).transpose()?;
+            if let Some(a) = &alias {
+                valid_alias(a)?;
             }
-            book.entries.retain(|e| e.id != id);
-            if let Some(saved) = saved {
-                let alias = saved.alias.as_deref().map(checked).transpose()?;
-                if let Some(a) = &alias {
-                    valid_alias(a)?;
-                }
-                let learned_from = saved.learned_from.as_deref().map(checked).transpose()?;
-                ensure!(
-                    alias.is_none() || learned_from.is_none(),
-                    "A learned hint cannot force a change."
-                );
-                book.entries.push(Entry {
-                    id,
-                    term: checked(&saved.term)?,
-                    alias,
-                    learned_from,
-                    uses: 0,
-                    last: revision,
-                    revision,
-                });
-                book.removed.remove(&id);
-                book.validate_rules()?;
-            } else {
-                book.removed.insert(id, revision);
-            }
-            book.revision += 1;
-            Ok(())
-        })?;
+            let learned_from = saved.learned_from.as_deref().map(checked).transpose()?;
+            ensure!(
+                alias.is_none() || learned_from.is_none(),
+                "A learned hint cannot force a change."
+            );
+            self.entries.push(Entry {
+                id,
+                term: checked(&saved.term)?,
+                alias,
+                paused_alias: None,
+                learned_from,
+                uses: 0,
+                last: revision,
+                revision,
+            });
+            self.removed.remove(&id);
+        } else {
+            self.removed.insert(id, revision);
+        }
+        self.revision += 1;
+
         Ok(())
     }
 }

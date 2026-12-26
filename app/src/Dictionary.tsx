@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { invoke } from "./api";
 
-type Entry = { id: string; term: string; alias: string | null; learned_from: string | null };
+type Entry = { paused_alias?: string; id: string; term: string; alias: string | null; learned_from: string | null };
 type Book = { revision: number; entries: Entry[] };
 type Change =
   | { kind: "save"; id?: string; term: string; alias: string | null }
@@ -23,7 +24,7 @@ export function Dictionary() {
   function reset(entry?: Entry) {
     setEdit(entry?.id);
     setTerm(entry?.term ?? "");
-    setAlias(entry?.alias ?? "");
+    setAlias(entry?.alias ?? entry?.paused_alias ?? "");
     setMode("save");
     setNotice("");
   }
@@ -47,8 +48,16 @@ export function Dictionary() {
     }
   }
   useEffect(() => { void update(); }, []);
+  useEffect(() => {
+    const off = listen("duma://synced", () => {
+      if (pending || edit || term || alias) return;
+      void invoke<Book>("dictionary", {}).then(next => setBook(old =>
+        old && old.revision >= next.revision ? old : next)).catch(reason => setError(String(reason)));
+    });
+    return () => { void off.then(stop => stop()); };
+  }, [pending, edit, term, alias]);
   const search = query.trim().toLowerCase();
-  const entries = book?.entries.filter(e => [e.term, e.alias, e.learned_from].some(s => s?.toLowerCase().includes(search)))
+  const entries = book?.entries.filter(e => [e.term, e.alias, e.paused_alias, e.learned_from].some(s => s?.toLowerCase().includes(search)))
     .sort((a, b) => a.term.localeCompare(b.term)) ?? [];
   const correction = mode === "correction";
   return <main className="dictionary">
@@ -95,7 +104,7 @@ export function Dictionary() {
       </div>
       {entries.map(e => <div className="row entry" key={e.id}>
         <div><strong>{e.term}</strong>
-          <small>{e.alias ? "Replaces “"+e.alias+"”" : e.learned_from ? "Learned from “"+e.learned_from+"”" : "Spelling hint"}</small>
+          <small>{e.paused_alias ? "Conflict. Paused shortcut " + e.paused_alias : e.alias ? "Replaces “"+e.alias+"”" : e.learned_from ? "Learned from “"+e.learned_from+"”" : "Spelling hint"}</small>
         </div>
         <button onClick={() => { reset(e); document.querySelector(".dictionary form")?.scrollIntoView({block:"center"}); }}>Edit</button>
         <button onClick={() => void update({kind:"remove", id:e.id})}>{e.learned_from ? "Dismiss" : "Remove"}</button>

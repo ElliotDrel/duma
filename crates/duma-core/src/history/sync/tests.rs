@@ -278,3 +278,50 @@ fn cancelled_and_private_fields_leave_no_available_text() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result<()> {
+    use crate::dictionary::{Change, Dictionary};
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let service = Service::default();
+    let owner = Uuid::now_v7();
+    let first = profile(&a, owner);
+    let second = profile(&b, owner);
+    for (device, term) in [(&first, "Alpha"), (&second, "Bravo")] {
+        Dictionary::change(
+            &device.root,
+            0,
+            Change::Save {
+                id: None,
+                term: term.into(),
+                alias: Some("localkey".into()),
+            },
+        )?;
+        exchange(device, owner, &login(owner), &service).await?;
+    }
+    exchange(&first, owner, &login(owner), &service).await?;
+    for device in [&first, &second] {
+        assert_eq!(
+            Dictionary::load(&device.root)?.apply("localkey").0,
+            "localkey"
+        );
+        assert_eq!(Dictionary::sync_changes(&device.root)?.len(), 2);
+    }
+    let (id, _, _) = Dictionary::sync_changes(&first.root)?
+        .into_iter()
+        .find(|r| r.2["term"] == "Alpha")
+        .unwrap();
+    Dictionary::change(
+        &first.root,
+        Dictionary::load(&first.root)?.revision,
+        Change::Remove { id },
+    )?;
+    exchange(&first, owner, &login(owner), &service).await?;
+    exchange(&second, owner, &login(owner), &service).await?;
+    for device in [&first, &second] {
+        assert_eq!(Dictionary::load(&device.root)?.apply("localkey").0, "Bravo");
+        assert!(pending(device)?.1.is_empty());
+    }
+    Ok(())
+}
