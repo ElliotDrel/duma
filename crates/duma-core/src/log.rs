@@ -16,7 +16,7 @@ use crate::paths::Channel;
 pub const SCHEMA_VERSION: u32 = 4;
 
 enum WriteRequest {
-    Line(Value),
+    Line(Value, Option<PathBuf>),
     Flush(Sender<()>),
 }
 
@@ -43,7 +43,7 @@ impl EventLog {
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
-                        WriteRequest::Line(line) => {
+                        WriteRequest::Line(line, pending) => {
                             let date = line["ts"]
                                 .as_str()
                                 .and_then(|t| t.get(..10))
@@ -57,6 +57,9 @@ impl EventLog {
                             if let Err(error) = written {
                                 // Not log::error!: the logger writes through this thread.
                                 eprintln!("writing {}: {error}", path.display());
+                            } else if let Some(marker) = pending {
+                                // Only retire the checkpoint after the terminal event is visible.
+                                let _ = std::fs::remove_file(marker);
                             }
                         }
                     }
@@ -76,6 +79,16 @@ impl EventLog {
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
     pub fn event(&self, event: &str, data: Value) {
+        self.event_with_checkpoint(event, data, None);
+    }
+
+    pub(crate) fn event_with_checkpoint(&self, event: &str, data: Value, pending: Option<PathBuf>) {
+        let _ = self
+            .tx
+            .send(WriteRequest::Line(Self::line(event, data), pending));
+    }
+
+    pub(crate) fn line(event: &str, data: Value) -> Value {
         let mut line = Map::new();
         line.insert("ts".into(), json!(now_rfc3339()));
         line.insert("event".into(), json!(event));
@@ -88,7 +101,7 @@ impl EventLog {
         } else if !data.is_null() {
             line.insert("data".into(), data);
         }
-        let _ = self.tx.send(WriteRequest::Line(Value::Object(line)));
+        Value::Object(line)
     }
 }
 

@@ -14,6 +14,10 @@ There are no published installers yet. For the Apple Silicon test build, sign in
 
 On Mac, open Duma from Spotlight, the Dock or Applications. **History** opens with 100 recent dictations and spell checks on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry. Click text to copy it, use **Show more** for long entries or open the clock for timing details. The copy button copies the full final result unless you’re viewing the original. Saved dictations also have a play button.
 
+With **Keep the audio of every dictation** enabled, Duma saves original recordings indefinitely on this computer, including failed and cancelled attempts. Turning it off stops future saves. Recordings never sync. Live transcription and **Retry from audio** send audio to the transcription service. At 24 kHz mono, an hour takes about 173 MB. Watch free disk space.
+
+After a crash, open **History** and filter by **Interrupted** to find partial recordings. **Cancelled** shows attempts you stopped. Play a recording, copy available text or explicitly retry. Recovery does not send audio or paste. Playback and audio retry require the original computer.
+
 **Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** runs transcription and cleanup again. **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry and shares the original audio. Copy the new result when ready. Duma never pastes a retry into the current window.
 
 On a changed dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.

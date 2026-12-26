@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::Ports;
+use super::recording::{self, Capture, Chunks};
 use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
@@ -140,6 +141,7 @@ pub(super) struct Job<P> {
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
     audio: Audio,
+    capture: Option<Capture>,
     evidence: serde_json::Map<String, Value>,
 }
 
@@ -154,6 +156,7 @@ impl<P: Ports> Job<P> {
             timings: BTreeMap::from([("job_started", at.elapsed().as_millis())]),
             stage: Stage::SignIn,
             audio: Audio::Skipped,
+            capture: None,
             evidence: serde_json::Map::new(),
         }
     }
@@ -239,6 +242,23 @@ impl<P: Ports> Job<P> {
                 error: error.to_string(),
             }
         });
+        if let Some(capture) = self.capture.take() {
+            self.mark("audio_save_started");
+            self.audio = match capture.finish() {
+                Ok(Some(path)) => Audio::Saved(path),
+                Ok(None) => Audio::Skipped,
+                Err(error) => {
+                    let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
+                    if recording::marker(&self.snapshot.paths, self.id).is_file()
+                        && let Ok(ms) = recording::repair(&path)
+                    {
+                        self.evidence.insert("partial_audio_ms".into(), json!(ms));
+                    }
+                    Audio::Failed(error.to_string())
+                }
+            };
+            self.mark("audio_save_done");
+        }
         self.log(action, &outcome);
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) if action == Action::SolveMath => {
@@ -284,7 +304,11 @@ impl<P: Ports> Job<P> {
             // An unchanged spell check has no output or delivery details.
             data["run"]["outcome"] = json!("unchanged");
         }
-        self.snapshot.log.event("run_completed", data);
+        let checkpoint = matches!(self.audio, Audio::Saved(_) | Audio::Failed(_))
+            .then(|| recording::marker(&self.snapshot.paths, self.id));
+        self.snapshot
+            .log
+            .event_with_checkpoint("run_completed", data, checkpoint);
     }
 
     async fn previous(
@@ -319,14 +343,16 @@ impl<P: Ports> Job<P> {
             Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
                 let mut text = run.text;
                 // The server saves polish before local math and cursor spacing.
-                let local = history::recent(&self.snapshot.paths)
-                    .ok()
-                    .and_then(|items| {
-                        items
-                            .into_iter()
-                            .find(|i| i.id == run.id && !i.text.is_empty())
-                    });
-                if let Some(item) = &local {
+                let local = history::find(&self.snapshot.paths, run.id)?;
+                if local.as_ref().is_some_and(|item| {
+                    matches!(
+                        item.outcome.as_str(),
+                        "cancelled" | "interrupted" | "retried"
+                    )
+                }) {
+                    bail!(empty);
+                }
+                if let Some(item) = local.as_ref().filter(|item| !item.text.is_empty()) {
                     text.clone_from(&item.text);
                 }
                 if let Some(mut transcript) = run.transcript {
@@ -474,10 +500,23 @@ impl<P: Ports> Job<P> {
         let focus =
             tokio::task::spawn_blocking(move || (capture(&desktop, &settings), Instant::now()));
         let (tx, rx) = mpsc::unbounded_channel();
+        let mut chunks = Chunks::live(tx);
+        if self.snapshot.settings.capture.save_audio {
+            match Capture::start(
+                self.snapshot.paths.clone(),
+                self.id,
+                self.started_at.clone(),
+                std::sync::Arc::clone(&self.snapshot.ui),
+                &mut chunks,
+            ) {
+                Ok(capture) => self.capture = Some(capture),
+                Err(error) => self.audio = Audio::Failed(error.to_string()),
+            }
+        }
         self.mark("mic_opening");
         let stop = self
             .ports
-            .record(self.snapshot.settings.microphone.take(), tx)
+            .record(self.snapshot.settings.microphone.take(), chunks)
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
@@ -491,15 +530,6 @@ impl<P: Ports> Job<P> {
         let (samples, stats) = stop()?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
-        if self.snapshot.settings.capture.save_audio && !samples.is_empty() {
-            self.mark("audio_save_started");
-            let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
-            self.audio = match wav_bytes(&samples).and_then(|wav| Ok(std::fs::write(&path, wav)?)) {
-                Ok(()) => Audio::Saved(path),
-                Err(error) => Audio::Failed(error.to_string()),
-            };
-            self.mark("audio_save_done");
-        }
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
         ensure!(at >= ready, "shortcut released before microphone ready");
         ensure!(!samples.is_empty(), "no input received");
@@ -565,6 +595,9 @@ impl<P: Ports> Job<P> {
             .map_err(|error| anyhow!(error.message(failure)))?;
         self.timings.insert("socket_started", socket_started);
         self.mark("transcript_done");
+        if let Some(capture) = &self.capture {
+            capture.transcript(&record.text);
+        }
         self.evidence.insert("transcript".into(), json!(record));
         ensure!(record.error.is_none(), failure);
         let spoken = record.text.trim();
@@ -883,21 +916,11 @@ impl<P: Ports> Job<P> {
     }
 }
 
-fn wav_spec() -> hound::WavSpec {
+pub(super) fn wav_spec() -> hound::WavSpec {
     hound::WavSpec {
         channels: 1,
         sample_rate: transcribe::SAMPLE_RATE,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     }
-}
-
-fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(&mut cursor, wav_spec())?;
-    for sample in transcribe::pcm16(samples) {
-        writer.write_sample(sample)?;
-    }
-    writer.finalize()?;
-    Ok(cursor.into_inner())
 }

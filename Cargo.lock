@@ -1091,6 +1091,7 @@ dependencies = [
  "futures-util",
  "hound",
  "keyring",
+ "libc",
  "log",
  "num-rational",
  "num-traits",
@@ -1104,6 +1105,7 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

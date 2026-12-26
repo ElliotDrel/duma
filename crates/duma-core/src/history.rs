@@ -262,6 +262,10 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     {
         // A spell check is only listed once it has a selection worth showing.
         ("failed", "")
+    } else if action == "dictate" && result["status"] == "cancelled" {
+        ("cancelled", "")
+    } else if action == "dictate" && result["status"] == "interrupted" {
+        ("interrupted", "")
     } else if action == "dictate" && result["status"] == "retried" {
         ("retried", result["output_text"].as_str()?.trim())
     } else if result["status"] == "completed" {
@@ -295,7 +299,9 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     let recording_id = reused.unwrap_or(id);
     // Never use a path supplied by a log entry or the webview.
     let has_audio = action == "dictate"
-        && (run["audio"]["saved"].is_string() || reused.is_some())
+        && (run["audio"]["saved"].is_string()
+            || reused.is_some()
+            || evidence["partial_audio_ms"].is_number())
         && paths
             .audio()
             .join(format!("{recording_id}.wav"))
@@ -311,8 +317,9 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         text: text.to_owned(),
         outcome: outcome.to_owned(),
         timings: timings(&row),
-        duration_ms: evidence["recording"]["duration_ms"]
+        duration_ms: evidence["partial_audio_ms"]
             .as_u64()
+            .or_else(|| evidence["recording"]["duration_ms"].as_u64())
             .unwrap_or_default(),
         app: evidence["app"]["app_name"].as_str().map(str::to_owned),
         has_audio,
@@ -493,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn dictation_keeps_exact_output_and_omits_repeats_and_cancelled_runs() {
+    fn dictation_keeps_exact_output_and_cancelled_audio_but_omits_repeats() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -509,12 +516,15 @@ mod tests {
         let log = format!("{repeat}\n{valid}\n{cancelled}\n{{");
         fs::write(paths.logs().join("duma-2026-12-12.jsonl"), log).unwrap();
         fs::write(paths.audio().join(format!("{other}.wav")), b"other").unwrap();
-        assert!(!recent(&paths).unwrap()[0].has_audio);
+        assert!(!recent(&paths).unwrap()[1].has_audio);
         assert!(audio(&paths, "../settings.json").is_err());
-        assert!(audio(&paths, &other.to_string()).is_err());
+        assert_eq!(audio(&paths, &other.to_string()).unwrap(), b"other");
         fs::write(paths.audio().join(format!("{id}.wav")), b"voice").unwrap();
         let items = recent(&paths).unwrap();
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].outcome, "cancelled");
+        assert!(items[0].text.is_empty());
+        let items = &items[1..];
         assert_eq!(items[0].action, "dictate");
         assert_eq!(items[0].original.as_deref(), Some("hello"));
         assert_eq!(items[0].text, " Hello!");

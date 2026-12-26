@@ -13,7 +13,7 @@ export type HistoryItem = {
   feedback: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
   original: string | null;
-  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried";
+  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried" | "cancelled" | "interrupted";
   failure: string | null;
   started_at: string;
   text: string;

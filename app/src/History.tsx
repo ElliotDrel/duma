@@ -72,8 +72,10 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const math = item.action === "solve_math";
   const spell = item.action === "spell_check" || math;
   const final = item.outcome === "unchanged" ? original ?? "" : item.text;
-  const changed = !item.failure && original != null && original !== final;
-  const source = (raw || view === "original") && original != null;
+  const stopped = item.outcome === "cancelled" || item.outcome === "interrupted";
+  const transcriptOnly = !spell && (stopped || !!item.failure);
+  const changed = !stopped && !item.failure && original != null && original !== final;
+  const source = (transcriptOnly || raw || view === "original") && original != null;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
@@ -142,16 +144,20 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       </select>}
       {item.timings.length > 0 && <button aria-label="Timing" title="Timing" aria-expanded={timing}
         onClick={() => setTiming(!timing)}><Icon name="clock" /></button>}
-      {final && <button className="copy" title={copyLabel} aria-label={copied ? "Copied" : copyLabel}
+      {(final || (transcriptOnly && original)) && <button className="copy" title={copyLabel} aria-label={copied ? "Copied" : copyLabel}
         onClick={() => copy(item.id, source ? "original" : "final", source ? original : final)}>
         <Icon name={copied ? "check" : "copy"} />
       </button>}
     </div>
+    {stopped && <div className="failed-run">
+      <strong>{item.outcome === "cancelled" ? "Cancelled" : "Interrupted"}</strong>
+      {item.outcome === "interrupted" && item.has_audio && "The recording may be incomplete."}
+    </div>}
     {item.failure && <div className="failed-run">
       <strong>{math ? "Not solved" : spell ? "Not checked" : "Dictation failed"}</strong> {item.failure}
     </div>}
-    {(!item.failure || (spell && original != null)) && <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
-      {item.failure ? <p>{original}</p> : changed && !raw && view === "split" ? <div className="split">
+    {((!item.failure && !stopped) || !!original) && <div ref={body} className={expanded ? "comparison" : "comparison clipped"}>
+      {transcriptOnly ? <p title={copyLabel} onClick={() => copyClick(true)}>{original}</p> : item.failure ? <p>{original}</p> : changed && !raw && view === "split" ? <div className="split">
         <div><small>{spell ? "Selection" : "Transcript"}</small>
           <p title="Copy original text" onClick={() => copyClick(true)}>{highlight("before")}</p></div>
         <div><small>{math ? "Solved" : spell ? "Corrected" : "Final"}</small>
@@ -174,7 +180,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
-        {item.failure ? (!spell && !item.has_audio && "No recording available") :
+        {!spell && !item.has_audio && <span>No recording here. Playback and audio retry require a saved recording on the original device.</span>}
+        {item.failure || stopped ? null :
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === final ? "No changes" : null}
@@ -193,6 +200,8 @@ export function History({ shortcut, warning, openSettings }: {
   shortcut: string; warning: boolean; openSettings: () => void;
 }) {
   const [items, setItems] = useState<HistoryItem[] | null>(null);
+  const [filter, setFilter] = useState("all");
+  const visible = items?.filter(item => filter === "all" || item.outcome === filter);
   const limit = useRef(100);
   const [hasOlder, setHasOlder] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -246,7 +255,7 @@ export function History({ shortcut, warning, openSettings }: {
     window.addEventListener("focus", load);
     const close = listen("duma://close", stop);
     const events = onUiEvent(event => {
-      if (document.hasFocus() && (event.type === "done" || event.type === "message" ||
+      if (document.hasFocus() && (event.type === "done" || event.type === "idle" || event.type === "message" ||
           (event.type === "secondary" && !event.working))) void load();
       if (event.type === "listening" || event.type === "hands_free") stop();
     });
@@ -310,6 +319,12 @@ export function History({ shortcut, warning, openSettings }: {
   return <main className="history">
     <header className="row">
       <h1>History</h1>
+      <select aria-label="Filter history" value={filter} onChange={event => { stop(); setFilter(event.target.value); }}>
+        <option value="all">All attempts</option>
+        <option value="failed">Failed</option>
+        <option value="interrupted">Interrupted</option>
+        <option value="cancelled">Cancelled</option>
+      </select>
       {warning ? <button onClick={openSettings}>Check settings</button>
         : <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
     </header>
@@ -322,9 +337,10 @@ export function History({ shortcut, warning, openSettings }: {
       <h2>Your dictations, spell checks and math will appear here</h2>
       <p>{warning ? "Open Settings to finish setup." : "Hold " + shortcut + " in a text field, speak, then release to paste."}</p>
     </div>}
-    {items?.map((item, index) => {
+    {!!items?.length && !visible?.length && <p>No matching attempts in the loaded history.</p>}
+    {visible?.map((item, index) => {
       const date = new Date(item.started_at);
-      const newDay = !index || new Date(items[index - 1].started_at).toDateString() !== date.toDateString();
+      const newDay = !index || new Date(visible[index - 1].started_at).toDateString() !== date.toDateString();
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
         <HistoryRow item={item} original={item.original ?? earlier?.[item.id]}

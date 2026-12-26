@@ -51,6 +51,7 @@ struct World {
     requests: Vec<Value>,
     pastes: Vec<(String, String)>,
     answer: String,
+    unplugged: bool,
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
@@ -194,11 +195,7 @@ impl Backend for Fake {
 }
 
 impl Ports for Fake {
-    fn record(
-        &self,
-        _device: Option<String>,
-        chunks: UnboundedSender<Vec<i16>>,
-    ) -> Result<ports::Stop> {
+    fn record(&self, _device: Option<String>, chunks: recording::Chunks) -> Result<ports::Stop> {
         self.world().recordings += 1;
         if let Some(error) = self.world().microphone_error.clone() {
             anyhow::bail!(error);
@@ -208,8 +205,10 @@ impl Ports for Fake {
             .samples
             .take()
             .unwrap_or_else(|| vec![0.2, 0.4]);
+        let unplugged = self.world().unplugged;
         Ok(Box::new(move || {
-            let _ = chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
+            chunks.send(duma_openai::transcribe::pcm16(&samples).collect());
+            anyhow::ensure!(!unplugged, "microphone disconnected");
             Ok((samples, json!({"device_name":"fake"})))
         }))
     }
@@ -1243,7 +1242,16 @@ fn secret_prefetched_once_and_replaced_near_expiry() {
 async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
     let rig = Rig::new();
     rig.dictate();
+    let paths = Paths {
+        root: rig.dir.path().into(),
+    };
+    let id = history_of(&rig)[0].id;
+    let original = history::audio(&paths, &id.to_string()).unwrap();
     rig.engine.sign_out().await.unwrap();
+    assert_eq!(
+        std::fs::read(paths.audio().join(format!("{id}.wav"))).unwrap(),
+        original
+    );
     assert!(rig.fake.world().keychain.is_none());
     assert!(!rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_none());
@@ -1922,7 +1930,25 @@ fn a8_cancel_live_transcription() {
 }
 #[test]
 fn a8_cancel_polishing() {
-    cancel(&blocked(Block::Model, Action::Dictate));
+    let rig = blocked(Block::Model, Action::Dictate);
+    cancel(&rig);
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.outcome, "cancelled");
+    assert!(item.has_audio && item.original.is_some());
+    rig.fake.world().newest = Some(Ok((item.id, "cancelled".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert!(rig.fake.world().pastes.is_empty());
+}
+
+#[test]
+fn unplugged_mic_keeps_available_samples_without_delivery() {
+    let rig = Rig::new();
+    rig.fake.world().unplugged = true;
+    assert!(matches!(rig.dictate(), UiEvent::Message { .. }));
+    let item = &history_of(&rig)[0];
+    assert!(item.has_audio && item.failure.is_some());
+    assert!(rig.fake.world().pastes.is_empty());
 }
 #[test]
 fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
@@ -2016,7 +2042,7 @@ fn a11_headless_build_only_disables_the_native_microphone() {
         client: Http::new("http://127.0.0.1", "fake").unwrap(),
     };
     let (tx, _rx) = unbounded_channel();
-    assert!(native.record(None, tx).is_err());
+    assert!(native.record(None, recording::Chunks::live(tx)).is_err());
     assert!(matches!(Rig::new().dictate(), UiEvent::Done { .. }));
 }
 

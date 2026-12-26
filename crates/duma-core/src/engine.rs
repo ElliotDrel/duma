@@ -1,6 +1,7 @@
 //! One owner handles both hotkeys and UI commands, including while a job is pending.
 mod job;
 mod ports;
+mod recording;
 #[cfg(test)]
 mod tests;
 
@@ -423,6 +424,14 @@ impl Engine {
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
         paths.ensure()?;
+        if matches!(startup, Startup::Normal)
+            && let Err(error) = recording::recover(&paths)
+        {
+            ui(UiEvent::message(
+                Level::Warning,
+                format!("Couldn?t recover a recording. Check disk space and restart Duma. {error}"),
+            ));
+        }
         let log = EventLog::open(paths.logs(), Channel::current()).context("starting event log")?;
         // Warnings and errors from every crate go to the same file as the run records.
         if log::set_boxed_logger(Box::new(log.clone())).is_ok() {
