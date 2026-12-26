@@ -335,11 +335,11 @@ mod tests {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let target = 6 + std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-                % 20;
+            // Coarse Windows clock ticks have identical low bits. Vary the
+            // crash within four disjoint windows using the UUID random tail.
+            let target = 6
+                + 5 * u32::try_from(attempt - 1).unwrap()
+                + u32::from(Uuid::now_v7().as_bytes()[15] % 5);
             let lines = BufReader::new(child.stdout.take().unwrap()).lines();
             for line in lines {
                 if line.unwrap().ends_with(&format!("chunk {target}")) {
