@@ -104,3 +104,4 @@ button.result:hover, .result-comparison button:hover { background: #ffffff1a; }
 .result-comparison p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .result-comparison del { color: #ffaba2; }
 .result-comparison ins { color: #83ebba; }
+.result-comparison del + ins { margin-inline-start: .25em; }

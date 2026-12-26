@@ -158,7 +158,7 @@ async fn save_feedback(
     feedback: history::Feedback,
     purpose: String,
     expected: Option<history::Feedback>,
-) -> CommandResult<()> {
+) -> CommandResult<Option<history::Feedback>> {
     // Serialize attachment checks and discard cleanup across the two webviews.
     static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let engine = engine.scoped(epoch);
@@ -182,13 +182,14 @@ async fn save_feedback(
             "duma://draft-discarded",
             serde_json::json!({"epoch":epoch,"id":id,"feedback":committed}),
         );
-        return Ok(());
+        return Ok(None);
     }
     if purpose == "draft" {
         return engine
             .with_profile(|paths| {
                 history::backup_feedback(paths, id, &feedback).map_err(Into::into)
             })
+            .map(|()| None)
             .map_err(err);
     }
     if !matches!(purpose.as_str(), "rating" | "submit") {
@@ -205,6 +206,7 @@ async fn save_feedback(
                 } else {
                     history::Submission::Note
                 },
+                expected.as_ref(),
             )
             .map_err(Into::into)
         })
@@ -217,6 +219,10 @@ async fn save_feedback(
             );
         })
         .map_err(err)?;
+    let feedback = match feedback {
+        history::FeedbackSave::Saved(feedback) => feedback,
+        history::FeedbackSave::ConfirmReplacement(previous) => return Ok(Some(previous)),
+    };
     engine.request_sync();
     let other = if window.label() == "overlay" {
         "main"
@@ -228,7 +234,7 @@ async fn save_feedback(
         "duma://feedback-saved",
         serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback }),
     );
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command]

@@ -45,6 +45,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   const [rating, setRating] = useState(orphan ?? initial);
   const [editing, setEditing] = useState(!!orphan);
   const [prompt, setPrompt] = useState(false);
+  const [replacement, setReplacement] = useState<{ prior: Rating; purpose: "rating" | "submit" }>();
   const [status, setStatus] = useState(orphan ? "Save failed" : "Saved");
   const [fileError, setFileError] = useState("");
   const [attaching, setAttaching] = useState(false);
@@ -69,7 +70,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     guard(id, true);
   }
 
-  function save(purpose: "draft" | "rating" | "submit" = "draft") {
+  function save(purpose: "draft" | "rating" | "submit" = "draft", confirmed?: Rating) {
     const next = draft.current;
     const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
     if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
@@ -77,7 +78,8 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     queued.current = next;
     setStatus("Saving…");
     // Invoke immediately on a thumb click. Serialize only overlapping writes.
-    const write = () => api.feedback(id, next, purpose);
+    const write = () => api.feedback(id, next, purpose,
+      purpose === "draft" ? undefined : confirmed ?? committed.current);
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
       if (ok) {
@@ -98,7 +100,15 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
       setStatus(ok ? (backedUp ? "Draft saved locally" : "Saved") : "Save failed");
     };
-    const active = request.then(() => finish(true), () => finish(false));
+    const active = request.then(prior => {
+      if (!prior || purpose === "draft") return finish(true);
+      if (writes.current !== active) return;
+      queued.current = null;
+      writes.current = null;
+      setPrompt(false);
+      setReplacement({ prior, purpose });
+      setStatus("Unsaved");
+    }, () => finish(false));
     writes.current = active;
     return writes.current;
   }
@@ -118,17 +128,22 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     textarea.current?.focus();
   }
 
-  async function done() {
+  async function done(confirmed?: Rating) {
     if (uploading.current) return;
-    // A quick dismissal of the optional note must never replace a previously
-    // submitted correction with the pill's empty editor.
-    if (compact && !draft.current?.note && !draft.current?.attachments?.length && !local.current) {
+    // Closing an untouched rating does not submit an empty note or clear a draft.
+    if (!draft.current?.note && !draft.current?.attachments?.length && !local.current) {
       await writes.current;
       if (saved.current === draft.current) { close(); return; }
     }
-    await save("submit");
+    await save("submit", confirmed);
     if (!submitted.current || saved.current !== draft.current || queued.current) return;
     close();
+  }
+
+  function cancelReplacement() {
+    setReplacement(undefined);
+    if (draft.current?.note || draft.current?.attachments?.length || local.current) textarea.current?.focus();
+    else close();
   }
 
   async function discard() {
@@ -157,13 +172,13 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   }
 
   const leave = useEffectEvent(() => {
-    if (choosing.current) return;
+    if (choosing.current || replacement) return;
     if (pending.has(id)) {
       setPrompt(true);
       void save();
     } else if (compact) close();
   });
-  const backup = useEffectEvent(() => { void save(); });
+  const backup = useEffectEvent(() => { if (!replacement) void save(); });
 
   // After unmount no editor can retry or discard, so hand the draft to
   // `orphans` and drop the guard once the last save and upload have settled.
@@ -199,6 +214,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
 
   useEffect(() => {
     receive.set(id, (next, discarded) => {
+      if (editing && !discarded) return;
       if (next && next.version !== version) {
         if (!editing && !pending.has(id)) {
           committed.current = draft.current = saved.current = null;
@@ -286,7 +302,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       {[true, false].map(helpful => {
         const label = helpful ? "Helpful" : "Needs work";
         return <button key={String(helpful)} title={label} aria-label={label}
-          aria-pressed={rating?.helpful === helpful} onClick={() => edit(helpful)}>
+          disabled={!!replacement} aria-pressed={rating?.helpful === helpful} onClick={() => edit(helpful)}>
           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
             stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
             <path d={helpful
@@ -301,7 +317,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       {!rating.helpful && <label className="correction-hint">
         Optional correction or explanation{shortcut && <> · Hold <kbd>{shortcut}</kbd> to dictate</>}
       </label>}
-      <textarea autoFocus ref={textarea} rows={3} aria-label="Feedback note" value={rating.note}
+      <textarea autoFocus disabled={!!replacement} ref={textarea} rows={3} aria-label="Feedback note" value={rating.note}
         placeholder={rating.helpful ? "What did Duma get right?" : "What should Duma have written, or what went wrong?"}
         onChange={event => change({ ...rating, note: event.target.value })}
         onPaste={event => {
@@ -332,7 +348,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
           event.currentTarget.value = "";
         }} />
       <div className="feedback-actions">
-        <button title="Attach files" aria-label="Attach files" disabled={attaching}
+        <button title="Attach files" aria-label="Attach files" disabled={attaching || !!replacement}
           onClick={() => { choosing.current = true; chooser.current?.click(); }}>
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
             stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
@@ -342,15 +358,28 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
         <small role="status" className={status === "Save failed" ? "feedback-error" : ""}>
           {attaching ? "Attaching…" : status}
         </small>
-        <button disabled={attaching} onClick={done}>{status === "Save failed" ? "Retry" : "Done"}</button>
+        <button disabled={attaching || !!replacement} onClick={() => void done()}>{status === "Save failed" ? "Retry" : "Done"}</button>
       </div>
+      {replacement && <div className="feedback-prompt" role="alertdialog" aria-label="Replace saved feedback?"
+        onKeyDown={event => { if (event.key === "Escape") cancelReplacement(); }}>
+        <strong>Replace saved feedback?</strong>
+        <span>This result already has a {replacement.prior.helpful ? "positive" : "negative"} rating. Replacing it removes the saved note and any attachments.</span>
+        <div className="feedback-actions">
+          <button autoFocus onClick={cancelReplacement}>Keep saved</button>
+          <button onClick={() => {
+            setReplacement(undefined);
+            if (replacement.purpose === "submit") void done(replacement.prior);
+            else void save("rating", replacement.prior);
+          }}>Replace</button>
+        </div>
+      </div>}
       {prompt && <div className="feedback-prompt" role="alertdialog" aria-label="Finish feedback?">
         <strong>{status === "Save failed" ? "Couldn’t save feedback" : "Finish feedback?"}</strong>
         <div className="feedback-actions">
           {status === "Save failed" && <button onClick={discard}>Discard</button>}
           <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
           <button onClick={async () => { await save(); if (saved.current === draft.current) close(); }}>Keep local</button>
-          <button onClick={done} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
+          <button onClick={() => void done()} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
         </div>
       </div>}
     </div>}

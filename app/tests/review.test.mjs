@@ -35,6 +35,7 @@ test("later completions cannot retarget a draft or diff", () => {
   assert.equal(stack.open, "s");
   assert.equal(changeStack(stack, { type: "expire" }), stack);
   assert.deepEqual(stack.results.map(r => r.id), ["s", "19"]);
+  assert.deepEqual(changeStack(stack, { type: "back" }), { results: stack.results });
   assert.deepEqual(changeStack(stack, { type: "close", id: "s" }).results.map(r => r.id), ["19"]);
 });
 

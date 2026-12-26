@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     backend::Error,
-    history::{self, Attachment, Feedback, Version},
+    history::{self, Attachment, Feedback, FeedbackSave, Version},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -170,7 +170,7 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     // The writer switches versions before finishing the original correction.
     history::set_version(&writer, id, Version::Raw)?;
     note.note = "Use four".into();
-    history::submit_feedback(&writer, id, &note, history::Submission::Note)?;
+    history::submit_feedback(&writer, id, &note, history::Submission::Note, None)?;
     assert!(history::require_run(&writer, id)?.draft.is_none());
     let config = Settings {
         math_dictation: true,
@@ -442,7 +442,11 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
         note: String::new(),
         attachments: vec![],
     };
-    let saved = history::submit_feedback(&p, id, &vote, history::Submission::Rating)?;
+    let FeedbackSave::Saved(saved) =
+        history::submit_feedback(&p, id, &vote, history::Submission::Rating, None)?
+    else {
+        panic!("First rating must save immediately");
+    };
     assert_eq!(saved.version, Some(1));
     vote.note = "Use four".into();
     history::backup_feedback(&p, id, &vote)?;
@@ -452,17 +456,68 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
         note: String::new(),
         attachments: vec![],
     };
-    history::submit_feedback(&p, id, &preview, history::Submission::Rating)?;
+    history::submit_feedback(&p, id, &preview, history::Submission::Rating, None)?;
     assert!(history::backup_feedback(&p, id, &preview).is_err());
-    assert!(history::submit_feedback(&p, id, &preview, history::Submission::Note).is_err());
+    assert!(history::submit_feedback(&p, id, &preview, history::Submission::Note, None).is_err());
     let item = history::require_run(&p, id)?;
     assert_eq!(item.feedback, Some(preview.clone()));
     assert_eq!(item.draft.as_ref().unwrap().version, Some(1));
     assert_eq!(item.draft.unwrap().note, "Use four");
     preview.version = Some(15);
-    assert!(history::submit_feedback(&p, id, &preview, history::Submission::Rating).is_err());
+    assert!(history::submit_feedback(&p, id, &preview, history::Submission::Rating, None).is_err());
     history::discard_draft(&p, id, Some(&vote))?;
     assert!(history::require_run(&p, id)?.draft.is_none());
+    Ok(())
+}
+
+#[test]
+fn replacing_another_version_requires_consent_for_the_exact_saved_note() -> Result<()> {
+    use history::Submission::{Note, Rating};
+    let root = tempfile::tempdir()?;
+    let p = profile(&root, Uuid::now_v7());
+    let id = local(&p)?;
+    let original = Feedback {
+        version: Some(1),
+        helpful: false,
+        note: "Review this correction".into(),
+        attachments: vec![],
+    };
+    history::submit_feedback(&p, id, &original, Note, None)?;
+    let other = Feedback {
+        version: Some(0),
+        helpful: true,
+        note: String::new(),
+        attachments: vec![],
+    };
+    assert!(matches!(
+        history::submit_feedback(&p, id, &other, Rating, None)?,
+        FeedbackSave::ConfirmReplacement(ref previous) if previous == &original
+    ));
+    assert_eq!(
+        history::require_run(&p, id)?.feedback.as_ref(),
+        Some(&original)
+    );
+    // Another window edits the note while the first prompt is still open.
+    let updated = Feedback {
+        note: "Newer correction".into(),
+        ..original.clone()
+    };
+    history::submit_feedback(&p, id, &updated, Note, Some(&original))?;
+    assert!(matches!(
+        history::submit_feedback(&p, id, &other, Rating, Some(&original))?,
+        FeedbackSave::ConfirmReplacement(ref previous) if previous == &updated
+    ));
+    assert!(matches!(
+        history::submit_feedback(&p, id, &original, Note, Some(&original))?,
+        FeedbackSave::ConfirmReplacement(ref previous) if previous == &updated
+    ));
+    assert!(super::submit(&p, id, &other, None, Rating, Some(&original)).is_err());
+    assert_eq!(
+        history::require_run(&p, id)?.feedback.as_ref(),
+        Some(&updated)
+    );
+    history::submit_feedback(&p, id, &other, Rating, Some(&updated))?;
+    assert_eq!(history::require_run(&p, id)?.feedback, Some(other));
     Ok(())
 }
 
@@ -478,7 +533,7 @@ fn rate_with_draft(writer: &Paths, id: Uuid, note: &Feedback) -> Result<()> {
             attachments: vec![],
         },
     )?;
-    history::submit_feedback(writer, id, note, history::Submission::Rating)?;
+    history::submit_feedback(writer, id, note, history::Submission::Rating, None)?;
     assert_eq!(history::require_run(writer, id)?.draft.as_ref(), Some(note));
     Ok(())
 }
@@ -528,7 +583,7 @@ fn discard_requires_the_same_draft_and_keeps_submitted_attachments() -> Result<(
             name: "saved.txt".into(),
         }],
     };
-    history::submit_feedback(&p, id, &saved, history::Submission::Note)?;
+    history::submit_feedback(&p, id, &saved, history::Submission::Note, None)?;
     let mut draft = saved.clone();
     draft.attachments.push(Attachment {
         id: drop_id,
@@ -559,6 +614,11 @@ async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() 
         for (kind, key, data) in [
             ("choice", id, json!({"run":id,"edits":16})),
             ("choice", id, json!({"run":"broken","edits":1})),
+            (
+                "feedback",
+                local_id,
+                json!({"feedback":{"helpful":true,"note":"misattributed"},"version":"invalid"}),
+            ),
             ("dictionary", id, json!({"entry":{"term":false}})),
             ("setting", id, json!({"enabled":"yes"})),
             (
@@ -585,7 +645,11 @@ async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() 
     assert_eq!(cursor, i64::try_from(service.0.lock().unwrap().seq)?);
     assert!(history::find(&reopened, id)?.is_none());
     assert!(history::versions::choices(&reopened)?.is_empty());
-    assert!(history::find(&reopened, local_id)?.is_some());
+    assert!(
+        history::require_run(&reopened, local_id)?
+            .feedback
+            .is_none()
+    );
     assert_eq!(super::Dictionary::sync_changes(&reopened.root)?.len(), 1);
     let mut config = Settings::default();
     restore(&reopened, &mut config)?;

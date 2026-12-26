@@ -539,12 +539,18 @@ pub enum Submission {
     Note,
 }
 
+pub enum FeedbackSave {
+    Saved(Feedback),
+    ConfirmReplacement(Feedback),
+}
+
 pub fn submit_feedback(
     paths: &Paths,
     id: Uuid,
     feedback: &Feedback,
     purpose: Submission,
-) -> io::Result<Feedback> {
+    expected: Option<&Feedback>,
+) -> io::Result<FeedbackSave> {
     let item = require_run(paths, id)?;
     let version = rated_version(&item, feedback.version)?;
     if matches!(purpose, Submission::Note) {
@@ -561,8 +567,19 @@ pub fn submit_feedback(
     } else {
         None
     };
+    // One revision per run. A stale editor or a different preview must not
+    // silently erase an existing correction, even when it has only files.
+    if let Some(previous) = &committed
+        && (!previous.note.is_empty() || !previous.attachments.is_empty())
+        && (previous.version != version || matches!(purpose, Submission::Note))
+        && Some(previous) != expected
+    {
+        return Ok(FeedbackSave::ConfirmReplacement(previous.clone()));
+    }
     let mut prior = committed
+        .as_ref()
         .filter(|rating| rating.version == version)
+        .cloned()
         .unwrap_or(Feedback {
             version,
             helpful: feedback.helpful,
@@ -594,8 +611,9 @@ pub fn submit_feedback(
             .or(legacy)
             .filter(|f| !f.note.is_empty() || !f.attachments.is_empty())
     };
-    sync::submit(paths, id, submitted, draft, purpose).map_err(io::Error::other)?;
-    Ok(submitted.clone())
+    sync::submit(paths, id, submitted, draft, purpose, committed.as_ref())
+        .map_err(io::Error::other)?;
+    Ok(FeedbackSave::Saved(submitted.clone()))
 }
 
 /// Allow playback only for a recording exposed by the history list.

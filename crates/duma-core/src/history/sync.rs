@@ -71,14 +71,14 @@ pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
     submitted_in(&open(paths)?, id)
 }
 
+// The existing wire format carries the version alongside the feedback object.
+const READ_RATING: &str =
+    "SELECT json_set(json_extract(data,'$.feedback'),'$.version',json_extract(data,'$.version'))
+    FROM writing WHERE kind='feedback' AND id=?1";
+
 fn submitted_in(db: &Connection, id: Uuid) -> Result<Option<Feedback>> {
     let previous: Option<String> = db
-        .query_row(
-            "SELECT json_set(json_extract(data,'$.feedback'),'$.version',json_extract(data,'$.version'))
-             FROM writing WHERE kind='feedback' AND id=?1",
-            [id.to_string()],
-            |r| r.get(0),
-        )
+        .query_row(READ_RATING, [id.to_string()], |r| r.get(0))
         .optional()?;
     Ok(previous
         .map(|text| serde_json::from_str(&text))
@@ -152,15 +152,22 @@ pub(super) fn submit(
     feedback: &Feedback,
     draft: Option<&Feedback>,
     purpose: super::Submission,
+    previous: Option<&Feedback>,
 ) -> Result<()> {
-    let data = json!({"feedback":feedback,"version":feedback.version});
+    let mut vote = feedback.clone();
+    let version = vote.version.take();
+    let data = json!({"feedback":vote,"version":version});
     // Leave room for Base64, JSON escaping and the request envelope.
     ensure!(
         data.to_string().len() <= 1024 * 1024,
         "Feedback is too long. Shorten the note or keep it local."
     );
     let mut db = open(paths)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(
+        submitted_in(&tx, id)?.as_ref() == previous,
+        "Feedback changed during this save. Try again."
+    );
     stage(&tx, "feedback", id, Uuid::now_v7(), &data)?;
     if let Some(draft) = draft {
         backup_in(&tx, id, draft)?;
@@ -258,10 +265,7 @@ pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result
         return Ok(());
     }
     let db = open(paths)?;
-    let mut q = db.prepare(
-        "SELECT json_set(json_extract(data,'$.feedback'),'$.version',json_extract(data,'$.version'))
-             FROM writing WHERE kind='feedback' AND id=?1",
-    )?;
+    let mut q = db.prepare(READ_RATING)?;
     let mut drafts = db.prepare("SELECT data FROM drafts WHERE id=?1 AND submitted=0")?;
     for item in items {
         if let Some(text) = drafts
@@ -424,7 +428,10 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<
                     ON CONFLICT(root) DO UPDATE SET run=excluded.run,edits=excluded.edits,revision=excluded.revision
                     WHERE excluded.revision>choices.revision",params![id,run.to_string(),mask,revision])?;
             }
-            "feedback" if files::unpack(paths, row.id, &mut data, &mut incoming)? => {}
+            "feedback"
+                if (data["version"].is_null()
+                    || data["version"].as_u64().is_some_and(|v| v < 16))
+                    && files::unpack(paths, row.id, &mut data, &mut incoming)? => {}
             "setting" if data["enabled"].is_boolean() => {}
             "dictionary" if valid_term(row.id, row.revision, &data) => {}
             _ => continue,

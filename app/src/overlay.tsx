@@ -5,12 +5,12 @@ import { api, invoke, onUiEvent, startSession, type HistoryItem, type UiEvent } 
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import { proseDiff } from "./proseDiff";
-import { changeStack, completed } from "./review";
+import { changeStack, completed, type Result } from "./review";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
 
-function Comparison({ id, close }: { id: string; close: () => void }) {
+function Comparison({ id, label, close }: Result & { close: () => void }) {
   const [item, setItem] = useState<HistoryItem | null>();
   useEffect(() => {
     let active = true;
@@ -22,8 +22,8 @@ function Comparison({ id, close }: { id: string; close: () => void }) {
   // Compare against the delivered version, even if a later choice changed Paste last.
   const parts = useMemo(() => item?.original != null ? proseDiff(item.original, item.text) : [], [item]);
   return <div className="result-comparison">
-    <button onClick={close} autoFocus onKeyDown={e => { if (e.key === "Escape") close(); }}>Close</button>
-    <strong>Changes</strong>
+    <button onClick={close} autoFocus onKeyDown={e => { if (e.key === "Escape") close(); }}>Back</button>
+    <strong>{label}</strong>
     <p>{item === undefined ? "Loading…" : !item ? "Result unavailable. Check History." :
       item.original == null ? item.text : parts.map((p, i) => p.removed
         ? <del key={i}>{p.value}</del> : p.added ? <ins key={i}>{p.value}</ins> : p.value)}</p>
@@ -90,21 +90,21 @@ function Overlay() {
     </div>}
     {stack.results.map(({ id, label }) => {
       const current = stack.open === id;
-      const close = () => { setCompare(false); dispatch({ type: "close", id }); };
       return <div key={id} className="pill done" hidden={editing && !current}
         onMouseEnter={() => dispatch({ type: "hover", id })} onMouseLeave={() => dispatch({ type: "leave" })}>
-        {current && !status && stack.results.length > 1 && <div className="live done" role="status">
-          {stack.results.find(r => r.id !== id)?.label}
-        </div>}
+        {current && !compare && !status && <div className="live done" role="status">{label}</div>}
         {current && status && <div className={`live ${tone(status)}`} role="status"><Status event={status} levels={levels} /></div>}
         {!current && <button className="result" title="Show changes" onClick={() => {
           setCompare(true);
           dispatch({ type: "open", id });
         }}>{label}</button>}
-        {current && compare ? <Comparison id={id} close={close} /> :
+        {current && compare ? <Comparison id={id} label={label} close={() => {
+          setCompare(false);
+          dispatch({ type: "back" });
+        }} /> :
           <Feedback id={id} initial={null} compact onEditing={open => {
             if (open) dispatch({ type: "open", id });
-            else close();
+            else dispatch({ type: "close", id });
           }} />}
       </div>;
     })}

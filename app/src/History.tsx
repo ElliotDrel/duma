@@ -89,7 +89,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   const version = viewedVersion(item, chosen, source);
   const rated = forVersion(item.feedback, version, prepared);
   const draft = forVersion(item.draft, version, prepared);
-  const other = (!draft && item.draft) || (!rated && item.feedback);
+  const other = (!draft && item.draft) || (rated ? null : item.feedback);
+  const otherVersion = other?.version ?? prepared;
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
@@ -203,9 +204,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
           Source result
         </button>}
-        {other && other.version != null && item.variants[other.version] != null &&
+        {other && item.variants[otherVersion] != null &&
           <button className="versions-toggle" disabled={reviewing !== undefined} onClick={() => {
-            setPreview(other.version);
+            setPreview(otherVersion);
             setView("final");
           }}>{other === item.draft ? "View draft version" : "View rated version"}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}

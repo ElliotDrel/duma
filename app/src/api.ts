@@ -110,7 +110,7 @@ export const api = {
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
   feedbackResult: (id: string) => invoke<HistoryItem>("feedback_result", { id }),
-  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard", expected?: Rating | null) => invoke<void>("save_feedback", { id, feedback, purpose, expected }),
+  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard", expected?: Rating | null) => invoke<Rating | null>("save_feedback", { id, feedback, purpose, expected }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),

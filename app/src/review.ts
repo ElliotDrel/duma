@@ -5,7 +5,7 @@ export type Stack = { results: Result[]; open?: string; hover?: string };
 export type Change =
   | { type: "result"; result: Result }
   | { type: "open" | "close" | "hover"; id: string }
-  | { type: "leave" | "expire" };
+  | { type: "back" | "leave" | "expire" };
 
 export function completed(event: UiEvent): Result | undefined {
   if (event.type === "done" && event.run_id) {
@@ -31,6 +31,7 @@ export function changeStack(stack: Stack, change: Change): Stack {
       return { ...stack, results };
     }
     case "open": return { ...stack, open: change.id, hover: undefined };
+    case "back": return { results: stack.results };
     case "close": return { results: stack.results.filter(r => r.id !== change.id) };
     case "hover": return { ...stack, hover: change.id };
     case "leave": return { ...stack, hover: undefined };
