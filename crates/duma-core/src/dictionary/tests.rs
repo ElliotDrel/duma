@@ -24,6 +24,8 @@ fn rules_use_earliest_longest_whole_phrases_and_skip_protected_tokens() {
     assert_eq!(book.apply(&result).1, Vec::<Uuid>::new());
     for source in [
         "snaky",
+        "aky\u{301}",
+        "a\u{301}ky",
         "https://example.org/aky",
         "aky@example.org",
         "myemail_name",
@@ -83,6 +85,14 @@ fn only_two_matching_corrections_teach_a_reversible_hint() {
     assert_eq!(book.entries[0].learned_from.as_deref(), Some("superbase"));
     assert_eq!(book.hints("Superbase"), ["Supabase"]);
     assert_eq!(book.apply("Superbase").0, "Superbase");
+    book.edit(Change::Save {
+        id: Some(book.entries[0].id),
+        term: "SupaBase".into(),
+        alias: None,
+    })
+    .unwrap();
+    assert_eq!(book.entries[0].learned_from.as_deref(), Some("superbase"));
+    assert!(book.dismissed.is_empty());
     book.edit(Change::Remove {
         id: book.entries[0].id,
     })
@@ -92,7 +102,7 @@ fn only_two_matching_corrections_teach_a_reversible_hint() {
 }
 
 #[test]
-fn sync_preserves_edits_and_tombstones_without_sending_usage_or_correction_logs() {
+fn sync_preserves_edits_and_tombstones() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let book = Dictionary::change(a.path(), 0, save("aky flow", "Akiflow")).unwrap();
@@ -121,4 +131,80 @@ fn a_saved_hint_cannot_force_an_unrelated_substring_or_trigger_a_shortcut() {
     assert!(book.preserves("catagory", "category"));
     assert!(!book.preserves("cat", "car"));
     assert!(!book.preserves("short cut", "shortcut"));
+}
+
+#[test]
+fn snapshots_are_immutable_and_readable_during_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = ProfileDictionary::open(root);
+    let empty = profile.snapshot();
+    let id = Uuid::now_v7();
+    Dictionary::apply_sync(root, id, Uuid::now_v7(), json!({"term":"Akiflow"})).unwrap();
+    let first = profile.snapshot();
+    Dictionary::apply_sync(root, id, Uuid::now_v7(), Value::Null).unwrap();
+    let writer = WRITER.lock().unwrap();
+    let last = profile.snapshot();
+    drop(writer);
+    assert!(empty.keywords.is_empty());
+    assert_eq!(first.keywords, ["Akiflow"]);
+    assert!(last.keywords.is_empty());
+}
+
+#[test]
+fn usage_and_unconfirmed_corrections_stay_out_of_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let correction = || Change::Correction {
+        from: "Super   base".into(),
+        term: "Supabase".into(),
+    };
+    Dictionary::change(root, 0, correction()).unwrap();
+    assert!(Dictionary::sync_changes(root).unwrap().is_empty());
+    let book = Dictionary::change(root, 1, correction()).unwrap();
+    book.record(root, "Supabase").unwrap();
+    let saved = Dictionary::load(root).unwrap();
+    assert_eq!(saved.entries[0].uses, 1);
+    assert_eq!(saved.corrections["super base"], "Supabase");
+    let changes = Dictionary::sync_changes(root).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].2,
+        json!({"term":"Supabase","alias":null,"learned_from":"super base"})
+    );
+}
+
+#[test]
+fn learned_phrases_and_punctuated_terms_compete_for_bounded_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let correction = || Change::Correction {
+        from: "Super base".into(),
+        term: "Supabase".into(),
+    };
+    Dictionary::change(root, 0, correction()).unwrap();
+    Dictionary::change(root, 1, correction()).unwrap();
+    Dictionary::change(root, 2, save("", "Duma.Dev")).unwrap();
+    let text = (0..40)
+        .map(|i| format!("Project{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let book = Dictionary::change(root, 3, Change::Import { text }).unwrap();
+    assert!(!book.hints("").contains(&"Supabase".to_owned()));
+    assert_eq!(book.hints("Open SUPER base.")[0], "Supabase");
+    assert_eq!(book.hints("Try Duma.Dev.")[0], "Duma.Dev");
+    book.record(root, "Try Duma.Dev.").unwrap();
+    let latest = Dictionary::load(root).unwrap();
+    assert_eq!(latest.hints("")[0], "Duma.Dev");
+    latest.record(root, "Just Duma").unwrap();
+    assert_eq!(Dictionary::load(root).unwrap().entries[1].uses, 1);
+}
+
+#[test]
+fn hints_cannot_include_unicode_line_or_paragraph_separators() {
+    for term in ["one\u{2028}two", "one\u{2029}two"] {
+        let mut book = Dictionary::default();
+        assert!(book.edit(save("", term)).is_err());
+        assert!(book.edit(Change::Import { text: term.into() }).is_err());
+    }
 }

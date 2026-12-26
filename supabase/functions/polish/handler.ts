@@ -18,7 +18,7 @@ function isContext(value: unknown): value is PromptContext {
       (Array.isArray(value.vocabulary) && value.vocabulary.length <= 32 &&
         value.vocabulary.every((word: unknown) =>
           typeof word === "string" && word.trim() && [...word].length <= 128 &&
-          !/[<>\p{Cc}]/u.test(word)
+          !/[<>\p{Cc}\p{Zl}\p{Zp}]/u.test(word)
         ))) &&
     (value.math_mode === undefined || typeof value.math_mode === "boolean") &&
     Object.entries(limits).every(([field, limit]) =>

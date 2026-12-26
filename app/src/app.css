@@ -5,7 +5,7 @@
   --muted: #65646e;
   --line: #e6e5ea;
   --accent: #ae421b;
-  --accent-ink: #fff;
+  --accent-ink: var(--bg);
   font-family: -apple-system, system-ui, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--ink);

@@ -36,7 +36,7 @@ export function Dictionary() {
       reset();
       if (change) {
         setQuery("");
-        setNotice(change.kind === "correction" && !next.entries.some(e => e.learned_from === change.from.trim().toLowerCase())
+        setNotice(change.kind === "correction" && !next.entries.some(e => e.learned_from === change.from.trim().replace(/\s+/gu, " ").toLowerCase())
           ? "Correction noted. Repeat it to teach Duma the spelling."
           : change.kind === "remove" ? "Removed" : "Saved");
       }
@@ -51,6 +51,7 @@ export function Dictionary() {
   const entries = book?.entries.filter(e => [e.term, e.alias, e.learned_from].some(s => s?.toLowerCase().includes(search)))
     .sort((a, b) => a.term.localeCompare(b.term)) ?? [];
   const correction = mode === "correction";
+  const learned = edit && book?.entries.find(e => e.id === edit)?.learned_from;
   return <main className="dictionary">
     <header className="row"><h1>Dictionary</h1><small role="status">{notice}</small></header>
     <p>Teach Duma how to spell names and terms in dictation and spell check.</p>
@@ -72,10 +73,10 @@ export function Dictionary() {
         {mode === "import" ? <label>Preferred spellings, one per line
           <textarea rows={4} value={term} required onChange={e => setTerm(e.target.value)} />
         </label> : <div className="fields">
-          <label>{correction ? "Incorrect spelling" : "Shortcut (optional)"}
+          {learned ? <div>Learned from “{learned}”</div> : <label>{correction ? "Incorrect spelling" : "Shortcut (optional)"}
             <input maxLength={128} value={alias} required={correction} placeholder={correction ? "Superbase" : "aky flow"} onChange={e => setAlias(e.target.value)} />
-          </label>
-          <label>{correction ? "Correct spelling" : "Preferred spelling or expansion"}
+          </label>}
+          <label>{correction || learned ? "Correct spelling" : "Preferred spelling or expansion"}
             <input maxLength={128} value={term} required placeholder={correction ? "Supabase" : "Akiflow"} onChange={e => setTerm(e.target.value)} />
           </label>
         </div>}

@@ -37,11 +37,11 @@ Settings save automatically. If Duma cannot read your settings, writing pauses. 
 
 ## Personal dictionary
 
-Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and stays with this account on this computer.
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and stays with this account on this computer. If Duma cannot read it at sign-in, you can still write without dictionary hints or shortcuts.
 
 - **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. Recognition can vary.
 - **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Matching ignores case and skips links, code spans and equation tokens. For overlapping shortcuts, the longest match wins. A shortcut still works if cleanup times out. Duma keeps expansion rules out of model hints.
-- **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Learned entries show the original spelling. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
+- **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Editing a learned entry keeps the original spelling visible. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
 
 Open **Versions** in History to undo the dictionary step without another model request. Editing your dictionary later leaves earlier versions unchanged. Standalone selection math skips the dictionary.
 

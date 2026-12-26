@@ -1,7 +1,7 @@
 //! Account-local dictionary. Only explicit writer rules can replace text.
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
@@ -27,6 +27,8 @@ pub struct Entry {
 #[serde(default)]
 pub struct Dictionary {
     pub(crate) revision: u64,
+    #[serde(skip)]
+    pub(crate) keywords: Vec<String>,
     removed: HashMap<Uuid, Uuid>,
     entries: Vec<Entry>,
     // A correction is an explicit pair, never inferred from a rating or a model response.
@@ -66,7 +68,7 @@ fn checked(s: &str) -> Result<String> {
     ensure!(
         !s.is_empty()
             && s.chars().count() <= 128
-            && !s.contains(['<', '>'])
+            && !s.contains(['<', '>', '\u{2028}', '\u{2029}'])
             && !s.contains(char::is_control),
         "Use 1–128 characters on one line without angle brackets."
     );
@@ -88,8 +90,59 @@ impl Entry {
     }
 }
 
-// The desktop is single-instance. Serialize UI edits and usage updates across overlapping jobs.
-static WRITER: Mutex<()> = Mutex::new(());
+// The writer serializes disk edits, including usage updates and incoming sync.
+// Jobs only clone the last published value, never taking that disk lock.
+static WRITER: Mutex<Vec<Weak<ProfileDictionary>>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+pub(crate) struct ProfileDictionary {
+    root: PathBuf,
+    current: Mutex<Arc<Dictionary>>,
+}
+
+impl ProfileDictionary {
+    pub(crate) fn open(root: &Path) -> Arc<Self> {
+        let mut profiles = WRITER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        profiles.retain(|profile| profile.strong_count() != 0);
+        let profile = Arc::new(Self {
+            root: root.to_owned(),
+            current: Mutex::default(),
+        });
+        match Dictionary::load(root) {
+            Ok(book) => profile.publish(&book),
+            Err(_) => log::warn!("Dictionary unavailable. Writing without vocabulary."),
+        }
+        profiles.push(Arc::downgrade(&profile));
+        profile
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Dictionary> {
+        Arc::clone(
+            &self
+                .current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn publish(&self, book: &Dictionary) {
+        // Correction evidence and deletion history stay out of writing jobs.
+        let next = Arc::new(Dictionary {
+            entries: book.entries.clone(),
+            keywords: book.hints(""),
+            ..Dictionary::default()
+        });
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::mem::replace(&mut *current, next);
+        drop(current);
+        drop(previous);
+    }
+}
 
 impl Dictionary {
     pub fn load(root: &Path) -> Result<Self> {
@@ -101,7 +154,7 @@ impl Dictionary {
     }
 
     fn update(root: &Path, edit: impl FnOnce(&mut Self) -> Result<()>) -> Result<Self> {
-        let _lock = WRITER
+        let profiles = WRITER
             .lock()
             .map_err(|_| anyhow::anyhow!("Dictionary unavailable."))?;
         let mut book = Self::load(root)?;
@@ -110,6 +163,11 @@ impl Dictionary {
         let temp = root.join("dictionary.json.tmp");
         std::fs::write(&temp, serde_json::to_vec(&book)?)?;
         std::fs::rename(temp, root.join("dictionary.json"))?;
+        for profile in profiles.iter().filter_map(Weak::upgrade) {
+            if profile.root == root {
+                profile.publish(&book);
+            }
+        }
         Ok(book)
     }
 
@@ -125,22 +183,24 @@ impl Dictionary {
         })
     }
 
-    fn remove(&mut self, id: Uuid) -> Result<()> {
+    fn take(&mut self, id: Uuid) -> Result<Entry> {
         let i = self
             .entries
             .iter()
             .position(|e| e.id == id)
             .context("Entry no longer exists.")?;
-        self.removed.insert(id, Uuid::now_v7());
-        if let Some(from) = self.entries.remove(i).learned_from {
-            self.dismissed.insert(from);
-        }
-        Ok(())
+        Ok(self.entries.remove(i))
     }
 
     fn edit(&mut self, change: Change) -> Result<()> {
         match change {
-            Change::Remove { id } => self.remove(id)?,
+            Change::Remove { id } => {
+                let entry = self.take(id)?;
+                self.removed.insert(id, Uuid::now_v7());
+                if let Some(from) = entry.learned_from {
+                    self.dismissed.insert(from);
+                }
+            }
             Change::Import { text } => {
                 let mut existing: HashSet<_> = self
                     .entries
@@ -158,10 +218,12 @@ impl Dictionary {
             Change::Save { id, term, alias } => {
                 let mut entry = Entry::new(checked(&term)?);
                 if let Some(id) = id {
-                    self.remove(id)?;
+                    entry.learned_from = self.take(id)?.learned_from;
+                    if let Some(from) = &entry.learned_from {
+                        ensure!(alias.is_none(), "Add a shortcut as a separate entry.");
+                        self.corrections.insert(from.clone(), entry.term.clone());
+                    }
                     entry.id = id;
-                    entry.revision = Uuid::now_v7();
-                    self.removed.remove(&id);
                 }
                 if let Some(alias) = alias {
                     let alias = checked(&alias)?;
@@ -216,7 +278,7 @@ fn valid_alias(alias: &str) -> Result<()> {
     ensure!(
         alias
             .split_whitespace()
-            .all(|w| w.chars().all(char::is_alphanumeric))
+            .all(|w| tokens(w).next() == Some(w))
             && alias.contains(char::is_alphabetic),
         "Use words and spaces for the shortcut."
     );
@@ -280,10 +342,10 @@ impl Dictionary {
             .map(|e| {
                 let context = if words.is_empty() {
                     0
-                } else if matches_any(e, &words)
+                } else if contains_terms(&e.term, &words)
                     || e.learned_from
                         .as_ref()
-                        .is_some_and(|from| words.contains(from))
+                        .is_some_and(|from| contains_terms(from, &words))
                 {
                     2
                 } else {
@@ -313,7 +375,7 @@ impl Dictionary {
         let used: HashSet<_> = self
             .entries
             .iter()
-            .filter(|e| e.alias.is_none() && matches_any(e, &words))
+            .filter(|e| e.alias.is_none() && contains_terms(&e.term, &words))
             .map(|e| e.revision)
             .collect();
         if used.is_empty() {
@@ -406,11 +468,13 @@ impl Dictionary {
     }
 }
 
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\pL\pN\pM]+").expect("word"));
+    TOKEN.find_iter(text).map(|word| word.as_str())
+}
+
 fn terms(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    tokens(text).map(str::to_lowercase).collect()
 }
 
 fn edges(s: &str) -> Option<(&str, &str)> {
@@ -418,11 +482,9 @@ fn edges(s: &str) -> Option<(&str, &str)> {
     Some((s.get(..2)?, s.get(s.len() - 2..)?))
 }
 
-fn matches_any(entry: &Entry, words: &HashSet<String>) -> bool {
-    entry
-        .term
-        .split_whitespace()
-        .any(|word| words.contains(&word.to_lowercase()))
+fn contains_terms(phrase: &str, words: &HashSet<String>) -> bool {
+    let mut parts = tokens(phrase).peekable();
+    parts.peek().is_some() && parts.all(|word| words.contains(&word.to_lowercase()))
 }
 
 #[cfg(test)]
