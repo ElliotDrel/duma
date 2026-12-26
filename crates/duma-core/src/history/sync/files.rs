@@ -118,7 +118,8 @@ impl Incoming {
         self.dirs.clear();
     }
 
-    fn install(&mut self, paths: &Paths, dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    // False means this local ID is occupied by another file. I/O errors retry the page.
+    fn install(&mut self, paths: &Paths, dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
         // Check each component before descending. An interrupted import can
         // leave an empty directory, but a link must never redirect a write.
         let mut current = paths.root.clone();
@@ -142,15 +143,11 @@ impl Incoming {
         // History opens the first directory entry. Reuse only an exact match.
         let mut entries = fs::read_dir(dir)?;
         if let Some(entry) = entries.next().transpose()? {
-            ensure!(
-                entries.next().is_none()
-                    && entry.file_name() == name
-                    && entry.file_type()?.is_file()
-                    && entry.metadata()?.len() == u64::try_from(bytes.len())?
-                    && fs::read(entry.path())? == bytes,
-                "conflicting local attachment"
-            );
-            return Ok(());
+            return Ok(entries.next().transpose()?.is_none()
+                && entry.file_name() == name
+                && entry.file_type()?.is_file()
+                && entry.metadata()?.len() == u64::try_from(bytes.len())?
+                && fs::read(entry.path())? == bytes);
         }
 
         // Stage beside the directory so even a crash cannot expose a partial
@@ -165,7 +162,7 @@ impl Incoming {
         let path = dir.join(name);
         fs::hard_link(tmp, &path)?;
         self.files.push(path);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -187,13 +184,13 @@ pub(super) fn unpack(
     data: &mut Value,
     incoming: &mut Incoming,
 ) -> Result<bool> {
-    let Ok(feedback) = serde_json::from_value::<Feedback>(data["feedback"].clone()) else {
+    let Ok(mut feedback) = serde_json::from_value::<Feedback>(data["feedback"].clone()) else {
         return Ok(false);
     };
     let mut remaining = MAX;
     let mut seen = std::collections::HashSet::new();
     let mut pending = Vec::new();
-    for file in &feedback.attachments {
+    for file in &mut feedback.attachments {
         let Some(encoded) = data["files"][file.id.to_string()].as_str() else {
             return Ok(false);
         };
@@ -207,13 +204,23 @@ pub(super) fn unpack(
         pending.push((file, bytes));
     }
     for (file, bytes) in pending {
-        incoming.install(
+        // An edited file must neither be overwritten nor block unrelated rows.
+        // The same remote file gets the same alternate ID on subsequent revisions.
+        while !incoming.install(
             paths,
             &attachment_dir(paths, run, file.id),
             &file.name,
             &bytes,
-        )?;
+        )? {
+            let mut key = ring::digest::Context::new(&ring::digest::SHA256);
+            key.update(file.id.as_bytes());
+            key.update(file.name.as_bytes());
+            key.update(&bytes);
+            file.id = Uuid::from_slice(&key.finish().as_ref()[..16])?;
+            ensure!(seen.insert(file.id), "duplicate attachment ID");
+        }
     }
+    data["feedback"] = json!(feedback);
     data.as_object_mut().map(|map| map.remove("files"));
     Ok(true)
 }

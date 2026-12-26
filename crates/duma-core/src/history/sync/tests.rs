@@ -748,31 +748,35 @@ fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<
 }
 
 #[test]
-fn conflicting_local_attachment_rolls_back_the_page_until_retry() -> Result<()> {
+fn conflicting_local_attachment_keeps_both_files_and_sync_progress() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = profile(&dir, Uuid::now_v7());
-    let id = Uuid::now_v7();
-    let first = Uuid::now_v7();
-    let second = Uuid::now_v7();
-    let rows = attachment_page(id, first, second);
-    let existing = history::attachment_dir(&paths, id, second);
-    fs::create_dir_all(&existing)?;
     for name in ["other.txt", "b.txt"] {
+        let id = Uuid::now_v7();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        let mut rows = attachment_page(id, first, second);
+        let existing = history::attachment_dir(&paths, id, second);
+        fs::create_dir_all(&existing)?;
         let conflict = existing.join(name);
         fs::write(&conflict, b"local")?;
-        assert!(receive(&paths, &[], &rows, Page::Complete).is_err());
+        assert!(receive(&paths, &[], &rows, Page::Complete)?);
+        let saved = super::submitted(&paths, id)?.unwrap();
+        assert_eq!(saved.attachments[0].id, first);
+        let alternate = saved.attachments[1].id;
+        assert_ne!(alternate, second);
+        assert_eq!(fs::read(history::attachment(&paths, id, alternate)?)?, b"b");
+        rows[0].revision = Uuid::now_v7();
+        rows[0].seq = 5;
+        rows[0].data["feedback"]["note"] = json!("updated");
+        assert!(receive(&paths, &[], &rows, Page::Complete)?);
+        let updated = super::submitted(&paths, id)?.unwrap();
+        assert_eq!(updated.note, "updated");
+        assert_eq!(updated.attachments[1].id, alternate);
         assert_eq!(fs::read(&conflict)?, b"local");
         assert_eq!(fs::read_dir(&existing)?.count(), 1);
-        assert!(!history::attachment_dir(&paths, id, first).try_exists()?);
-        assert!(super::submitted(&paths, id)?.is_none());
-        assert_eq!(pending(&paths)?.0, 0);
-        fs::remove_file(conflict)?;
+        assert_eq!(pending(&paths)?.0, 5);
     }
-    fs::write(existing.join("b.txt"), b"b")?;
-    assert!(receive(&paths, &[], &rows, Page::Complete)?);
-    assert_eq!(pending(&paths)?.0, 4);
-    assert_eq!(fs::read(history::attachment(&paths, id, first)?)?, b"a");
-    assert_eq!(fs::read(history::attachment(&paths, id, second)?)?, b"b");
     Ok(())
 }
 
