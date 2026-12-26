@@ -1089,7 +1089,7 @@ impl State {
         }
     }
 
-    fn check_listener(
+    fn maintain(
         &mut self,
         ports: &mut impl Ports,
         mode: Mode,
@@ -1119,6 +1119,9 @@ impl State {
                 Level::Error,
                 "Accessibility is off. Allow Duma in System Settings to use shortcuts.",
             ));
+        }
+        if self.restore_pending && mode == Mode::Idle {
+            self.refresh_settings();
         }
         false
     }
@@ -1325,8 +1328,9 @@ impl State {
         // An overlapped job's failure is held until the queue drains.
         let mut missed = false;
         let period = Duration::from_secs(1);
-        let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut maintenance =
+            tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let mut changes = self.session.subscribe();
             let account = changes.borrow().clone();
@@ -1380,11 +1384,8 @@ impl State {
                     self.refresh_settings();
                     continue;
                 },
-                _ = check_keys.tick(), if startup == Startup::Normal => {
-                    disconnected |= self.check_listener(&mut ports, mode, queue.control.as_ref());
-                    if self.restore_pending && mode == Mode::Idle {
-                        self.refresh_settings();
-                    }
+                _ = maintenance.tick(), if startup == Startup::Normal => {
+                    disconnected |= self.maintain(&mut ports, mode, queue.control.as_ref());
                     continue;
                 }
                 () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed && mode == Mode::Idle => {
