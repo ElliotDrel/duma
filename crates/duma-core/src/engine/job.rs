@@ -368,16 +368,17 @@ impl<P: Ports> Job<P> {
                 let mut text = run.text;
                 // The server saves polish before local math and cursor spacing.
                 // The just-cancelled run may still be queued on the log writer.
-                self.snapshot.log.flush().recv()?;
-                let local = history::find(&self.snapshot.paths, run.id)?;
-                let ineligible = local.as_ref().is_some_and(|item| {
-                    matches!(
-                        item.outcome.as_str(),
-                        "cancelled" | "interrupted" | "retried"
-                    )
-                });
-                // An abandoned or unselected server result cannot displace the previous paste.
-                if !ineligible {
+                // A failed lookup cannot establish that a remote result is safe.
+                // Keep the previous eligible paste in memory instead.
+                if self.snapshot.log.flush().recv().is_ok()
+                    && let Ok(local) = history::find(&self.snapshot.paths, run.id)
+                    && !local.as_ref().is_some_and(|item| {
+                        matches!(
+                            item.outcome.as_str(),
+                            "cancelled" | "interrupted" | "retried"
+                        )
+                    })
+                {
                     if let Some(item) = local.as_ref().filter(|item| !item.text.is_empty()) {
                         text.clone_from(&item.text);
                     }
@@ -542,10 +543,11 @@ impl<P: Ports> Job<P> {
         // Buffer audio off the microphone thread until key-down focus confirms
         // that saving is permitted, independently of the slower field read.
         let (allow, permission) = std::sync::mpsc::channel();
+        let stop_waiting = allow.clone();
         let focus = tokio::task::spawn_blocking(move || {
             let mut focus = desktop.focus();
             let permitted = !redact_if_excluded(&mut focus, &settings) && !focus.info.is_secure;
-            let _ = allow.send(permitted);
+            let _ = allow.send(Some(permitted));
             if permitted {
                 desktop.read(&mut focus);
             }
@@ -559,7 +561,7 @@ impl<P: Ports> Job<P> {
                 self.id,
                 self.started_at.clone(),
                 std::sync::Arc::clone(&self.snapshot.ui),
-                permission,
+                (stop_waiting, permission),
                 &mut chunks,
             ) {
                 Ok(capture) => self.capture = Some(capture),

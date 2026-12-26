@@ -2024,6 +2024,18 @@ fn a8_cancel_polishing() {
 }
 
 #[test]
+fn unreadable_log_cannot_replace_the_last_eligible_paste() {
+    let rig = Rig::new();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.runs();
+    let logs = rig.profile().join("logs");
+    std::fs::rename(&logs, rig.profile().join("unavailable")).unwrap();
+    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "unknown".into())));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+}
+
+#[test]
 fn cancelled_cloud_result_does_not_hide_an_earlier_dictation() {
     let rig = Rig::new();
     rig.fake.world().live.text = " hello world ".into();
@@ -3067,14 +3079,14 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     let paths = rig.client().protected_paths().unwrap();
     let id = Uuid::now_v7();
     let (allow, permission) = mpsc::channel();
-    allow.send(true).unwrap();
+    allow.send(Some(true)).unwrap();
     let mut chunks = recording::Chunks::live(tokio::sync::mpsc::unbounded_channel().0);
     let capture = recording::Capture::start(
         paths.clone(),
         id,
         crate::log::now_rfc3339(),
         Arc::new(|_| {}),
-        permission,
+        (allow, permission),
         &mut chunks,
     )
     .unwrap();
