@@ -136,7 +136,7 @@ export function App() {
   const denied = permission === "denied";
   const prompt = permission === "prompt";
   const micReady = !inputRetry && !denied && !prompt && !!selected && !micError;
-  const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.length;
+  const shortcutsReady = status.accessibility_trusted && status.listener_running && !status.shortcut_errors.some(([name]) => name in core);
   const problems = (Object.keys(core) as CoreAction[]).filter(action =>
     status.missing_shortcuts.includes(action) || status.shortcut_errors.some(([name]) => name === action));
   const missing = problems.every(action => status.missing_shortcuts.includes(action));
@@ -196,7 +196,7 @@ export function App() {
           setTarget(action);
         }}>{status.missing_shortcuts.includes(action) ? "Set" : "Fix"} {core[action]} shortcut</button>)}
       </div>}
-      {(status.busy || activity === "Listening" || activity === "Hands-free") && <div className="run-controls">
+      {(status.busy || !!activity) && <div className="run-controls">
         <button onClick={() => void api.cancelActive().catch(reason => setCancelError(String(reason)))}>Cancel current action</button>
         {cancelError && <span role="alert" className="error">{cancelError}</span>}
       </div>}
@@ -230,7 +230,7 @@ export function App() {
             <Step title="Accessibility" done={status.accessibility_trusted}>
               {!status.accessibility_trusted && <>
                 <small>Allow Duma to read the selected text and paste at your cursor.</small>
-                <button onClick={() => void api.requestAccessibility().catch(e => setActivity(String(e)))}>Open Accessibility settings</button>
+                <button onClick={() => void api.requestAccessibility().catch(e => setNotice(String(e)))}>Open Accessibility settings</button>
               </>}
             </Step>
             <Step title="Shortcuts" done={shortcutsReady}>
