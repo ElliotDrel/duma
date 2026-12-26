@@ -13,7 +13,7 @@ This describes the private Mac milestone and shared desktop code as of December 
 3. **Solve math selection** fills equations locally without spell check or a network request.
 4. **Paste last** recovers the latest result. Both paste shortcuts reject cancelled and interrupted dictations in local History. A remote result can predate cancellation and the server does not yet sync final delivery state to other devices.
 
-The current build has no personal dictionary, threads, voice edits, presets, undo or post-paste edit tracking.
+The current build has no threads, voice edits, presets or post-paste edit tracking.
 
 ## Moving parts
 
@@ -35,7 +35,13 @@ The current build has no personal dictionary, threads, voice edits, presets, und
 4. Duma sends the transcript, available context and timings to `polish` with mode `dictate`. The backend owns the prompt and model and saves the run.
 5. The next recording can start while earlier jobs transcribe or polish. Delivery waits for earlier pastes and clipboard restoration. Duma reads the current destination for spacing and confirmation. Failed or rejected cleanup falls back to the transcript. For punctuated speech up to 20 words, cleanup has 1.2 seconds before that fallback. With voice math on, spoken equations containing “equal”, “equals” or `=` keep the full cleanup window.
 
-**Spell check.** One check can run alongside recording or cleanup. It skips the dictation ordering queue. Both workflows serialize delivery and share the clipboard with the Copy fallback. Only the primary result offers feedback on the pill. All results stay available in History. When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and the app name plus the optional math flag for context. Longer selections stay local. If the result changed, Duma pastes at the current selection or cursor, including in a different app. A failed request leaves the field untouched.
+**Spell check.** One check can run alongside recording or cleanup. It skips the dictation ordering queue. Both workflows serialize delivery and share the clipboard with the Copy fallback. Only the primary result offers feedback on the pill. All results stay available in History. When Accessibility reports a selection but returns only whitespace, Duma checks focus and tries Copy outside terminals, restoring the clipboard afterward. Blank text stays local. Duma sends up to 20,000 selected characters to `polish` with mode `spellcheck` and the app name plus optional spelling hints and math flag for context. Longer selections stay local. If the result changed, Duma pastes at the current selection or cursor, including in a different app. A failed request leaves the field untouched unless an explicit local shortcut matches.
+
+**Personal dictionary.** Each writing action reads the signed-in profile’s `dictionary.json` once. The account lease, revision check and atomic file replacement protect concurrent edits. Stable entry IDs and deletion revisions support per-entry sync. Usage statistics and unconfirmed corrections stay local. Two identical writer-supplied corrections create a visible, dismissible hint. The model cannot create unconditional rules.
+
+Duma sends up to 32 preferred spellings, ranked by text relevance, frequency and most recent use or edit. The [live transcription session](https://developers.openai.com/api/docs/guides/realtime-transcription#add-transcription-context) receives `keywords` on every socket, even when the token was cached before an edit. The token endpoint remains vocabulary-free. Polish and spell check receive hints as bounded input data, separate from instructions. Aliases and expansions stay out of the hint list.
+
+The complete rule set runs locally after cleanup and before spacing and math. Match whole phrases from left to right, longest first, without rescanning expansions. Reject duplicate and chaining shortcuts when saving. A changed sequence of model-generated shortcut matches falls back to the original input. `dictionary_rules` records fired IDs in order. A separate Dictionary version and saved alternatives preserve independent undo without reapplying current rules.
 
 **Silent input.** If every sample quantizes to zero, Duma reports a microphone problem. A connection may open, but Duma sends no silent recording for transcription. The local audio preference still applies.
 

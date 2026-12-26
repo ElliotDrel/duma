@@ -35,6 +35,16 @@ While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show
 
 Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
+## Personal dictionary
+
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and stays with this account on this computer.
+
+- **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. Recognition can vary.
+- **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Matching ignores case and skips links, code spans and equation tokens. For overlapping shortcuts, the longest match wins. A shortcut still works if cleanup times out. Duma keeps expansion rules out of model hints.
+- **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Learned entries show the original spelling. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
+
+Open **Versions** in History to undo the dictionary step without another model request. Editing your dictionary later leaves earlier versions unchanged. Standalone selection math skips the dictionary.
+
 ## History and recovery
 
 **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.

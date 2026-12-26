@@ -7,6 +7,7 @@
 
 mod backend;
 pub mod config;
+pub mod dictionary;
 pub mod engine;
 pub mod history;
 pub mod log;

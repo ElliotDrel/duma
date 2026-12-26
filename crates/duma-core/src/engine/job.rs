@@ -146,6 +146,7 @@ pub(super) struct Job<P> {
     stage: Stage,
     audio: Audio,
     capture: Option<Capture>,
+    dictionary: crate::dictionary::Dictionary,
     steps: Vec<(&'static str, String)>,
     evidence: serde_json::Map<String, Value>,
 }
@@ -162,6 +163,7 @@ impl<P: Ports> Job<P> {
             stage: Stage::SignIn,
             audio: Audio::Skipped,
             capture: None,
+            dictionary: crate::dictionary::Dictionary::default(),
             steps: vec![],
             evidence: serde_json::Map::new(),
         }
@@ -235,6 +237,7 @@ impl<P: Ports> Job<P> {
                         .as_deref()
                         .map(|value| text::context_around(value, target.state.selection, 1).0);
                     self.note_cleanup(&text);
+                    text = self.replace_shortcuts(text);
                     let spaced = text::join_with_before(before.as_deref(), &text);
                     self.step("Cursor spacing", &text, &spaced);
                     text = self.finish_dictation(spaced);
@@ -284,6 +287,7 @@ impl<P: Ports> Job<P> {
         });
         self.finish_capture();
         self.log(action, &outcome);
+        self.record_usage(&outcome);
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) if action == Action::SolveMath => {
                 UiEvent::message(Level::Info, "No unfinished equations found.")
@@ -316,6 +320,21 @@ impl<P: Ports> Job<P> {
         }
     }
 
+    fn record_usage(&self, outcome: &Outcome) {
+        if let Outcome::Completed {
+            output_text: Some(text),
+            ..
+        } = outcome
+            && let Ok(_lease) = self.snapshot.session.lease(self.snapshot.owner)
+            && self
+                .dictionary
+                .record(&self.snapshot.paths.root, text)
+                .is_err()
+        {
+            log::warn!("Could not record dictionary usage");
+        }
+    }
+
     fn log(&self, action: Action, outcome: &Outcome) {
         let mut data = json!({
             "run_id": self.id, "total_ms": self.at.elapsed().as_millis(),
@@ -327,6 +346,25 @@ impl<P: Ports> Job<P> {
                 || self.evidence.contains_key("prepared_text"))
         {
             data["evidence"]["steps"] = json!(self.steps);
+            if self.evidence.contains_key("dictionary_rules")
+                && let Some(input) = data["evidence"]["transcript"]["text"]
+                    .as_str()
+                    .or_else(|| data["evidence"]["spell_input"].as_str())
+            {
+                let raw = self.dictionary.apply(input).0;
+                data["evidence"]["dictionary_raw"] = json!(raw);
+                if let [.., (_, before), ("Math", _)] = self.steps.as_slice() {
+                    let clean = self
+                        .steps
+                        .first()
+                        .filter(|(label, _)| *label != "Dictionary")
+                        .map(|(_, text)| text);
+                    data["evidence"]["dictionary_math"] =
+                        json!(history::alternate_math(&raw, before));
+                    data["evidence"]["clean_math"] =
+                        json!(clean.and_then(|clean| history::alternate_math(clean, before)));
+                }
+            }
             if let [.., (_, before), ("Math", _)] = self.steps.as_slice()
                 && let Some(input) = data["evidence"]["transcript"]["text"]
                     .as_str()
@@ -487,6 +525,9 @@ impl<P: Ports> Job<P> {
         if action != Action::SolveMath {
             self.require_sign_in()?;
         }
+        if matches!(action, Action::Dictate | Action::SpellCheck) {
+            self.load_dictionary()?;
+        }
         if matches!(action, Action::SolveMath | Action::SpellCheck) {
             return self.selection(action).await;
         }
@@ -557,8 +598,14 @@ impl<P: Ports> Job<P> {
         // the user cancels the request while it is still running.
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let mut output = result?;
+        let mut output = match result {
+            Err(_) if self.current() && !self.dictionary.apply(&source).1.is_empty() => {
+                source.clone()
+            }
+            other => other?,
+        };
         self.step("Spelling", &source, &output);
+        output = self.replace_shortcuts(output);
         if self.snapshot.settings.math_spell_check {
             output = self.solve_math(&output);
         }
@@ -678,13 +725,14 @@ impl<P: Ports> Job<P> {
         let speech = self.ports.clone();
         let session = std::sync::Arc::clone(&self.snapshot.session);
         let mut live = JoinSet::new();
+        let keywords = self.dictionary.hints("");
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
             let socket_started = at.elapsed().as_millis();
             let mut record = tokio::select! {
                 biased;
                 () = session.revoked() => return Err(backend::Error::SignedOut),
-                record = speech.live(&secret, rx, source) => record,
+                record = speech.live(&secret,&keywords, rx, source) => record,
             };
             if let Some(error) = &mut record.error {
                 // A server message or socket close reason can echo the bearer credential.
@@ -748,6 +796,22 @@ impl<P: Ports> Job<P> {
         if before != after {
             self.steps.push((label, after.to_owned()));
         }
+    }
+
+    fn load_dictionary(&mut self) -> Result<()> {
+        let _lease = self.snapshot.session.lease(self.snapshot.owner)?;
+        self.dictionary = crate::dictionary::Dictionary::load(&self.snapshot.paths.root)?;
+        Ok(())
+    }
+
+    fn replace_shortcuts(&mut self, text: String) -> String {
+        let (output, ids) = self.dictionary.apply(&text);
+        if ids.is_empty() {
+            return text;
+        }
+        self.step("Dictionary", &text, &output);
+        self.evidence.insert("dictionary_rules".into(), json!(ids));
+        output
     }
 
     fn note_cleanup(&mut self, output: &str) {
@@ -825,6 +889,7 @@ impl<P: Ports> Job<P> {
             self.snapshot.owner.is_some() && self.current(),
             backend::SIGN_IN
         );
+        self.load_dictionary()?;
         let paths = self.snapshot.paths.clone();
         // A retry can follow Done before the worker has persisted the source row.
         let flushed = self.snapshot.log.flush();
@@ -902,8 +967,9 @@ impl<P: Ports> Job<P> {
         let outcome = match outcome {
             Outcome::Retried { output_text } => {
                 self.note_cleanup(output_text.trim());
+                let output_text = self.replace_shortcuts(output_text.trim().to_owned());
                 Outcome::Retried {
-                    output_text: self.finish_dictation(output_text.trim().to_owned()),
+                    output_text: self.finish_dictation(output_text),
                 }
             }
             other => other,
@@ -983,6 +1049,10 @@ impl<P: Ports> Job<P> {
                 context["before_cursor"] = json!(before);
             }
         }
+        let hints = self.dictionary.hints(text);
+        if !hints.is_empty() {
+            context["vocabulary"] = json!(hints);
+        }
         self.mark("polish_sent");
         let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
         self.mark("access_started");
@@ -1007,6 +1077,13 @@ impl<P: Ports> Job<P> {
         self.evidence.insert("model".into(), json!(polished.model));
         let output = text::strip_wrapping(&polished.text);
         ensure!(!output.trim().is_empty(), failure);
+        // Only the writer may trigger or remove an unconditional shortcut.
+        // A model that changes the set of matches cannot control local expansion.
+        if !self.dictionary.preserves(text, &output) {
+            self.evidence
+                .insert("dictionary_fallback".into(), json!(true));
+            return Ok(text.into());
+        }
         Ok(output)
     }
 

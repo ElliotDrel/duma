@@ -73,6 +73,7 @@ struct World {
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
+    keywords: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -237,10 +238,12 @@ impl Ports for Fake {
     async fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         mut audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> Transcript {
         assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
+        self.world().keywords.push(keywords.to_vec());
         let first = audio.recv().await.expect("recorded chunk");
         if source == duma_openai::transcribe::AudioSource::Recording {
             assert_eq!(first.len(), 12_000);
@@ -3351,3 +3354,5 @@ fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
         assert_eq!(rig.fake.world().requests.len(), 0);
     }
 }
+
+mod dictionary;
