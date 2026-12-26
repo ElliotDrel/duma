@@ -82,6 +82,11 @@ async fn reveal_folder(
 }
 
 #[tauri::command]
+async fn request_sync(epoch: uuid::Uuid, engine: State<'_, Engine>) {
+    engine.scoped(epoch).request_sync();
+}
+
+#[tauri::command]
 async fn dictionary(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
@@ -731,6 +736,7 @@ pub fn run() -> tauri::Result<()> {
             get_settings,
             save_settings,
             dictionary,
+            request_sync,
             recent_history,
             reveal_folder,
             set_version,

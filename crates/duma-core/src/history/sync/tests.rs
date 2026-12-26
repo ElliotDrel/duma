@@ -582,6 +582,78 @@ async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() 
     Ok(())
 }
 
+#[tokio::test]
+async fn damaged_choices_never_block_an_upload_or_force_a_different_paste() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let service = Service::default();
+    let good = local(&paths)?;
+    let broken = local(&paths)?;
+    let db = super::open(&paths)?;
+    history::set_version(&paths, good, Version::Raw)?;
+    history::set_version(&paths, broken, Version::Raw)?;
+    // Old builds could leave an invalid copy pending alongside its source.
+    db.execute(
+        "INSERT INTO writing SELECT 'choice',root,revision,json_object('run',run,'edits',256),1
+        FROM choices WHERE root=?1",
+        [broken.to_string()],
+    )?;
+    for mask in [256, -1] {
+        db.execute(
+            "UPDATE choices SET edits=?1 WHERE root=?2",
+            rusqlite::params![mask, broken.to_string()],
+        )?;
+        let item = history::require_run(&paths, broken)?;
+        assert!(history::preferred(&paths, &item).is_err());
+        let (_, batch) = pending(&paths)?;
+        assert_eq!(batch.iter().filter(|r| r.kind == "choice").count(), 1);
+        assert!(batch.iter().any(|r| r.kind == "choice" && r.id == good));
+    }
+    // More than a page of malformed IDs cannot starve a valid edit.
+    for i in 0..65 {
+        let id = Uuid::now_v7().to_string();
+        let invalid = String::from("not-an-id");
+        let row = match i % 3 {
+            0 => [format!("invalid-{i}"), id.clone(), id],
+            1 => [id.clone(), invalid, id],
+            _ => [id.clone(), id, invalid],
+        };
+        db.execute("INSERT INTO choices VALUES(?1,?2,1,?3)", row)?;
+    }
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM choices", [], |r| r.get::<_, i64>(0))?,
+        67
+    );
+    {
+        let store = service.0.lock().unwrap();
+        assert_eq!(store.rows.len(), 3);
+        assert!(
+            store
+                .rows
+                .iter()
+                .any(|r| r["kind"] == "choice" && r["id"] == good.to_string())
+        );
+    }
+    history::set_version(&paths, broken, Version::Polished)?;
+    let repaired = history::require_run(&paths, broken)?;
+    assert_eq!(history::preferred(&paths, &repaired)?.1, " 2+2=4 ");
+    let (_, edits) = pending(&paths)?;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].id, broken);
+    assert_eq!(edits[0].data["edits"], 1);
+    history::set_version(&paths, broken, Version::Raw)?;
+    receive(&paths, &edits, &[], true)?;
+    let (_, latest) = pending(&paths)?;
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].data["edits"], 0);
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    Ok(())
+}
+
 #[test]
 fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<()> {
     let dir = tempfile::tempdir()?;
