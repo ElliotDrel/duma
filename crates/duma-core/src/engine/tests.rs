@@ -9,6 +9,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod replay;
+
 #[derive(Default)]
 struct Listener {
     errors: Vec<(String, String)>,
@@ -38,6 +40,9 @@ struct World {
     reads: usize,
     observed: usize,
     clipboard: String,
+    inserted_override: Option<String>,
+    read_error: Option<String>,
+    polish_gate: Option<replay::Gate>,
     unverified: bool,
     before: String,
     selection: String,
@@ -95,9 +100,7 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        if path == "/functions/v1/polish" {
-            self.wait_for_model().await?;
-        }
+        let reply = self.wait_for_model(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             let wait = self.world().refresh_wait.take();
             if let Some((started, resume)) = wait {
@@ -156,7 +159,8 @@ impl Backend for Fake {
                 if let Some(error) = w.model_error {
                     return Err(error);
                 }
-                let mut response = json!({"text":w.answer, "model":"server-model"});
+                let mut response =
+                    json!({"text":reply.as_ref().unwrap_or(&w.answer), "model":"server-model"});
                 // Exercise new and old server responses.
                 if w.requests.last().unwrap()["mode"] == "spellcheck" {
                     response["server_timings"] = json!({"provider_ms": 17});
@@ -264,6 +268,10 @@ impl Ports for Fake {
     fn read(&self, focus: &mut Focus) {
         let mut w = self.world();
         w.reads += 1;
+        if let Some(error) = &w.read_error {
+            focus.read_error = Some(error.clone());
+            return;
+        }
         focus.state = FieldState {
             text: Some(format!("{}{}", w.before, w.selection)),
             selection: Some((
@@ -277,7 +285,11 @@ impl Ports for Fake {
         clippy::panic_in_result_fn,
         reason = "unexpected clipboard access or target must fail the test"
     )]
-    fn copy_selection(&self, target: &Focus) -> Result<Option<String>> {
+    fn copy_selection(
+        &self,
+        target: &Focus,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<Option<String>> {
         assert_eq!(target.app.app_name.as_ref(), Some(&self.world().app));
         let held = self.world().held_copy.take();
         if let Some((entered, resume)) = held {
@@ -286,6 +298,7 @@ impl Ports for Fake {
         }
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
+        steps.insert("copy_wait_ms", 9);
         Ok(w.copied.take())
     }
     #[expect(
@@ -304,9 +317,11 @@ impl Ports for Fake {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let mut w = self.world();
         if w.backup_failure {
+            steps.insert("backup_ms", 7);
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
         }
         let app = w.app.clone();
@@ -314,13 +329,23 @@ impl Ports for Fake {
             w.observed += 1;
             assert_eq!(target.app.app_name.as_ref(), Some(&app));
         }
-        if after == duma_platform::ClipboardAfter::Keep {
-            w.clipboard = text.into();
-        }
+        let saved = std::mem::replace(&mut w.clipboard, text.into());
         w.pastes.push((app, text.into()));
-        w.before.push_str(text);
+        let inserted = w
+            .inserted_override
+            .take()
+            .unwrap_or_else(|| w.clipboard.clone());
+        w.before.push_str(&inserted);
         w.selection.clear();
+        if after == duma_platform::ClipboardAfter::Restore {
+            w.clipboard = saved;
+        }
         Ok(InsertReport {
+            observation: if w.unverified {
+                "other_change"
+            } else {
+                "exact_replacement"
+            },
             paste_outcome: if w.unverified {
                 PasteOutcome::Unverified
             } else {
@@ -636,6 +661,7 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
+    assert_eq!(rig.runs()[0]["evidence"]["copy_timings"]["copy_wait_ms"], 9);
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
@@ -907,6 +933,7 @@ fn k4_readable_field_supplies_polish_context_and_smart_spacing() {
     rig.dictate();
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["context"]["before_cursor"], "Intro");
+    assert!(!rig.runs()[0].to_string().contains("Intro"));
     assert_eq!(w.requests[0]["mode"], "dictate");
     assert_eq!(w.requests[0]["run_id"], rig.runs()[0]["run_id"]);
     assert_eq!(w.pastes[0].1, " Hello, world!");
@@ -1093,6 +1120,12 @@ fn backup_failure_explains_why_nothing_was_pasted() {
         matches!(rig.dictate(),UiEvent::Message{level:Level::Error,text} if text=="The clipboard could not be saved, so Duma left it untouched")
     );
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    let run = &rig.runs()[0];
+    assert_eq!(
+        run["evidence"]["failed_paste_timings"],
+        json!({"backup_ms": 7})
+    );
+    assert!(run["timings"].get("press_to_paste_ms").is_none());
 }
 
 #[test]
@@ -1773,24 +1806,62 @@ fn meaning_guard_protects_spell_check_and_cloud_recovery() {
     }
 }
 
+#[test]
+fn spelling_preserves_symbolic_operators_on_delivery_and_recovery() {
+    for (source, changed) in [
+        ("n-1", "n+1"),
+        ("x+y", "x-y"),
+        ("a/b", "a*b"),
+        ("2-x", "2+x"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().selection = source.into();
+        rig.fake.world().answer = changed.into();
+        rig.press(Action::SpellCheck);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        assert_eq!(rig.fake.world().selection, source);
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+
+        let restarted = Rig::new();
+        restarted.fake.world().newest = Some(Ok(json!({
+            "id": Uuid::now_v7(), "mode": "spellcheck", "input": source, "output": changed
+        })));
+        restarted.press(Action::PasteLast);
+        restarted.assert_pasted(&restarted.finish(), source);
+    }
+}
+
 #[tokio::test]
 async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
-    let rig = Rig::new();
-    rig.fake.world().samples = Some(vec![0.25; 12_500]);
-    rig.fake.world().live.text = "do not approve".into();
-    rig.fake.world().answer = "Approve.".into();
-    rig.assert_pasted(&rig.dictate(), "Do not approve");
-    let id = history_of(&rig)[0].id;
-    for mode in [RetryMode::Polish, RetryMode::Full] {
-        rig.engine.retry_recording(id, mode).await.unwrap();
-        let items = history_of(&rig);
-        assert_eq!(items[0].original.as_deref(), Some("do not approve"));
-        if mode == RetryMode::Polish {
-            assert!(items[0].failure.is_some());
-        } else {
-            assert_eq!(items[0].text, "Do not approve");
+    for (source, output, fallback) in [
+        ("do not approve", "Approve.", "Do not approve"),
+        (
+            "please approve the plan",
+            "Please reject the plan now.",
+            "Please approve the plan",
+        ),
+    ] {
+        let rig = Rig::new();
+        rig.fake.world().samples = Some(vec![0.25; 12_500]);
+        rig.fake.world().live.text = source.into();
+        rig.fake.world().answer = output.into();
+        rig.assert_pasted(&rig.dictate(), fallback);
+        let id = history_of(&rig)[0].id;
+        for mode in [RetryMode::Polish, RetryMode::Full] {
+            rig.engine.retry_recording(id, mode).await.unwrap();
+            let items = history_of(&rig);
+            assert_eq!(items[0].original.as_deref(), Some(source));
+            if mode == RetryMode::Polish {
+                assert!(items[0].failure.is_some());
+            } else {
+                assert_eq!(items[0].text, fallback);
+            }
+            assert_eq!(rig.fake.world().pastes.len(), 1);
         }
-        assert_eq!(rig.fake.world().pastes.len(), 1);
+        let restarted = Rig::new();
+        restarted.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), source, output)));
+        restarted.press(Action::PasteLast);
+        restarted.assert_pasted(&restarted.finish(), fallback);
     }
 }
 
@@ -1961,14 +2032,21 @@ enum Block {
     Model,
 }
 impl Fake {
-    async fn wait_for_model(&self) -> Result<(), Error> {
+    async fn wait_for_model(&self, path: &str) -> Result<Option<String>, Error> {
+        if path != "/functions/v1/polish" {
+            return Ok(None);
+        }
         self.pause(Block::Model).await;
         let held = self.world().held_polish.take();
         if let Some((entered, fail)) = held {
             entered.send(()).unwrap();
             return Err(fail.await.unwrap());
         }
-        Ok(())
+        let gate = self.world().polish_gate.take();
+        match gate {
+            Some(gate) => Ok(Some(gate.respond().await)),
+            None => Ok(None),
+        }
     }
 
     async fn pause(&self, stage: Block) {
@@ -2079,6 +2157,7 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         let report = &rig.runs()[0]["run"]["outcome"]["delivery"];
         assert_eq!(report["paste_outcome"], expected);
         let run = &rig.runs()[0];
+        assert!(run["evidence"].get("field_context").is_none());
         let times = &run["timings"];
         let started = times["paste_started"].as_u64().unwrap();
         let released = times["key_released"].as_u64().unwrap();
@@ -2095,6 +2174,8 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
             "job_started",
             "socket_started",
             "prepared",
+            "delivery_queued",
+            "delivery_lock_started",
             "delivery_started",
             "http_started",
         ] {

@@ -268,6 +268,17 @@ fn meaning_guard(source: &str, output: &str, mode: Input) -> Result<(), String> 
     {
         return Err("output changed a written equation".into());
     }
+    // Algebraic expressions may contain only names, with no digits or equals sign.
+    if !dictation {
+        let operator = |c: &char| "+-*/%=()×÷−^&|~<>≤≥≠±√".contains(*c);
+        if source
+            .chars()
+            .filter(operator)
+            .ne(output.chars().filter(operator))
+        {
+            return Err("output changed a typed operator".into());
+        }
+    }
     let mut input = normalize(source);
     let result = normalize(output);
     if dictation {
@@ -308,12 +319,56 @@ fn meaning_guard(source: &str, output: &str, mode: Input) -> Result<(), String> 
         return Err("spell check changed the selection content".into());
     }
 
-    // Equal-length replacements can reverse an instruction even with high overlap.
-    // For arithmetic only the exact normalized expression may reach the local solver.
-    if equation || input.len() == result.len() {
-        return Err("output replaced words or changed an equation".into());
+    // The number of words is not evidence that a rewrite is safe. Account
+    // for each change in order, even when a model also adds or drops words.
+    if !equation && natural_cleanup(&input, &result, output) {
+        return Ok(());
     }
-    overlap_guard(&input, &result)
+    Err("output changed the dictated content".into())
+}
+
+// Preserve the event, date and surrounding text when a calendar move is
+// phrased as rescheduling. Do not infer a calendar meaning for other moves.
+fn schedule(words: &[String]) -> Option<(&[String], &[String])> {
+    let (verb, rest) = words.split_first()?;
+    if !matches!(verb.as_str(), "move" | "reschedule") {
+        return None;
+    }
+    let prep = rest
+        .iter()
+        .position(|w| matches!(w.as_str(), "to" | "for"))?;
+    let event = &rest[..prep];
+    let when = &rest[prep + 1..];
+    let day = when.first()?;
+    if !day.ends_with("day") && day != "tomorrow" {
+        return None;
+    }
+    Some((if event == ["it"] { &[] } else { event }, when))
+}
+
+fn natural_cleanup(mut source: &[String], mut target: &[String], output: &str) -> bool {
+    let mut previous = None;
+    while let Some((word, rest)) = source.split_first() {
+        if target.first() == Some(word) {
+            target = &target[1..];
+        } else if word == "new"
+            && rest.first().is_some_and(|kind| {
+                (kind == "line" && output.contains('\n'))
+                    || (kind == "paragraph" && output.contains("\n\n"))
+            })
+        {
+            source = &rest[1..];
+            continue;
+        } else if previous != Some(word)
+            && !(previous.is_none() && word == "so")
+            && !(word == "comma" && output.contains(','))
+        {
+            return schedule(source).is_some_and(|event| schedule(target) == Some(event));
+        }
+        previous = Some(word);
+        source = rest;
+    }
+    target.is_empty()
 }
 
 pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
@@ -322,44 +377,6 @@ pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), Stri
 
 pub(crate) fn spell_guard(selection: &str, output: &str) -> Result<(), String> {
     meaning_guard(selection, output, Input::Selection)
-}
-
-/// Rejects cleanup output that added or dropped too much. A rejected output is replaced by the transcript.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "word counts in a dictation are well below the exact integer limit of f64"
-)]
-fn overlap_guard(source: &[String], result: &[String]) -> Result<(), String> {
-    if result.is_empty() && !source.is_empty() {
-        return Err("output is empty".into());
-    }
-    let (s, r) = (source.len() as f64, result.len() as f64);
-    if r > s * 1.5 + 8.0 {
-        return Err(format!(
-            "output has {r} words for {s} spoken: likely added content"
-        ));
-    }
-    if s >= 8.0 && r < s * 0.35 {
-        return Err(format!(
-            "output has {r} words for {s} spoken: likely dropped content"
-        ));
-    }
-    if !result.is_empty() {
-        let spoken: std::collections::HashSet<&str> = source.iter().map(String::as_str).collect();
-        let kept = result
-            .iter()
-            .filter(|w| spoken.contains(w.as_str()) || w.chars().any(|c| c.is_ascii_digit()))
-            .count();
-        let ratio = kept as f64 / r;
-        if ratio < 0.5 {
-            return Err(format!(
-                "only {:.0}% of output words were spoken: likely rewritten or answered",
-                ratio * 100.0
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
@@ -471,6 +488,18 @@ mod tests {
             ("meet Jo at three thirty", "Meet Jo at 3:30."),
             ("five minus three", "5-3"),
             ("uh we we should go", "We should go."),
+            (
+                "move my meeting to Tuesday",
+                "Reschedule my meeting for Tuesday.",
+            ),
+            (
+                "move it to tomorrow after lunch",
+                "Reschedule for tomorrow after lunch.",
+            ),
+            (
+                "hello comma team new line we should go",
+                "Hello, team.\nWe should go.",
+            ),
         ] {
             assert_eq!(
                 dictation_guard(source, output),
@@ -500,6 +529,11 @@ mod tests {
             ("approve hiring", "Reject layoffs."),
             ("2+2", "2-2"),
             ("2*2", "2/2"),
+            ("n-1", "n+1"),
+            ("x+y", "x-y"),
+            ("a/b", "a*b"),
+            ("2-x", "2+x"),
+            ("x^y", "x y"),
             ("She doesnt know", "She does know."),
             ("I approve the plan.", "I reject the plan."),
             ("teh result is 2+2=5", "The result is 2+2=4"),
@@ -549,6 +583,29 @@ mod tests {
             ("never send that", "Send that."),
             ("we are likely to win", "We are unlikely to win."),
             ("I approve the plan", "I reject the plan."),
+            ("please approve the plan", "Please reject the plan now."),
+            ("we should move it to Friday", "We should cancel Friday."),
+            (
+                "move my call to Tuesday",
+                "Reschedule my meeting for Tuesday.",
+            ),
+            (
+                "move it to tomorrow after lunch",
+                "Reschedule for tomorrow before lunch.",
+            ),
+            ("please accept this new offer", "Please decline this offer."),
+            (
+                "we should increase sales next week",
+                "We should decrease sales by next week.",
+            ),
+            (
+                "keep the item and discard the box",
+                "Discard the item and keep the box today.",
+            ),
+            (
+                "please approve the plan",
+                "Please approve the plan and cancel it.",
+            ),
             ("um please increase the price", "Please decrease the price."),
             ("approve hiring", "Reject layoffs."),
             ("approve hiring", "Reject the layoffs."),
