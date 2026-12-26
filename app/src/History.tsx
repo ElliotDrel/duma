@@ -89,6 +89,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
   const otherVersion = conflict ?? (!rated && item.feedback ? item.feedback.version ?? prepared : undefined);
   function viewVersion(mask: number) {
     const target = reviewTarget(item, mask);
+    setSaveFailed(false);
     setPreview(target.preview);
     setView(target.view);
   }
@@ -212,7 +213,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
           onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
           Source result
         </button>}
-        {otherVersion !== undefined && item.variants[otherVersion] != null &&
+        {otherVersion !== undefined && item.variants[otherVersion]?.trim() &&
           <button className="versions-toggle" disabled={saving || editing} onClick={() => viewVersion(otherVersion)}>
             {conflict !== undefined ? "View draft version" : "View rated version"}
           </button>}
@@ -234,7 +235,8 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      {conflict !== undefined && reviewing === undefined ? <small>Finish the draft on its version first.</small> :
+      {version === null ? <small>Feedback unavailable for this version.</small> :
+        conflict !== undefined && reviewing === undefined ? <small>Finish the draft on its version first.</small> :
         <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft} shortcut={shortcut}
           onViewDraft={viewVersion} onEditing={open => {
             setReviewing(open ? chosen : undefined);
@@ -255,6 +257,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
                 // Reset dependent later changes only if the exact combination is unavailable.
                 let mask = next;
                 while (mask && item.variants[mask] == null) mask ^= 1 << (31 - Math.clz32(mask));
+                setSaveFailed(false);
                 setPreview(mask);
                 setView("final");
               }} />

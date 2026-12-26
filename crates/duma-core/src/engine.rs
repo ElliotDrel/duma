@@ -70,7 +70,8 @@ impl Action {
             Self::SpellCheck => "Spell check",
             Self::SolveMath => "Math",
             Self::Dictate => "Dictation",
-            Self::PasteLast | Self::PasteRaw => "Text",
+            Self::PasteLast => "Paste last",
+            Self::PasteRaw => "Paste raw",
             Self::Cancel => "Cancel",
         }
     }
@@ -1552,9 +1553,11 @@ impl Queue {
     }
 
     fn show_result(&self, ui: &UiSink, action: Action, result: UiEvent) {
+        // A secondary completion must leave the remaining action on screen.
+        // Dictation drives its own listening and processing stages.
         if let Some(run) = self.primary()
-            && run.action.selection()
-            && !action.selection()
+            && run.action != Action::Dictate
+            && run.action != action
         {
             ui(UiEvent::Working {
                 label: run.action.label(),

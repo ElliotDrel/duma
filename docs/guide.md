@@ -88,7 +88,7 @@ Each retry uses paid AI, your current dictionary and the matching Math Mode sett
 
 Duma requests AI polish for every valid, uncancelled live dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. A late answer never triggers a second paste.
 
-Open **Details** on a result to preview changes under **Include changes**. Turn AI polish, local cleanup, spelling, Dictionary, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
+Open **Details** on a result to preview changes under **Include changes**. Turn AI polish, local cleanup, spelling, Dictionary, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text. For an older spell check that saved only the correction, you can compare and copy the recovered original. Choose **Final text** to rate the correction.
 
 **Use this version** saves the choice locally for History and Paste last and queues it for the other computers on your account. Copying or closing the preview leaves the choice alone. A retry stays separate until you choose it for its source. The original delivery, feedback and document stay unchanged. This takes no model call. Paste last raw dictation always uses the original transcript and skips spelling corrections.
 

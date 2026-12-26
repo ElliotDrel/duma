@@ -2136,6 +2136,37 @@ impl Rig {
 }
 
 #[test]
+fn completed_check_leaves_the_pending_action_visible() {
+    for (action, expected) in [
+        (Action::PasteLast, "Paste last"),
+        (Action::PasteRaw, "Paste raw"),
+        (Action::SolveMath, "Math"),
+    ] {
+        let mut queue = Queue::new();
+        let at = Instant::now();
+        queue.active.push(Active {
+            id: A,
+            action,
+            at,
+            control: watch::channel(Recording::Stopped(Some(at))).0,
+        });
+        let (tx, rx) = mpsc::channel();
+        let ui: UiSink = Arc::new(move |event| tx.send(event).unwrap());
+        let done = UiEvent::Done {
+            action: "Spelling",
+            run_id: Some(B),
+            paste_outcome: PasteOutcome::Confirmed,
+        };
+        queue.show_result(&ui, Action::SpellCheck, done);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Working { label }) if label == expected));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::Secondary { run_id, .. }) if run_id == Some(B)
+        ));
+    }
+}
+
+#[test]
 fn spell_check_starts_and_pastes_while_fn_is_held() {
     let rig = Rig::new();
     rig.press(Action::Dictate);

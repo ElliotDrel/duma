@@ -81,18 +81,39 @@ test("later completions cannot retarget a draft or diff", () => {
   assert.equal(changeStack(stack, { type: "expire", expected: stack }), stack);
   assert.deepEqual(stack.results.map(r => r.id), ["s", "19"]);
   assert.deepEqual(changeStack(stack, { type: "back" }), { results: stack.results });
-  assert.deepEqual(changeStack(stack, { type: "close", id: "s" }).results.map(r => r.id), ["19"]);
+  const closed = changeStack(stack, { type: "close", id: "s" });
+  assert.deepEqual(closed, { results: [stack.results[1]] });
+  assert.equal(expiryDelay(closed, false), 4000);
+  for (const type of ["open", "compare", "hover", "close"])
+    assert.equal(changeStack(closed, { type, id: "s" }), closed);
+});
+
+test("feedback owns its mode and closing another row preserves the active review", () => {
+  const pair = add(add({ results: [] }, dictation), spelling);
+  const diff = changeStack(pair, { type: "compare", id: "d" });
+  assert.equal(diff.compare, true);
+  const note = changeStack(diff, { type: "open", id: "s" });
+  assert.equal(note.open, "s");
+  assert.equal(note.compare, false);
+  const pinned = changeStack(note, { type: "close", id: "d" });
+  assert.equal(pinned.open, "s");
+  assert.equal(expiryDelay(pinned, false), null);
+  assert.deepEqual(changeStack(pinned, { type: "close", id: "s" }), { results: [] });
+
+  const hover = changeStack(pair, { type: "hover", id: "d" });
+  assert.equal(changeStack(hover, { type: "close", id: "s" }).hover, "d");
+  assert.equal(changeStack(hover, { type: "close", id: "d" }).hover, undefined);
 });
 
 test("reviewing copy-only retry feedback never opens the preference editor", () => {
-  const item = { outcome: "retried", can_choose_retry: false };
+  const item = { outcome: "retried", can_choose_retry: false, variants: ["raw", "final"] };
   assert.deepEqual(reviewTarget(item, 0), { preview: undefined, view: "original" });
   assert.deepEqual(reviewTarget(item, 1), { preview: undefined, view: "final" });
   assert.deepEqual(reviewTarget({ ...item, can_choose_retry: true }, 0), { preview: 0, view: "final" });
 });
 
 test("the active preview, original, and delivered version have separate identities", () => {
-  const item = { variants: ["raw", "edited", null, "final"], selected: 3 };
+  const item = { variants: ["raw", "edited", null, "final"], original: "raw", selected: 3 };
   const vote = { version: viewedVersion(item, 1, false), helpful: false, note: "typo" };
   assert.equal(vote.version, 1);
   item.selected = 0;
@@ -101,6 +122,29 @@ test("the active preview, original, and delivered version have separate identiti
   assert.equal(reviewFeedback(item, viewedVersion(item, 1, true)).rated, null);
   assert.equal(reviewFeedback(item, 3).rated, null);
   assert.equal(viewedVersion({ variants: [] }, -1, false), undefined);
+});
+
+test("a recovered selection cannot rate the only stored version, which is the correction", () => {
+  const feedback = { helpful: true, version: 0, note: "" };
+  const item = { variants: ["fixed"], original: null, feedback, outcome: "confirmed" };
+  const source = reviewFeedback(item, viewedVersion(item, 0, true));
+  assert.equal(source.version, null);
+  assert.equal(source.rated, null);
+  assert.equal(reviewFeedback(item, viewedVersion(item, 0, false)).rated, feedback);
+  assert.deepEqual(reviewTarget(item, 0), { preview: undefined, view: "final" });
+  assert.deepEqual(reviewTarget({ ...item, outcome: "retried" }, 0), { preview: undefined, view: "final" });
+});
+
+test("blank or missing previews cannot rate a result, but a failed attempt can still receive feedback", () => {
+  const item = { variants: ["raw", "  ", null, "final"], original: "raw" };
+  assert.equal(reviewFeedback(item, 1).version, null);
+  assert.equal(reviewFeedback(item, 2).version, null);
+  assert.equal(reviewFeedback(item, 9).version, null);
+  assert.equal(reviewFeedback(item, viewedVersion(item, 1, true)).version, 0);
+  const attempt = { variants: [], feedback: { helpful: false, note: "No text" } };
+  const target = reviewFeedback(attempt, viewedVersion(attempt, -1, true));
+  assert.equal(target.version, undefined);
+  assert.equal(target.rated, attempt.feedback);
 });
 
 test("opening a note prefers the local draft and never votes, even after its deletion", () => {
