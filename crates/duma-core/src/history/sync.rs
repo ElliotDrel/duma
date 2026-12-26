@@ -290,17 +290,24 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
         }
         tx.commit()?;
     }
-    db.execute_batch("INSERT INTO writing SELECT 'choice',root,revision,json_object('run',run,'edits',edits),1 FROM choices WHERE true
-       ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,data=excluded.data,dirty=1
-       WHERE excluded.revision>writing.revision;")?;
     let cursor = db.query_row(
         "SELECT coalesce((SELECT pos FROM offsets WHERE file='cursor'),0)",
         [],
         |r| r.get(0),
     )?;
     let mut q = db.prepare(
-        "SELECT kind,id,revision,data FROM writing WHERE dirty=1 AND (kind NOT IN ('feedback','choice') OR id NOT IN (SELECT id FROM writing WHERE kind='event'))
-        ORDER BY kind IN ('event','feedback'),revision DESC LIMIT 64",
+        // Choices already persist locally. Read the current value, never a stale
+        // or malformed copy queued by an older build. Limit after validation.
+        "SELECT kind,id,revision,data FROM (
+            SELECT kind,id,revision,data FROM writing WHERE dirty=1 AND kind<>'choice'
+            UNION ALL
+            SELECT 'choice',c.root,c.revision,json_object('run',c.run,'edits',c.edits)
+            FROM choices c LEFT JOIN writing w ON w.kind='choice' AND w.id=c.root
+            WHERE (w.revision IS NULL OR w.dirty=1 OR c.revision>w.revision)
+              AND typeof(c.root)='text' AND typeof(c.run)='text' AND typeof(c.revision)='text'
+              AND typeof(c.edits)='integer' AND c.edits BETWEEN 0 AND 15
+        ) WHERE kind NOT IN ('feedback','choice') OR id NOT IN (SELECT id FROM writing WHERE kind='event')
+        ORDER BY kind IN ('event','feedback'),revision DESC",
     )?;
     let mut batch = vec![];
     let mut size = 0;
@@ -313,11 +320,21 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
         ))
     })? {
         let (kind, id, revision, data) = record?;
+        let data = serde_json::from_str(&data)?;
+        let key = Uuid::parse_str(&id);
+        let stamp = Uuid::parse_str(&revision);
+        if kind == "choice"
+            && (!key.as_ref().is_ok_and(|v| v.to_string() == id)
+                || !stamp.as_ref().is_ok_and(|v| v.to_string() == revision)
+                || !choice(&data).is_some_and(|(run, _)| data["run"] == run.to_string()))
+        {
+            continue;
+        }
         let mut change = Row {
             kind,
-            id: Uuid::parse_str(&id)?,
-            revision: Uuid::parse_str(&revision)?,
-            data: serde_json::from_str(&data)?,
+            id: key?,
+            revision: stamp?,
+            data,
             seq: 0,
         };
         if change.kind == "feedback" {
@@ -328,7 +345,7 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
         }
         size += change.data.to_string().len();
         batch.push(change);
-        if size > 512 * 1024 {
+        if batch.len() == 64 || size > 512 * 1024 {
             break;
         }
     }
@@ -381,14 +398,29 @@ pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
         }),
         "invalid recovery response"
     );
-    receive(paths, &[], &rows, false)?;
+    receive(paths, &[], &rows, Page::Partial)?;
     Ok(())
 }
 
-fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<bool> {
+enum Page {
+    Partial,
+    Complete,
+}
+
+fn receive(paths: &Paths, sent: &[Row], rows: &[Row], page: Page) -> Result<bool> {
     let mut db = open(paths)?;
     let tx = db.transaction()?;
     for r in sent {
+        if r.kind == "choice" {
+            // Only acknowledge the sent revision. A later edit remains in choices.
+            tx.execute(
+                "INSERT INTO writing VALUES('choice',?1,?2,NULL,0)
+                ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,data=NULL,dirty=0
+                WHERE writing.dirty=1 OR excluded.revision>writing.revision",
+                params![r.id.to_string(), r.revision.to_string()],
+            )?;
+            continue;
+        }
         // A concurrently edited value stays pending. Local runs still live in the log.
         tx.execute("UPDATE writing SET dirty=0,data=CASE WHEN kind IN ('run','event') THEN NULL ELSE data END
             WHERE kind=?1 AND id=?2 AND revision=?3",params![r.kind,r.id.to_string(),r.revision.to_string()])?;
@@ -431,7 +463,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<
         )?;
         changed = true;
     }
-    if complete && publish_dictionary(paths, &tx)? {
+    if matches!(page, Page::Complete) && publish_dictionary(paths, &tx)? {
         changed = true;
     }
     if let Some(seq) = rows.iter().map(|r| r.seq).max() {
@@ -561,7 +593,8 @@ async fn exchange(
         let active = Arc::clone(session);
         if tokio::task::spawn_blocking(move || {
             let _lease = active.lease(Some(owner))?;
-            let changed = receive(&root, &batch, &rows, !fetch)?;
+            let page = if fetch { Page::Partial } else { Page::Complete };
+            let changed = receive(&root, &batch, &rows, page)?;
             if expanded {
                 open(&root)?.execute(
                     "INSERT OR REPLACE INTO offsets VALUES('limit',?1)",

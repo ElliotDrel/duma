@@ -65,13 +65,18 @@ fn key(s: &str) -> String {
         .to_lowercase()
 }
 
+fn valid_term(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 128
+        && !s.contains(['<', '>', '\u{2028}', '\u{2029}'])
+        && !s.contains(char::is_control)
+}
+
 fn checked(s: &str) -> Result<String> {
     let s = s.trim();
     ensure!(
-        !s.is_empty()
-            && s.chars().count() <= 128
-            && !s.contains(['<', '>', '\u{2028}', '\u{2029}'])
-            && !s.contains(char::is_control),
+        valid_term(s),
         "Use 1–128 characters on one line without angle brackets."
     );
     Ok(s.to_owned())
@@ -312,6 +317,19 @@ impl Dictionary {
         Rules::new(self).apply(text)
     }
 
+    /// Local cleanup may capitalize an ordinary sentence, but never a saved
+    /// spelling at its start. A partial word is not a dictionary match.
+    pub(crate) fn cleanup(&self, spoken: &str) -> String {
+        let text = spoken.trim();
+        if self.entries.iter().any(|entry| {
+            text.strip_prefix(&entry.term)
+                .is_some_and(|tail| !tail.starts_with(char::is_alphanumeric))
+        }) {
+            return text.to_owned();
+        }
+        crate::text::rules_cleanup(spoken)
+    }
+
     pub(crate) fn preserves(&self, source: &str, output: &str) -> bool {
         let rules = Rules::new(self);
         if !rules.entries.is_empty() && rules.apply(source).1 != rules.apply(output).1 {
@@ -339,10 +357,12 @@ impl Dictionary {
         let words = terms(text);
         // A likely typo raises the hint's rank only. It is never a local replacement.
         let relevant_edges: HashSet<_> = words.iter().filter_map(|w| edges(w)).collect();
+        // Older files can contain unchecked entries. Filter before ranking
+        // so invalid terms never take a keyword slot or reach either model.
         let mut choices: Vec<_> = self
             .entries
             .iter()
-            .filter(|e| e.alias.is_none())
+            .filter(|e| e.alias.is_none() && valid_term(&e.term))
             .map(|e| {
                 let context = if words.is_empty() {
                     0

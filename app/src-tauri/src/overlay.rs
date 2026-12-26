@@ -123,6 +123,10 @@ pub(super) fn feedback_editor(
     }
 }
 
+pub(super) fn editing() -> bool {
+    EDITING.load(Ordering::SeqCst)
+}
+
 pub(super) fn show_editor(app: &AppHandle) {
     EDITING.store(true, Ordering::SeqCst);
     show(app, Some(EDITOR));
@@ -150,8 +154,7 @@ fn resize_editor(app: &AppHandle, (width, height): (f64, f64)) {
 
 fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    super::show_if_running(app, move |handle| {
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -161,7 +164,7 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
         let (width, height) = interactive.unwrap_or((WIDTH, HEIGHT));
         let _ = window.set_ignore_cursor_events(interactive.is_none());
         let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        if let Some((x, y)) = position(&handle, (width, height)) {
+        if let Some((x, y)) = position(handle, (width, height)) {
             let _ = window.set_position(tauri::LogicalPosition::new(x, y));
         }
         #[cfg(windows)]

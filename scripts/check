@@ -7,15 +7,16 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/check [step...]
 
-Steps (default: app rust functions):
+Steps (default: app rust functions tools):
   app        Frontend install, unit tests, typecheck and build (app/dist)
   rust       cargo fmt --check, clippy -D warnings, cargo test (builds app/dist first if missing)
   functions  deno fmt --check, lint and test for supabase/functions
+  tools      Offline release and writing evaluation tests (Python 3.11+)
   smoke      Build the frontend and desktop app, then run --startup-smoke in a throwaway data folder.
              Opens a tray icon and windows for a few seconds, so CI runs it; locally run it
              only when the desktop is yours to use.
   smoke-built  CI startup test using app/dist from the preceding build step
-  all        app rust functions smoke
+  all        app rust functions tools smoke
 
 Run from anywhere inside the repository.
 USAGE
@@ -56,6 +57,20 @@ functions() {
   deno test supabase/functions
 }
 
+tools() {
+  step "tools: release and writing evaluation tests"
+  local py
+  for py in python3 python; do
+    if "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+      "$py" -B -m unittest discover -s .github
+      "$py" -B -m unittest discover -s tools/eval
+      return
+    fi
+  done
+  echo 'Install Python 3.11 or newer and check PATH.' >&2
+  return 1
+}
+
 smoke() {
   app
   test -f app/dist/index.html
@@ -70,16 +85,16 @@ smoke() {
 for s in "$@"; do
   case "$s" in
     -h | --help | help) usage; exit 0 ;;
-    app | rust | functions | smoke | smoke-built | all) ;;
+    app | rust | functions | tools | smoke | smoke-built | all) ;;
     *) echo "Unknown step: $s" >&2; usage >&2; exit 2 ;;
   esac
 done
 steps=("$@")
-[ ${#steps[@]} -gt 0 ] || steps=(app rust functions)
+[ ${#steps[@]} -gt 0 ] || steps=(app rust functions tools)
 
 for s in "${steps[@]}"; do
   case "$s" in
-    all) app; rust; functions; smoke ;;
+    all) app; rust; functions; tools; smoke ;;
     smoke-built) built=true; smoke ;;
     *) "$s" ;;
   esac

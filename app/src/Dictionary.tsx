@@ -50,8 +50,20 @@ export function Dictionary() {
   }
   useEffect(() => { void update(); }, []);
   useEffect(() => {
+    let active = true;
+    const sync = () => {
+      if (active) void invoke("request_sync").catch(reason => { if (active) setError(String(reason)); });
+    };
+    // Only the user opening or refocusing the page requests remote changes.
+    // The sync event below schedules a local reload after any edit finishes.
     const off = listen("duma://synced", () => setRefresh(n => n + 1));
-    return () => { void off.then(stop => stop()); };
+    void off.then(sync);
+    window.addEventListener("focus", sync);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", sync);
+      void off.then(stop => stop());
+    };
   }, []);
   useEffect(() => {
     if (!refresh || pending || edit || term || alias) return;
