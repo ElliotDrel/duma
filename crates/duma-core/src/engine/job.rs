@@ -7,7 +7,7 @@ use duma_openai::transcribe;
 use duma_platform::{Focus, InsertReport};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -90,6 +90,12 @@ fn alternate_math(action: Action, original: &str, before: &str) -> Option<String
 }
 
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
+
+#[derive(Clone, Copy)]
+enum Polish {
+    Live,
+    Background,
+}
 
 pub(super) enum Ready {
     Cancelled,
@@ -324,6 +330,16 @@ impl<P: Ports> Job<P> {
                     }),
                 );
                 UiEvent::message(Level::Info, format!("{} already requested", action.label()))
+            }
+            selection::Conflict::SelectionChanged(id) => {
+                self.snapshot.log.event(
+                    "selection_changed",
+                    json!({"run_id":self.id, "compared_with":id, "action":action}),
+                );
+                UiEvent::message(
+                    Level::Warning,
+                    "Could not confirm the selection. Check the selected text and try again.",
+                )
             }
             selection::Conflict::Unverified(id) => {
                 self.snapshot.log.event(
@@ -604,7 +620,15 @@ impl<P: Ports> Job<P> {
                 .as_deref()
                 .ok()
                 .filter(|source| !source.trim().is_empty() && source.chars().count() <= 20_000)
-                .map(|source| claims.reserve(&desktop, id, action, &selection.focus, source));
+                .map(|source| {
+                    claims.reserve(&desktop, id, action, &selection.focus, source, || {
+                        !session.account().revoked
+                            && selection
+                                .focus
+                                .replacement_block(&capture(&desktop, &settings), source)
+                                .is_none()
+                    })
+                });
             (claim, selection, steps)
         })
         .await?;
@@ -647,7 +671,7 @@ impl<P: Ports> Job<P> {
         self.evidence
             .insert("input_equals".into(), json!(source.matches('=').count()));
         let result = {
-            let _permit = self.polish_slot().await;
+            let _permit = self.polish_slot(Polish::Background).await;
             self.polish("spellcheck", &source, &focus, None).await
         };
         self.evidence.insert("spell_input".into(), json!(source));
@@ -789,6 +813,7 @@ impl<P: Ports> Job<P> {
             &self.ports,
             self.snapshot.settings.microphone.take(),
             chunks,
+            &release,
         )
         .await
         .inspect_err(|_| self.mark("mic_open_failed"))
@@ -824,7 +849,9 @@ impl<P: Ports> Job<P> {
         self.note_focus(&focus);
         self.stage = Stage::Polish;
         self.working("Cleaning up");
-        let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
+        let output = self
+            .clean(&spoken, &focus, before_cursor.as_deref(), Polish::Live)
+            .await;
         Ok(Ready::Paste(output))
     }
 
@@ -920,18 +947,37 @@ impl<P: Ports> Job<P> {
     }
 
     // Start the polish deadline only after the request has a slot.
-    async fn polish_slot(&mut self) -> tokio::sync::OwnedSemaphorePermit {
+    async fn polish_slot(
+        &mut self,
+        kind: Polish,
+    ) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
         self.mark("polish_queued");
+        // Queue slow checks and retries before they can consume the last live slot.
+        let background = match kind {
+            Polish::Live => None,
+            Polish::Background => Some(
+                std::sync::Arc::clone(&self.snapshot.background_slots)
+                    .acquire_owned()
+                    .await
+                    .expect("the background queue is never closed"),
+            ),
+        };
         let permit = std::sync::Arc::clone(&self.snapshot.polish_slots)
             .acquire_owned()
             .await
             .expect("the polish queue is never closed");
         self.mark("polish_admitted");
-        permit
+        (background, permit)
     }
 
-    async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
-        let _permit = self.polish_slot().await;
+    async fn clean(
+        &mut self,
+        spoken: &str,
+        focus: &Focus,
+        before_cursor: Option<&str>,
+        kind: Polish,
+    ) -> String {
+        let _permit = self.polish_slot(kind).await;
         // Match the live transcript's three-second completion budget. Waiting
         // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
@@ -1011,7 +1057,7 @@ impl<P: Ports> Job<P> {
                 .insert("transcript".into(), json!({"text": raw}));
             // A manual retry should report failure rather than silently use local cleanup.
             let spoken = raw.trim();
-            let _permit = self.polish_slot().await;
+            let _permit = self.polish_slot(Polish::Background).await;
             match self.polish("dictate", spoken, &focus, None).await {
                 Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
                     Ok(()) => Outcome::Retried { output_text },
@@ -1054,7 +1100,7 @@ impl<P: Ports> Job<P> {
         drop(tx);
         match self.transcript(&mut live).await {
             Ok(spoken) => Outcome::Retried {
-                output_text: self.clean(&spoken, focus, None).await,
+                output_text: self.clean(&spoken, focus, None, Polish::Background).await,
             },
             Err(error) => Outcome::Failed {
                 stage: Stage::Transcription,

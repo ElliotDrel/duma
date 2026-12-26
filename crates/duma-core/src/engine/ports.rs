@@ -1,4 +1,5 @@
 //! Only the operations that touch hardware, the desktop or the network.
+use super::Recording;
 use super::recording::Chunks;
 use anyhow::Result;
 use duma_openai::transcribe::{self, Connection, Transcript};
@@ -24,8 +25,14 @@ impl Recorder {
         ports: &impl Ports,
         device: Option<String>,
         chunks: Chunks,
+        release: &tokio::sync::watch::Receiver<Recording>,
     ) -> Result<Self> {
         let owner = Arc::clone(microphone).lock_owned().await;
+        // A waiting press may have ended during the previous native stop.
+        anyhow::ensure!(
+            !matches!(*release.borrow(), Recording::Stopped(_)),
+            "shortcut released before microphone ready"
+        );
         let stop = ports.record(device, chunks)?;
         Ok(Self {
             stop: Some(stop),

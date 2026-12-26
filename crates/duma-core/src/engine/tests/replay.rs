@@ -565,11 +565,52 @@ fn full_queue_rejects_before_starting_capture_and_all_accepted_jobs_drain() {
 }
 
 #[test]
+fn four_pending_checks_leave_room_for_live_polish() {
+    let rig = editor();
+    let mut gates = Vec::new();
+    for n in 1..=3 {
+        gates.push(hold_action(&rig, Action::SpellCheck, &format!("helo {n}")));
+    }
+    // A duplicate confirms the fourth selection has been claimed and is waiting.
+    rig.fake.world().selection = "helo 4".into();
+    rig.press(Action::SpellCheck);
+    assert!(rig.engine.status().unwrap().busy);
+    rig.press(Action::SpellCheck);
+    rig.until(|e| secondary(e) == Some("Spell check already requested"));
+    assert_eq!(rig.fake.world().model_started, 3);
+
+    hold(&rig, "hello there").reply("Hello there.");
+    rig.until(|e| secondary(e) == Some("Dictation pasted"));
+    check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
+    assert_eq!(rig.fake.world().model_started, 4);
+    let speech = &rig.runs()[0];
+    assert_eq!(speech["evidence"]["pending_at_start"], 4);
+    assert!(speech["timings"]["polish_sent"].is_number());
+
+    // Returning a spelling slot admits the waiting check. Both answers
+    // leave the original spelling unchanged, so no second paste is needed.
+    rig.fake.world().answer = "helo 4".into();
+    gates.pop().unwrap().reply("helo 3");
+    for _ in 0..2 {
+        rig.until(|e| secondary(e) == Some("Spell check: no changes needed."));
+    }
+    assert_eq!(rig.fake.world().model_started, 5);
+    for _ in &gates {
+        rig.press(Action::Cancel);
+    }
+    rig.until(|e| matches!(e, UiEvent::Idle));
+    for gate in gates {
+        assert!(gate.answer.send("late".into()).is_err());
+    }
+    assert_eq!(rig.runs().len(), 5);
+}
+
+#[test]
 fn each_polish_slot_returns_on_cancellation() {
     let rig = editor();
     let mut gates = Vec::new();
     for n in 1..=MAX_POLISH {
-        gates.push(hold_action(&rig, Action::SpellCheck, &format!("helo {n}")));
+        gates.push(hold(&rig, &format!("sentence {n}")));
     }
     // A fifth call must wait without delaying a new capture. The status
     // reply is a barrier after the engine reached the polish queue.
@@ -587,7 +628,7 @@ fn each_polish_slot_returns_on_cancellation() {
     assert!(rig.engine.status().unwrap().busy);
     assert_eq!(rig.fake.world().model_started, MAX_POLISH);
     rig.press(Action::Cancel);
-    rig.until(|e| secondary(e) == Some("Dictation cancelled"));
+    assert!(rig.engine.status().unwrap().busy);
     assert_eq!(rig.fake.world().model_started, MAX_POLISH);
     // Standalone math never needs a slot.
     rig.fake.world().selection = "4+5=".into();
@@ -601,7 +642,9 @@ fn each_polish_slot_returns_on_cancellation() {
     for gate in gates {
         assert!(gate.answer.send("late".into()).is_err());
     }
+    assert_eq!(rig.fake.world().model_started, MAX_POLISH);
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+    assert_eq!(rig.fake.world().model_started, MAX_POLISH + 1);
     assert_eq!(rig.runs().len(), MAX_POLISH + 3);
 }
 
@@ -660,6 +703,23 @@ fn ambiguous_field_warning_survives_the_original_completion() {
     );
     assert_eq!(rig.fake.world().model_started, 1);
     assert_eq!(rig.runs().len(), 1);
+}
+
+#[test]
+fn completion_before_uncertain_identity_rechecks_the_changed_selection() {
+    let rig = editor();
+    let first = hold_action(&rig, Action::SpellCheck, "helo world");
+    let identity = compare_next_selection(&rig);
+    first.reply("Hello world.");
+    rig.until(|e| secondary(e) == Some("Spelling pasted"));
+    identity.send(None).unwrap();
+    assert!(
+        matches!(rig.finish(), UiEvent::Message {level: Level::Warning, text}
+        if text.contains("Check the selected text and try again"))
+    );
+    assert_eq!(rig.fake.world().model_started, 1);
+    assert_eq!(rig.runs().len(), 1);
+    check_editor(&rig, "Notes:\nHello world.", 1, CLIPBOARD);
 }
 
 #[test]
@@ -933,14 +993,22 @@ async fn the_next_capture_waits_for_cancellation_to_stop_the_recorder() {
     let mic = Arc::default();
     let fake = Fake::default();
     let (send, mut audio) = tokio::sync::mpsc::unbounded_channel();
-    let first = ports::Recorder::open(&mic, &fake, None, recording::Chunks::live(send.clone()))
-        .await
-        .unwrap();
+    let (_control, release) = watch::channel(Recording::Held);
+    let first = ports::Recorder::open(
+        &mic,
+        &fake,
+        None,
+        recording::Chunks::live(send.clone()),
+        &release,
+    )
+    .await
+    .unwrap();
     let mut second = std::pin::pin!(ports::Recorder::open(
         &mic,
         &fake,
         None,
-        recording::Chunks::live(send)
+        recording::Chunks::live(send),
+        &release,
     ));
     assert!(futures_util::poll!(second.as_mut()).is_pending());
     assert_eq!(fake.world().recordings, 1);
@@ -955,4 +1023,32 @@ async fn the_next_capture_waits_for_cancellation_to_stop_the_recorder() {
     recorder.stop().unwrap();
     assert_eq!(audio.try_recv().unwrap().len(), 2);
     assert!(audio.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn release_during_microphone_handoff_never_starts_a_late_recording() {
+    let mic = Arc::new(tokio::sync::Mutex::new(()));
+    let fake = Fake::default();
+    for released in [Some(Instant::now()), None] {
+        let owner = mic.lock().await;
+        let (control, release) = watch::channel(Recording::Held);
+        let (send, _audio) = tokio::sync::mpsc::unbounded_channel();
+        let mut opening = std::pin::pin!(ports::Recorder::open(
+            &mic,
+            &fake,
+            None,
+            recording::Chunks::live(send),
+            &release,
+        ));
+        assert!(futures_util::poll!(opening.as_mut()).is_pending());
+        control.send_replace(Recording::Stopped(released));
+        drop(owner);
+        let Err(error) = opening.await else {
+            panic!("recorded after release");
+        };
+        assert_eq!(fake.world().recordings, 0);
+        if released.is_some() {
+            assert!(microphone_message(&error.to_string()).contains("until you see Listening"));
+        }
+    }
 }

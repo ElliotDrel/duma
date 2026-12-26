@@ -24,6 +24,7 @@ pub(super) struct Claim {
 pub(super) enum Conflict {
     Duplicate(Uuid),
     Unverified(Uuid),
+    SelectionChanged(Uuid),
 }
 
 impl Claims {
@@ -42,6 +43,7 @@ impl Claims {
         action: super::Action,
         focus: &Focus,
         source: &str,
+        still_selected: impl Fn() -> bool,
     ) -> Result<Arc<Claim>, Conflict> {
         let mut distinct = Vec::new();
         let mut live = self.live();
@@ -80,6 +82,13 @@ impl Claims {
                 .filter_map(Weak::upgrade)
                 .any(|claim| claim.id == prior)
             {
+                // The earlier edit may already have replaced this selection.
+                // Recheck outside the lock before submitting the same text.
+                drop(live);
+                if same != Some(false) && !still_selected() {
+                    return Err(Conflict::SelectionChanged(prior));
+                }
+                live = self.live();
                 continue;
             }
             match same {
