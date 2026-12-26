@@ -192,7 +192,6 @@ def publish():
         current = api(f"releases/{release_id}")
         require(
             current["draft"] is True and current["tag_name"] == tag
-            and current["target_commitish"] == sha
             and api(f"git/ref/tags/{tag}")["object"]["sha"] == sha
             and len(current["assets"]) == len(assets)
             and {a["name"]: a["digest"] for a in current["assets"]} == assets,

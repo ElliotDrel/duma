@@ -19,10 +19,10 @@ Remove repository and organization fallbacks for these names. Keep a secure back
 
 ## Release after authorization
 
-1. Review the exact full SHA at the tip of `main`. Dispatch **Release** on `main` with that SHA. Only a fresh run qualifies. Windows is advisory for [private Mac builds](guide.md#develop). Release calls reusable CI with its default `release: true`, which requires Windows alongside Mac and the backend and skips private packaging.
+1. Review the exact full SHA at the tip of `main`. Dispatch **Release** on `main` with that SHA. Only a fresh run qualifies. GitHub [queues up to 100 waiting runs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#example-queueing-multiple-pending-runs) and cancels overflow. Check the run before proceeding. A queued SHA that has fallen behind main fails preflight. Windows is advisory for [private Mac builds](guide.md#develop). Release calls reusable CI with its default `release: true`, which requires Windows alongside Mac and the backend and skips private packaging.
 2. Review the signing request. Both read-only builders use that SHA. The universal Mac app must pass certificate, entitlement and architecture checks. Both updater packages are signed. Windows has no Authenticode signature and SmartScreen may warn. The self-signed Mac app may need Open Anyway.
 3. Review the run, both seven-day artifacts and the commit link. Elliot's **production** approval covers tagging, draft creation, backend deployment and publication together. Signing approval alone grants none of these. Public launch remains a separate decision.
-4. The production job verifies both manifests, Minisign signatures and signed versions, then creates a fresh tag and draft. It checks uploaded bytes, tag and draft target before deploying migrations followed by `token` and `polish`, and checks again before publishing `latest.json`, `Duma-mac.dmg` and `Duma-windows-setup.exe` with the updater assets. Keep main and release refs stable throughout. GitHub and Supabase cannot commit atomically.
+4. The production job verifies both manifests, Minisign signatures and signed versions, then creates a fresh tag and draft. It checks uploaded bytes, draft tag name and the live tag SHA before deploying migrations followed by `token` and `polish`, and checks again before publishing `latest.json`, `Duma-mac.dmg` and `Duma-windows-setup.exe` with the updater assets. Keep main and release refs stable throughout. GitHub and Supabase cannot commit atomically.
 
 ## Rehearsal and recovery
 

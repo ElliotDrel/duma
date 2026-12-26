@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -29,7 +30,7 @@ class ReleaseTest(unittest.TestCase):
             "SUPABASE_DB_PASSWORD": "fake", "SUPABASE_ACCESS_TOKEN": "fake",
         }, clear=True))
         self.enterContext(patch("subprocess.check_output", side_effect=self.fake))
-        self.head = self.main = SHA
+        self.head = self.main = self.tag_sha = SHA
         self.effects = []
         self.tags = []
         self.drafts = []
@@ -100,11 +101,11 @@ class ReleaseTest(unittest.TestCase):
                                         "deployment_branch_policy": {"custom_branch_policies": True}},
             "actions/runs/123/approvals": self.history,
             "tags": [[], self.tags], "releases": [[], self.drafts],
-            "releases/5": self.draft, "git/ref/tags/v1.2.3": {"object": {"sha": SHA}},
+            "releases/5": self.draft, "git/ref/tags/v1.2.3": {"object": {"sha": self.tag_sha}},
         }[endpoint])
 
     def blocked(self):
-        with self.assertRaises((SystemExit, FileNotFoundError, subprocess.CalledProcessError)):
+        with self.assertRaises(SystemExit):
             release.publish()
         self.assertEqual(self.effects, [])
 
@@ -113,6 +114,11 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(workflow.split("on:\n", 1)[1].split("\n\n")[0].splitlines()[0], "  workflow_dispatch:")
         self.assertNotIn("  push:", workflow)
         self.assertNotIn("dry-run", workflow)
+        self.assertIn("  group: release\n  queue: max", workflow)
+        for path in ("workflows/release.yml", "workflows/ci.yml", "actions/setup/action.yml"):
+            for action in re.findall(r"uses: (\S+)", (ROOT / ".github" / path).read_text()):
+                if not action.startswith("./"):
+                    self.assertRegex(action, r"@[a-f0-9]{40}$")
         before, production = workflow.split("\n  production:")
         self.assertNotIn("contents: write", before)
         self.assertNotIn("supabase ", before)
@@ -122,6 +128,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(production.count("actions/download-artifact@"), 2)
 
     def test_success(self):
+        # GitHub can report a branch name for an already-created tag.
+        self.draft["target_commitish"] = "main"
         release.publish()
         self.assertEqual(self.effects, ["tag", "draft", "link", "db", "functions", "publish"])
         self.assertEqual(len(self.draft["assets"]), 6)
@@ -205,10 +213,13 @@ class ReleaseTest(unittest.TestCase):
 
     def test_invalid_signature(self):
         self.fail = "minisign"
-        self.blocked()
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            release.publish()
+        self.assertEqual(error.exception.cmd, "minisign")
+        self.assertEqual(self.effects, [])
 
-    def test_wrong_draft_target(self):
-        self.draft["target_commitish"] = OTHER
+    def test_moved_tag(self):
+        self.tag_sha = OTHER
         with self.assertRaises(SystemExit):
             release.publish()
         self.assertEqual(self.effects, ["tag", "draft"])
