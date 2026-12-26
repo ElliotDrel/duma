@@ -1063,7 +1063,9 @@ impl State {
         let id = job.id;
         let repeat = matches!(action, Action::PasteLast | Action::PasteRaw);
         if repeat && let Some(wait) = prior.take() {
+            job.mark("order_wait_started");
             let _ = wait.await;
+            job.mark("order_wait_done");
         }
         let mut cancel = release.clone();
         let result = tokio::select! {
@@ -1081,9 +1083,13 @@ impl State {
         }
         job.mark("prepared");
         if let Some(wait) = prior {
+            job.mark("order_wait_started");
             let _ = wait.await;
+            job.mark("order_wait_done");
         }
+        job.mark("delivery_queued");
         tokio::task::spawn_blocking(move || {
+            job.mark("delivery_lock_started");
             let mut last = last.blocking_lock();
             // Escape while waiting for the clipboard must still cancel delivery.
             let result = if *cancel.borrow() == Recording::Stopped(None) {

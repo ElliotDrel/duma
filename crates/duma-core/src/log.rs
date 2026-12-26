@@ -218,6 +218,46 @@ mod tests {
     }
 
     #[test]
+    fn a_torn_tail_cannot_swallow_the_next_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torn.jsonl");
+        std::fs::write(&path, b"{").unwrap();
+        append(&path, &json!({"event":"recovered"})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "{\n{\"event\":\"recovered\"}\n"
+        );
+    }
+
+    #[test]
+    fn overlapping_log_workers_append_complete_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
+        let (old, new) = (open(), open());
+        for index in 0..32 {
+            old.event("old", json!({"index":index, "text":"first\\nline"}));
+            new.event("new", json!({"index":index, "text":"second"}));
+        }
+        old.flush().recv().unwrap();
+        new.flush().recv().unwrap();
+        let mut counts = [0; 2];
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(text.ends_with('\n'));
+            for line in text.lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                match row["event"].as_str().unwrap() {
+                    "old" => counts[0] += 1,
+                    "new" => counts[1] += 1,
+                    "log_opened" => (),
+                    event => panic!("unexpected event {event}"),
+                }
+            }
+        }
+        assert_eq!(counts, [32, 32]);
+    }
+
+    #[test]
     fn a_log_record_becomes_a_diagnostic_event() {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();

@@ -40,7 +40,7 @@ const success = {
   ],
 };
 const model = "gpt-6-luna";
-type Reply = () => Response;
+type Reply = () => Response | Promise<Response>;
 type Call = {
   url: string;
   method: string;
@@ -56,7 +56,9 @@ async function invoke(action: typeof token | typeof polish, options: {
   ai?: Reply;
   begin?: Reply;
   finish?: Reply;
+  onResponse?: () => void;
 } = {}) {
+  const deferred: Promise<unknown>[] = [];
   const calls: Call[] = [];
   const original = globalThis.fetch;
   globalThis.fetch = (input, init) => {
@@ -93,7 +95,13 @@ async function invoke(action: typeof token | typeof polish, options: {
         ? body
         : JSON.stringify(body),
     });
-    const response = await endpoint(action, (name) => env[name])(request);
+    const response = await endpoint(
+      action,
+      (name) => env[name],
+      (work) => deferred.push(work),
+    )(request);
+    options.onResponse?.();
+    await Promise.all(deferred);
     return { status: response.status, data: await response.json(), calls };
   } finally {
     globalThis.fetch = original;
@@ -318,6 +326,56 @@ Deno.test("validate before writing and count Unicode characters at both limits",
   expectError(await invoke(token, { body: {} }), 400, "bad_request");
 });
 
+Deno.test("delayed ownership refusal and aborted claims never reach OpenAI or finish", async () => {
+  for (const denied of [true, false]) {
+    const result = await invoke(polish, {
+      begin: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (denied) return Response.json(false);
+        throw new DOMException("aborted", "TimeoutError");
+      },
+    });
+    if (denied) expectError(result, 400, "bad_request");
+    else expectError(result, 500, "internal");
+    assert.deepEqual(result.calls.map((call) => new URL(call.url).pathname), [
+      "/auth/v1/user",
+      "/rest/v1/rpc/save_openai_call",
+    ]);
+  }
+});
+
+Deno.test("only the final write can outlive the response", async () => {
+  const order: string[] = [];
+  const answered = Promise.withResolvers<void>();
+  const result = await invoke(polish, {
+    begin: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      order.push("claimed");
+      return Response.json(true);
+    },
+    ai: () => {
+      order.push("model");
+      return Response.json(success);
+    },
+    onResponse: () => {
+      order.push("response");
+      answered.resolve();
+    },
+    finish: async () => {
+      await answered.promise;
+      order.push("saved");
+      return Response.json(true);
+    },
+  });
+  assert.deepEqual(order, ["claimed", "model", "response", "saved"]);
+  const ms = result.data.server_timings.initial_db_ms;
+  assert.ok(ms > 0);
+  assert.equal(
+    result.calls.at(-1)!.body.run.stages.server_timings.initial_db_ms,
+    ms,
+  );
+});
+
 Deno.test("another user's run cannot be overwritten or sent to OpenAI", async () => {
   const result = await invoke(polish, {
     body: { ...run, user_id: "other" },
@@ -512,7 +570,6 @@ Deno.test("successful polish reports numeric server timings without extra reques
   const timings = result.data.server_timings;
   assert.deepEqual(Object.keys(timings).sort(), [
     "auth_ms",
-    "final_db_ms",
     "initial_db_ms",
     "parse_ms",
     "provider_attempt_1_ms",
@@ -524,7 +581,7 @@ Deno.test("successful polish reports numeric server timings without extra reques
     assert.ok(Number.isInteger(value) && (value as number) >= 0);
   }
   const saved = result.calls.at(-1)!.body;
-  const { final_db_ms: _db, total_ms: _total, ...beforeWrite } = timings;
+  const { total_ms: _total, ...beforeWrite } = timings;
   assert.deepEqual(saved.run.stages.server_timings, beforeWrite);
   assert.equal(saved.run.stages.polish_ms, timings.provider_ms);
   assert.equal(saved.attempts[0].elapsed_ms, timings.provider_attempt_1_ms);

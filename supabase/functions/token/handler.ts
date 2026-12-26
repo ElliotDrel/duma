@@ -21,7 +21,7 @@ export async function token(request: Request, ctx: Context) {
   try {
     result = await openai(ctx.openaiKey, call, 5000);
   } finally {
-    await finish(ctx, call);
+    ctx.defer(finish(ctx, call));
   }
   if (
     typeof result?.value !== "string" || !result.value.trim() ||
