@@ -12,8 +12,9 @@ use accessibility_sys::{
     AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID,
     AXValueGetValue, kAXErrorCannotComplete, kAXErrorSuccess, kAXFocusedUIElementAttribute,
     kAXFocusedWindowAttribute, kAXRoleAttribute, kAXSecureTextFieldSubrole,
-    kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute, kAXSubroleAttribute,
-    kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute, kAXValueTypeCFRange,
+    kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute,
+    kAXSubroleAttribute, kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute,
+    kAXValueTypeCFRange,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::base::{CFEqual, CFGetTypeID, CFRelease, CFTypeRef, TCFType};
@@ -163,7 +164,7 @@ impl Element {
         let type_id = unsafe { AXUIElementGetTypeID() };
         Ok(self
             .copy_typed(attribute, type_id)?
-            .map(|v| Self(v.cast_mut().cast())))
+            .and_then(|v| Self::with_timeout(v.cast_mut().cast())))
     }
 
     fn string(&self, attribute: &str) -> Result<Option<String>, Unresponsive> {
@@ -292,6 +293,11 @@ impl FieldHandle {
         })
     }
 
+    /// Opaque and local to this process. Never log an AX description or pointer.
+    pub fn capture_id(&self) -> u64 {
+        self.0.id
+    }
+
     /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         self.with_element(Element::read)
@@ -363,6 +369,7 @@ impl AxWorker {
         let attempts = if just_enabled { 4 } else { 2 };
         let mut element = None;
         for attempt in 0..attempts {
+            focus.lookup_retries = attempt;
             match app.element(kAXFocusedUIElementAttribute) {
                 Ok(Some(found)) => {
                     focus.lookup = if attempt == 0 { "app" } else { "app_retry" };
@@ -388,11 +395,15 @@ impl AxWorker {
             focus.lookup = "system_wide";
             Element::system_wide()?
                 .element(kAXFocusedUIElementAttribute)
-                .ok()
-                .flatten()
+                .unwrap_or_else(|_| {
+                    focus.lookup = "ax_cannot_complete";
+                    None
+                })
         });
         let Some(element) = element else {
-            focus.lookup = "no_focused_field";
+            if focus.lookup != "ax_cannot_complete" {
+                focus.lookup = "no_focused_field";
+            }
             return focus;
         };
         if frontmost_pid() != Some(pid) {
@@ -460,6 +471,19 @@ impl Element {
             if self.string(kAXSubroleAttribute)?.as_deref() == Some(kAXSecureTextFieldSubrole) {
                 return Ok(FieldState::default());
             }
+            // Some editors expose only the singular attribute. When both
+            // exist, never authorize a paste against the first of many ranges.
+            // SAFETY: CFArrayGetTypeID takes no arguments.
+            let array_type = unsafe { core_foundation_sys::array::CFArrayGetTypeID() };
+            if let Some(ranges) = self.copy_typed(kAXSelectedTextRangesAttribute, array_type)? {
+                // SAFETY: copy_typed returned an owned CFArray; release it once.
+                let count = unsafe { core_foundation_sys::array::CFArrayGetCount(ranges.cast()) };
+                // SAFETY: The owned CFArray is no longer used.
+                unsafe { CFRelease(ranges) };
+                if count != 1 {
+                    return Ok(FieldState::default());
+                }
+            }
             Ok(FieldState {
                 text: self.string(kAXValueAttribute)?,
                 selection: self.range(kAXSelectedTextRangeAttribute)?,
@@ -496,6 +520,9 @@ pub(crate) fn modifiers_down() -> bool {
 
 /// Sends Cmd+V or Cmd+C. Fails without Accessibility trust, where macOS would drop it silently.
 pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
+    if secure_input_active() {
+        bail!("Secure input is active.");
+    }
     if !accessibility_trusted() {
         bail!("Duma needs Accessibility permission to paste");
     }
@@ -504,6 +531,24 @@ pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
         Shortcut::Copy => KEY_C,
     };
     post_key(key, FLAG_COMMAND, None)
+}
+
+/// Restrict selection shortcuts to the original process even if the
+/// frontmost app changes while the events are being queued.
+pub(crate) fn send_to_original(shortcut: Shortcut, pid: Option<i32>) -> Result<()> {
+    let pid = pid.context("missing original process")?;
+    if !accessibility_trusted()
+        || secure_input_active()
+        || frontmost_pid() != Some(pid)
+        || modifiers_down()
+    {
+        bail!("original process unavailable or protected");
+    }
+    let key = match shortcut {
+        Shortcut::Paste => KEY_V,
+        Shortcut::Copy => KEY_C,
+    };
+    post_key(key, FLAG_COMMAND, Some(pid))
 }
 
 /// Return an unpaired Right Option + Space or period to its original app.
@@ -553,7 +598,7 @@ fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
             // SAFETY: The live event may be posted to the hardware event tap.
             unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
         }
-        if index == 0 && target.is_none() {
+        if index == 0 && (target.is_none() || flags == FLAG_COMMAND) {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }
@@ -605,15 +650,14 @@ impl ClipboardSnapshot {
                     let mut entries = Vec::new();
                     for kind in &*item.types() {
                         let name = kind.to_string();
-                        // A file promise has no bytes to copy, so it is left out of the backup.
                         if name.contains("promise") {
-                            continue;
+                            bail!("clipboard contains a file promise");
                         }
                         if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
                             bail!("clipboard too large to back up ({total} bytes)");
                         }
                         let Some(data) = item.dataForType(&kind) else {
-                            continue;
+                            bail!("clipboard format unavailable");
                         };
                         if started.elapsed().as_millis() > 250
                             || data.len() > 64 * 1024 * 1024 - total
@@ -623,6 +667,9 @@ impl ClipboardSnapshot {
                         let bytes = data.to_vec();
                         total += bytes.len();
                         entries.push((name, bytes));
+                    }
+                    if entries.is_empty() {
+                        bail!("empty clipboard item");
                     }
                     items.push(entries);
                 }
@@ -639,6 +686,14 @@ impl ClipboardSnapshot {
         self.items.iter().map(Vec::len).sum()
     }
 
+    pub(crate) fn format_types(&self) -> std::collections::BTreeSet<&'static str> {
+        self.items
+            .iter()
+            .flatten()
+            .map(|(name, _)| format_type(name))
+            .collect()
+    }
+
     pub(crate) fn restore_if_current(&self, sequence: u64) -> Result<bool> {
         autoreleasepool(|_| {
             let board = pasteboard();
@@ -646,7 +701,10 @@ impl ClipboardSnapshot {
             if clipboard_sequence() != sequence {
                 return Ok(false);
             }
-            board.clearContents();
+            let cleared = board.clearContents();
+            if board.changeCount() != cleared {
+                return Ok(false);
+            }
             write_objects(&board, &objects)?;
             Ok(true)
         })
@@ -659,7 +717,7 @@ impl ClipboardSnapshot {
             for (kind, bytes) in entries {
                 let data = NSData::with_bytes(bytes);
                 if !item.setData_forType(&data, &NSString::from_str(kind)) {
-                    bail!("clipboard format {kind} could not be prepared for restore");
+                    bail!("clipboard format could not be prepared for restore");
                 }
             }
             objects.push(ProtocolObject::from_retained(item));
@@ -680,6 +738,36 @@ fn write_objects(
 
 pub(crate) fn clipboard_sequence() -> u64 {
     autoreleasepool(|_| u64::try_from(pasteboard().changeCount()).unwrap_or(0))
+}
+
+fn format_type(name: &str) -> &'static str {
+    match name {
+        "public.utf8-plain-text" | "public.utf16-plain-text" | "NSStringPboardType" => "text",
+        "public.html" => "html",
+        "public.rtf" | "com.apple.flat-rtfd" => "rich_text",
+        "public.png" | "public.tiff" | "public.jpeg" => "image",
+        "public.file-url" => "files",
+        "public.url" => "url",
+        _ => "other",
+    }
+}
+
+#[test]
+fn clipboard_trace_omits_custom_names() {
+    assert_eq!(format_type("private.example"), "other");
+    assert_eq!(format_type("public.html"), "html");
+}
+
+pub(crate) fn clipboard_types() -> std::collections::BTreeSet<&'static str> {
+    autoreleasepool(|_| {
+        let mut types = std::collections::BTreeSet::new();
+        if let Some(names) = pasteboard().types() {
+            for name in &*names {
+                types.insert(format_type(&name.to_string()));
+            }
+        }
+        types
+    })
 }
 
 pub(crate) fn clipboard_text() -> Option<String> {
@@ -717,7 +805,12 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
                 cleared.set(board.clearContents());
                 Ok(())
             },
-            || write_objects(&board, &array),
+            || {
+                if board.changeCount() != cleared.get() {
+                    bail!("clipboard changed before write");
+                }
+                write_objects(&board, &array)
+            },
             || {
                 if board.changeCount() != cleared.get() {
                     bail!("the clipboard changed after it was cleared");
@@ -725,6 +818,17 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
                 write_objects(&board, &rollback)
             },
         )?;
-        Ok(clipboard_sequence())
+        // Publishing can advance changeCount again. Verify our marked
+        // payload before using the published generation for restoration.
+        let ours = clipboard_sequence();
+        if board
+            .dataForType(&NSString::from_str(TRANSIENT_TYPES[0]))
+            .is_none()
+            || clipboard_text().as_deref() != Some(text)
+            || clipboard_sequence() != ours
+        {
+            bail!("Clipboard changed during write.");
+        }
+        Ok(ours)
     })
 }
