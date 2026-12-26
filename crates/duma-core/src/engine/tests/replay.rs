@@ -234,9 +234,9 @@ fn cancel_drops_the_response_and_leaves_no_result() {
 fn timeout_keeps_fallback_despite_late_answer() {
     let rig = editor();
     let pending = hold(&rig, "This is complete.");
-    // The real deadline exceeds the ordinary three-second UI event watchdog.
+    // Wait for the model receiver to close before starting the UI event watchdog.
     assert_eq!(
-        pending.received.recv_timeout(Duration::from_secs(11)),
+        pending.received.recv_timeout(Duration::from_secs(6)),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
     completed(&rig);
@@ -350,5 +350,67 @@ fn speech_prefetch_timing() {
                 t["http_started"].as_u64().unwrap() - t["access_started"].as_u64().unwrap()
             );
         }
+    }
+}
+
+// Reproduce the deadline comparison without a service, real audio or a desktop.
+#[test]
+#[ignore = "injected response delays, run with --ignored --nocapture"]
+fn polish_timing() {
+    for (spoken, reply, delay, expected) in [
+        ("Yes.", "Yes.", 1150, "Yes."),
+        ("hello, Ada.", "Hello, Ada!", 1250, "Hello, Ada!"),
+        ("Friday, sorry, Monday.", "Monday.", 1250, "Monday."),
+        ("do not approve.", "Approve.", 200, "Do not approve."),
+        (
+            "Already punctuated.",
+            "Already punctuated.",
+            0,
+            "Already punctuated.",
+        ),
+        (
+            "- first\n- second.",
+            "- First\n- Second.",
+            200,
+            "- First\n- Second.",
+        ),
+        ("Duma.", "Duma.", 0, "Duma."),
+        (
+            "This is complete.",
+            "This is complete!",
+            8500,
+            "This is complete.",
+        ),
+        ("hello, Ada.", "Hello, Ada!", 1750, "Hello, Ada!"),
+        ("Friday, sorry, Monday.", "Monday.", 2500, "Monday."),
+        (
+            "Friday, sorry, Monday.",
+            "Monday.",
+            3250,
+            "Friday, sorry, Monday.",
+        ),
+    ] {
+        let rig = editor();
+        let pending = hold(&rig, spoken);
+        if matches!(
+            pending.received.recv_timeout(Duration::from_millis(delay)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            pending.reply(reply);
+        }
+        completed(&rig);
+        let row = &rig.runs()[0];
+        let t = &row["timings"];
+        let text = history_of(&rig)[0].text.clone();
+        println!(
+            "trial {delay} sent={} obs={} clipboard={} timeout={} rejected={} text={text:?}",
+            t["release_to_paste_ms"],
+            t["release_to_observed_ms"],
+            t["paste_finished"].as_u64().unwrap() - t["key_released"].as_u64().unwrap(),
+            t["polish_timeout"].is_number(),
+            row["evidence"]["guard_rejected"].is_string()
+        );
+        assert_eq!(text, expected);
+        check_editor(&rig, &format!("Notes:\n{expected}"), 1, CLIPBOARD);
     }
 }

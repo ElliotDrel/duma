@@ -285,6 +285,7 @@ struct Auth {
 }
 #[derive(Deserialize)]
 struct User {
+    id: uuid::Uuid,
     email: String,
 }
 #[derive(Deserialize)]
@@ -313,9 +314,16 @@ struct Cache {
     secret: Option<Token>,
 }
 
+#[derive(serde::Serialize, Deserialize)]
+struct Stored {
+    owner: uuid::Uuid,
+    refresh: String,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Account {
-    pub signed_in: bool,
+    pub owner: Option<uuid::Uuid>,
+    pub revoked: bool,
     pub email: Option<String>,
 }
 
@@ -327,9 +335,25 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn new(refresh: Option<String>) -> Arc<Self> {
+        // Only the secure store may restore an offline identity. A legacy bare
+        // token must first be exchanged for an authenticated user ID.
+        let mut owner = None;
+        let refresh = refresh.and_then(|value| {
+            if value.starts_with('{') {
+                let saved: Stored = serde_json::from_str(&value).ok()?;
+                if saved.owner.is_nil() || saved.refresh.is_empty() {
+                    return None;
+                }
+                owner = Some(saved.owner);
+                Some(saved.refresh)
+            } else {
+                Some(value)
+            }
+        });
         Arc::new(Self {
             account: watch::Sender::new(Account {
-                signed_in: refresh.is_some(),
+                owner,
+                revoked: false,
                 email: None,
             }),
             realtime: Mutex::new(()),
@@ -344,10 +368,41 @@ impl Session {
         self.account.borrow().clone()
     }
 
+    /// Keep revocation serialized with a single synchronous local effect.
+    /// Never hold this across an await, engine request or another session lookup.
+    pub(crate) fn lease(
+        &self,
+        owner: Option<uuid::Uuid>,
+    ) -> anyhow::Result<watch::Ref<'_, Account>> {
+        let account = self.account.borrow();
+        anyhow::ensure!(!account.revoked && account.owner == owner, SIGN_IN);
+        Ok(account)
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Account> {
+        self.account.subscribe()
+    }
+
+    pub(crate) async fn revoked(&self) {
+        let mut account = self.subscribe();
+        let _ = account.wait_for(|a| a.revoked).await;
+    }
+
     fn clear(&self, backend: &impl Backend, cache: &mut Cache) -> Result<(), Error> {
         *cache = Cache::default();
-        self.account.send_replace(Account::default());
-        backend.save(None)
+        let mut result = Ok(());
+        self.account.send_if_modified(|account| {
+            if account.revoked {
+                return false;
+            }
+            *account = Account {
+                revoked: true,
+                ..Account::default()
+            };
+            result = backend.save(None);
+            true
+        });
+        result
     }
 
     fn install(
@@ -356,13 +411,40 @@ impl Session {
         cache: &mut Cache,
         response: Value,
     ) -> Result<String, Error> {
-        let auth: Auth = serde_json::from_value(response).map_err(|_| Error::Other)?;
-        backend.save(Some(&auth.refresh_token))?;
-        cache.refresh = Some(auth.refresh_token);
-        self.account.send_replace(Account {
-            signed_in: true,
-            email: Some(auth.user.email),
+        let Ok(auth) = serde_json::from_value::<Auth>(response) else {
+            self.clear(backend, cache)?;
+            return Err(Error::Unauthorized);
+        };
+        let owner = auth.user.id;
+        if owner.is_nil()
+            || auth.refresh_token.is_empty()
+            || auth.access_token.is_empty()
+            || self.account().owner.is_some_and(|current| current != owner)
+        {
+            self.clear(backend, cache)?;
+            return Err(Error::Unauthorized);
+        }
+        let saved = Stored {
+            owner,
+            refresh: auth.refresh_token,
+        };
+        let value = serde_json::to_string(&saved).map_err(|_| Error::Store)?;
+        // Serialize credential commits with local revocation, never network I/O.
+        let mut result = Err(Error::SignedOut);
+        self.account.send_if_modified(|account| {
+            if account.revoked {
+                return false;
+            }
+            result = backend.save(Some(&value));
+            if result.is_err() {
+                return false;
+            }
+            account.owner = Some(owner);
+            account.email = Some(auth.user.email);
+            true
         });
+        result?;
+        cache.refresh = Some(saved.refresh);
         cache.access = Some(Token {
             value: auth.access_token.clone(),
             expires_at: now() + auth.expires_in,
@@ -393,7 +475,12 @@ impl Session {
         }
         let token = cache.refresh.as_deref().ok_or(Error::SignedOut)?;
         let body = json!({"refresh_token":token});
-        match backend.send(REFRESH, None, Some(body)).await {
+        let response = tokio::select! {
+            biased;
+            () = self.revoked() => return Err(Error::SignedOut),
+            result = backend.send(REFRESH, None, Some(body)) => result,
+        };
+        match response {
             Ok(auth) => self.install(backend, cache, auth),
             Err(Error::Rejected(_) | Error::Unauthorized) => {
                 self.clear(backend, cache)?;
@@ -403,12 +490,21 @@ impl Session {
         }
     }
 
+    pub(crate) fn revoke(&self) {
+        self.account.send_replace(Account {
+            revoked: true,
+            ..Account::default()
+        });
+    }
+
     pub(crate) async fn sign_out(&self, backend: &impl Backend) -> Result<(), Error> {
-        let mut cache = self.cache.lock().await;
-        let access = self.access(backend, &mut cache).await;
-        self.clear(backend, &mut cache)?;
-        if let Ok(token) = access {
-            backend.send(LOGOUT, Some(&token), None).await?;
+        backend.save(None)?;
+        let cache = std::mem::take(&mut *self.cache.lock().await);
+        if let Some(token) = cache.access {
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let _ = backend.send(LOGOUT, Some(&token.value), None).await;
+            });
         }
         Ok(())
     }
@@ -438,6 +534,9 @@ impl Session {
                 Credential::Access => None,
             };
             let mut cache = session.cache.lock().await;
+            if session.account().revoked {
+                return Err(Error::SignedOut);
+            }
             if kind == Credential::Realtime
                 && let Some(token) = &cache.secret
                 && token.expires_at > now() + MARGIN
@@ -449,15 +548,20 @@ impl Session {
                 return Ok(access);
             }
             drop(cache);
-            let response = backend.send(TOKEN, Some(&access), None).await;
+            let response = tokio::select! {
+                biased;
+                () = session.revoked() => return Err(Error::SignedOut),
+                result = backend.send(TOKEN, Some(&access), None) => result,
+            };
             let mut cache = session.cache.lock().await;
             // Sign-out or a credential change during fetch invalidates this reply.
-            if cache
-                .access
-                .as_ref()
-                .is_none_or(|token| token.value != access)
+            if session.account().revoked
+                || cache
+                    .access
+                    .as_ref()
+                    .is_none_or(|token| token.value != access)
             {
-                return Err(Error::Unauthorized);
+                return Err(Error::SignedOut);
             }
             let response = response.inspect_err(|error| {
                 if *error == Error::Unauthorized {
@@ -490,7 +594,11 @@ impl Session {
     ) -> Result<Value, Error> {
         let access = self.credential(backend, Credential::Access).await?;
         on_access();
-        let result = backend.send(path, Some(&access), body).await;
+        let result = tokio::select! {
+            biased;
+            () = self.revoked() => return Err(Error::SignedOut),
+            result = backend.send(path, Some(&access), body) => result,
+        };
         if matches!(result, Err(Error::Unauthorized)) {
             let mut cache = self.cache.lock().await;
             if cache

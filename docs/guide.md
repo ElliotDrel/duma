@@ -23,6 +23,8 @@ On Mac, open Duma from Spotlight, the Dock or Applications. Choose **Settings** 
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 
+In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys immediately. It stays off until you choose **Set shortcut** or **Reset shortcuts to defaults**. Reset restores all shortcuts for your platform and build and keeps your other preferences. If Dictate or Spell Check is missing, use the banner above History or Settings to jump to its control. If Dictate or Spell Check fails to register, choose **Fix** to see the reason and try another combination. Other shortcut errors appear beside the binding. During a run you can choose **Cancel current action** in Duma even if you cleared Cancel.
+
 Start another dictation as soon as you release. Dictations paste in order. You can also press **⌘⌥U** while holding **Fn** or speaking hands-free. Spell check can paste before you stop speaking. Each result goes to the current cursor or selection, even if you switch apps. Keep the selection highlighted to replace it. Both paste shortcuts leave the text on your clipboard. Normal dictation and spell check restore your previous clipboard.
 
 If cleanup appears to change your meaning, Duma uses the transcript with basic capitalization or leaves a spell-check selection untouched. It checks for changes such as a missing “not,” a different amount or a new commitment. These checks can miss changes or reject a useful edit. Review important messages before sending.
@@ -33,7 +35,7 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
-Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## History and recovery
 
@@ -45,13 +47,17 @@ Click a result to copy it. In **Side by side**, click either version to copy tha
 
 **Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** transcribes and cleans up a saved recording again. On a completed dictation, **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry. Both can link to the original recording if available. Only **Retry from audio** sends it for transcription. Copy the new result when ready. Duma never pastes a retry into the current window.
 
-Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than eight seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. On a changed fallback, **Use transcript** and **Use prepared text** switch between the saved versions. A late answer never triggers a second paste.
+Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. On a changed fallback, **Use transcript** and **Use prepared text** switch between the saved versions. A late answer never triggers a second paste.
 
 On a changed AI-polished dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 
-History and recordings stay on the computer when you sign out, and anyone who signs in to Duma under the same computer account can see them ([#62](https://github.com/ElliotDrel/duma/issues/62)). For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
+Signing out stops pending actions and hides your History, recordings, saved feedback and attachments in Duma. Sign back in with the same account on this computer to recover them. Your microphone, shortcuts, recording preference and excluded apps stay with the device. Duma removes the local credential first. It also requests server logout when it has an access token. Closing Duma or losing the connection may leave that server session active. Anyone with access to your computer account can still read local files directly.
+
+Duma keeps older records without a verified owner separate. They stay on disk and do not appear in your account. Math solved while signed out also stays separate.
+
+For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
 
 If automatic insertion fails outside a password field, look for **Not pasted** in History. Duma blocks insertion into known password fields and omits the prepared text from that History entry. For a **Not pasted** result, click the text to copy it, or focus the right field and press **⌃⌘V** to retry the latest result. Duma never retries a paste on its own.
 
@@ -90,11 +96,11 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
 
-**Hold releases until [#53](https://github.com/ElliotDrel/duma/issues/53) enforces approval.** The current workflow can publish automatically on a matching tag. Elliot’s explicit approval of the exact release commit is a manual requirement. Never push a release tag, deploy or publish without that approval.
+**Production remains on hold.** Complete the [release setup and disposable rehearsal](releasing.md) with separate authorization before rollout. Public launch is a separate decision.
 
-To prepare an update, choose a higher version than the installed build. Bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](../.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
+Use `scripts/release patch` to prepare a version PR. Merging, editing the version or pushing a tag cannot trigger [Release](../.github/workflows/release.yml). Dispatch a fresh run for the full reviewed SHA at the tip of `main`. Mac and Windows must both pass CI and produce signed updater packages. The Windows installer itself lacks Windows code signing.
 
-Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Initial installer trust and macOS permission continuity require separate OS signing setup. Verify microphone and Accessibility access after an actual Mac upgrade.
+Elliot’s production approval covers the tag, draft, backend deployment and publication together for that exact commit. Signing approval cannot authorize production. A changed commit needs fresh approval. Follow the [recovery steps](releasing.md#rehearsal-and-recovery) after a failure. Never move a tag or reuse a draft.
 
 ## License
 

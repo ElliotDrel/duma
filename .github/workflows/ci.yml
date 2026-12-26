@@ -29,8 +29,8 @@ jobs:
   functions:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: denoland/setup-deno@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
         with:
           deno-version: v2.x
       - run: scripts/check functions
@@ -38,7 +38,7 @@ jobs:
   check-mac:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/setup
       - run: scripts/check app rust
         timeout-minutes: 45
@@ -51,7 +51,7 @@ jobs:
     # Advisory during Mac development. Reusable release CI must pass on both platforms.
     continue-on-error: ${{ !inputs.release }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/setup
       - run: scripts/check app rust
         timeout-minutes: 45
@@ -64,7 +64,7 @@ jobs:
     needs: [check-mac, functions]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/setup
       - run: pnpm install --frozen-lockfile
         working-directory: app
@@ -89,7 +89,7 @@ jobs:
           test "$(readlink "$volume/Applications")" = /Applications
           bash ../.github/verify-mac.sh "$volume/Duma.app"
           "$volume/Duma.app/Contents/MacOS/duma" --startup-smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Duma-mac-${{ github.sha }}
           path: ${{ runner.temp }}/Duma.dmg
