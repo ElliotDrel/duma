@@ -254,7 +254,7 @@ impl<P: Ports> Job<P> {
                 );
                 UiEvent::message(
                     Level::Warning,
-                    "Could not verify the field. Reselect the text and try again.",
+                    "Could not verify the field. Try again after the other check finishes.",
                 )
             }
         }

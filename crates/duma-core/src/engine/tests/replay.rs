@@ -646,14 +646,14 @@ fn ambiguous_field_has_an_actionable_warning_in_either_completion_order() {
             let seen = rig.until(secondary_result);
             assert!(matches!(seen.last(), Some(UiEvent::Secondary {
                 level: Level::Warning, label, run_id: None, ..
-            }) if label.contains("Reselect")));
+            }) if label.contains("Try again after the other check finishes")));
             first.reply("Hello world.");
             completed(&rig);
         }
         let warning = rig.ui.recv_timeout(Duration::from_secs(6)).unwrap();
         assert!(
             matches!(&warning,UiEvent::Message {level:Level::Warning,text}
-            if text.contains("Reselect") && text.contains("try again")),
+            if text.contains("Try again after the other check finishes")),
             "{warning:?}"
         );
         assert_eq!(rig.fake.world().model_started, 1);
@@ -747,35 +747,51 @@ fn polish_timing() {
 fn overlapping_formatting_answers_only_authorize_their_own_selection() {
     let rig = editor();
     rig.fake.world().change = TargetChange::NeedsPlain;
-    let request = |input: &str, answer: &str| {
-        rig.fake.world().selection = input.into();
-        rig.fake.world().answer = answer.into();
-        rig.press(Action::SpellCheck);
-        let UiEvent::Formatting { run_id, open: true } = rig.finish() else {
-            panic!("missing formatting choice");
-        };
-        run_id
+    hold_action(&rig, Action::SpellCheck, "helo world").reply("Hello world.");
+    let UiEvent::Formatting {
+        run_id: first,
+        open: true,
+    } = rig.finish()
+    else {
+        panic!("missing first formatting choice");
     };
-    let first = request("helo world", "Hello world.");
+
+    // The next check can finish polish and reject a duplicate while the
+    // first prompt is open. Its own prompt (and timer) must still wait.
+    hold_action(&rig, Action::SpellCheck, "helo there").reply("Hello there.");
     rig.press(Action::SpellCheck);
-    rig.until(|e| secondary(e) == Some("Spell check already requested"));
-    let second = request("helo there", "Hello there.");
-    assert_ne!(first, second);
-    // The first selection is stale, even though its prompt is still open.
+    assert_eq!(
+        secondary(&rig.next()),
+        Some("Spell check already requested")
+    );
+    assert_eq!(rig.fake.world().model_started, 2);
+
+    // Editing the selection invalidates the first approval. Delivery and
+    // opening the next prompt can race, but both follow the first close.
     answer_formatting(first, FormattingChoice::Plain);
     assert!(matches!(rig.next(),UiEvent::Formatting{run_id,open:false} if run_id==first));
-    assert!(matches!(
-        rig.next(),
+    let events = [rig.next(), rig.next()];
+    assert!(events.iter().any(|event| matches!(
+        event,
         UiEvent::Secondary {
             level: Level::Error,
             ..
         }
-    ));
-    assert!(rig.fake.world().pastes.is_empty());
+    )));
+    let second = events
+        .iter()
+        .find_map(|event| match event {
+            UiEvent::Formatting { run_id, open: true } => Some(*run_id),
+            _ => None,
+        })
+        .expect("missing second formatting choice");
+    assert_ne!(first, second);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    // A stale click must not answer the currently visible prompt.
+    answer_formatting(first, FormattingChoice::Cancel);
     answer_formatting(second, FormattingChoice::Plain);
     assert!(matches!(rig.next(),UiEvent::Formatting{run_id,open:false} if run_id==second));
     assert!(matches!(rig.finish(),UiEvent::Done {run_id:Some(id),..} if id==second));
-    assert_eq!(rig.fake.world().model_started, 2);
     assert_eq!(rig.runs().len(), 2);
     check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
 }
