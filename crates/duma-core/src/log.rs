@@ -18,6 +18,8 @@ pub const SCHEMA_VERSION: u32 = 4;
 enum WriteRequest {
     Line(PathBuf, Value, Vec<PathBuf>),
     Flush(Sender<()>),
+    #[cfg(test)]
+    Pause(mpsc::Receiver<()>),
     Reserve(PathBuf, tokio::sync::oneshot::Sender<std::io::Result<()>>),
 }
 
@@ -76,6 +78,10 @@ impl EventLog {
                                 let _ = std::fs::remove_file(path);
                             }
                         }
+                        #[cfg(test)]
+                        WriteRequest::Pause(resume) => {
+                            let _ = resume.recv();
+                        }
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -114,6 +120,13 @@ impl EventLog {
             tx: self.tx.clone(),
             dir,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause(&self) -> Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(WriteRequest::Pause(rx)).unwrap();
+        tx
     }
 
     /// The worker acknowledges after all earlier write attempts, including failed ones.

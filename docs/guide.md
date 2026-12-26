@@ -6,7 +6,7 @@ Open-source voice typing for Mac and Windows. Hold a key, speak, release: polish
 
 Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. It saves recordings on this computer by default, including cancelled dictations. Turn off **Keep the audio of every dictation** under **Settings → Preferences** to stop. Duma’s backend receives the transcript or spell-check selection and calls OpenAI. Both send the app name. Dictation can also send the window title and text before the cursor when available. Duma omits both for excluded apps and known secure fields. The backend saves each request and result, and OpenAI stores the response. See [text storage](../supabase/README.md#text-storage).
 
-**Paste last** recovers the latest result. Duma checks local History to block cancelled and interrupted dictations. Another computer can still receive a server result before it learns about a cancellation. Offline it uses the last result in memory. See the [architecture](architecture.md) for failure cases.
+**Paste last** recovers the latest result. Duma checks local History to block cancelled and interrupted dictations. Another computer can still receive a server result before it learns about a cancellation. Offline it can recover eligible local results and your saved choices after restart. See the [architecture](architecture.md) for failure cases.
 
 ## Install
 
@@ -49,7 +49,7 @@ Settings save automatically. If Duma cannot read your settings, writing pauses. 
 
 Use **Show more** to expand a long entry. Click the clock for timing details when available. Saved recordings have a play button.
 
-Click a result to copy it. In **Side by side**, click either version to copy that version. The copy button copies the full final text unless you chose **Original** or removed AI polish. Failed entries can show captured input without copy controls.
+Click a result to copy it. In **Side by side**, click either version to copy that version. The copy button copies the displayed version, including any preview. In Side by side it copies the result on the right. Failed entries can show captured input without copy controls.
 
 With **Keep the audio of every dictation** enabled, Duma saves original recordings indefinitely on this computer, including failed and cancelled attempts when the microphone captured audio. An attempt that captured no samples has no recording. Turning it off stops future saves. At key-down, Duma checks the focused app and field. It skips saving if the app is excluded, the field is a known password field or macOS Secure Keyboard Entry is active. Switching apps or fields while speaking does not change that decision. Stop dictation before switching to a private app or field. If the check is still pending when recording stops, Duma keeps the audio in memory for up to five more seconds. If the check never returns, Duma discards the audio and reports a save failure. Recordings never sync. Live transcription and **Retry from audio** send audio to the transcription service. At 24 kHz mono, an hour takes about 173 MB. Watch free disk space.
 
@@ -57,9 +57,11 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 **Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** transcribes and cleans up a saved recording again. When a usable transcript is available, **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry. Both can link to the original recording if available. Only **Retry from audio** sends it for transcription. Copy the new result when ready. Duma never pastes a retry into the current window.
 
-Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. On a changed fallback, **Use transcript** and **Use prepared text** switch between the saved versions. A late answer never triggers a second paste.
+Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. A late answer never triggers a second paste.
 
-On a changed AI-polished dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
+Open **Versions** on a result to preview changes. Turn AI polish, local cleanup, spelling, cursor spacing or Math on or off when available. Removing Math restores the equation. If an answer needs a change you removed, Duma shows which other step is affected before saving. Earlier records may only have their original and prepared text.
+
+**Use this version** saves the choice on this computer for History and Paste last. Copying or closing the preview leaves the choice alone. A retry stays separate until you choose it for its source. The original delivery, feedback and document stay unchanged. This takes no model call. Paste last raw dictation always uses the original transcript and skips spelling corrections.
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 

@@ -1,77 +1,19 @@
 //! Local dictation and spell check history with feedback stored separately by run ID.
 
-use std::{collections::HashSet, fs, io, io::Write, path::PathBuf};
+use std::{collections::HashMap, fs, io, io::Write, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::backend::Latest;
 use crate::paths::Paths;
 
 const LIMIT: usize = 100;
 
-// Only store exceptions. Both versions of the text already live in the run log.
-fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
-    let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY)")?;
-    Ok(db)
-}
-
-pub(crate) fn prefers_raw(paths: &Paths, id: Uuid) -> io::Result<bool> {
-    if !paths.root.join("history.sqlite3").try_exists()? {
-        return Ok(false);
-    }
-    preferences(paths)
-        .and_then(|db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM raw_dictations WHERE id = ?1)",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-        })
-        .map_err(io::Error::other)
-}
-
-fn raw_ids(paths: &Paths) -> io::Result<HashSet<String>> {
-    if !paths.root.join("history.sqlite3").try_exists()? {
-        return Ok(HashSet::new());
-    }
-    let db = preferences(paths).map_err(io::Error::other)?;
-    db.prepare("SELECT id FROM raw_dictations")
-        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
-        .map_err(io::Error::other)
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Version {
-    Raw,
-    Polished,
-}
-
-pub fn set_version(paths: &Paths, id: Uuid, version: Version) -> io::Result<()> {
-    if !find(paths, id)?.is_some_and(|item| {
-        item.action == "dictate"
-            && item.failure.is_none()
-            && item
-                .original
-                .as_ref()
-                .is_some_and(|s| !s.trim().is_empty() && s != &item.text)
-    }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "No alternate transcript available",
-        ));
-    }
-    let statement = match version {
-        Version::Raw => "INSERT OR IGNORE INTO raw_dictations (id) VALUES (?1)",
-        Version::Polished => "DELETE FROM raw_dictations WHERE id = ?1",
-    };
-    preferences(paths)
-        .and_then(|db| db.execute(statement, [id.to_string()]))
-        .map_err(io::Error::other)?;
-    Ok(())
-}
+mod versions;
+pub(crate) use versions::preferred;
+pub use versions::{Version, set_version};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
@@ -172,6 +114,27 @@ pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PasteSource {
+    Local,
+    ServerAfterTimeout,
+}
+
+fn paste_source(outcome: &str, stage: &Value, evidence: &Value) -> PasteSource {
+    // A model request may finish after a client timeout. Never resurrect
+    // failed delivery (including secure fields) or an unselected retry.
+    if outcome == "failed"
+        && evidence["source_run_id"].is_null()
+        && matches!(stage.as_str(), Some("polish" | "spell_check"))
+        && evidence["target"]["secure"] != true
+        && evidence["target_at_paste"]["secure"] != true
+    {
+        PasteSource::ServerAfterTimeout
+    } else {
+        PasteSource::Local
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct HistoryItem {
     pub id: Uuid,
@@ -181,6 +144,14 @@ pub struct HistoryItem {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub math_ranges: Vec<(usize, usize)>,
     pub raw: bool,
+    pub can_choose_retry: bool,
+    #[serde(skip)]
+    paste_source: PasteSource,
+    pub source_run_id: Option<Uuid>,
+    pub(crate) root: Uuid,
+    pub stages: Vec<String>,
+    pub variants: Vec<Option<String>>,
+    pub selected: Option<usize>,
     pub polish: Option<&'static str>,
     pub text: String,
     pub outcome: String,
@@ -254,6 +225,23 @@ fn timings(row: &Value) -> Vec<(&'static str, u64)> {
     .collect()
 }
 
+fn failure_message(action: &str, outcome: &str, result: &Value) -> Option<String> {
+    (outcome == "failed").then(|| {
+        let error = result["error"].as_str().unwrap_or_default();
+        match result["stage"].as_str() {
+            Some("microphone") => crate::engine::microphone_message(error).to_owned(),
+            Some("delivery") => "Duma couldn’t insert the text.".into(),
+            _ if error.is_empty() && action == "spell_check" => "Spell check failed.".into(),
+            _ if error.is_empty() => "Transcription failed.".into(),
+            _ => error.to_owned(),
+        }
+    })
+}
+
+fn linked_run(evidence: &Value, key: &str) -> Option<Uuid> {
+    Uuid::parse_str(evidence[key].as_str()?).ok()
+}
+
 // Keep old entries with no evidence unlabeled.
 fn polish_label(row: &Value) -> Option<&'static str> {
     let evidence = &row["evidence"];
@@ -268,6 +256,24 @@ fn polish_label(row: &Value) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn recording_info(paths: &Paths, row: &Value, id: Uuid) -> (Uuid, bool) {
+    let run = &row["run"];
+    // Each attempt has a separate run ID, but all retries share one WAV.
+    let reused = linked_run(&run["audio"], "reused");
+    let recording_id = reused.unwrap_or(id);
+    // Never use a path supplied by a log entry or the webview.
+    let has_audio = run["action"] == "dictate"
+        && (run["audio"]["saved"].is_string()
+            || reused.is_some()
+            || row["evidence"]["partial_audio_ms"].is_number())
+        && paths
+            .audio()
+            .join(format!("{recording_id}.wav"))
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file());
+    (recording_id, has_audio)
 }
 
 fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
@@ -321,32 +327,26 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         return None;
     };
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
-    let failure = (outcome == "failed").then(|| {
-        let error = result["error"].as_str().unwrap_or_default();
-        match result["stage"].as_str() {
-            Some("microphone") => crate::engine::microphone_message(error).to_owned(),
-            Some("delivery") => "Duma couldn’t insert the text.".into(),
-            _ if error.is_empty() && action == "spell_check" => "Spell check failed.".into(),
-            _ if error.is_empty() => "Transcription failed.".into(),
-            _ => error.to_owned(),
-        }
-    });
-    // Each attempt has a separate run ID, but all retries share one WAV.
-    let reused = run["audio"]["reused"]
-        .as_str()
-        .and_then(|s| Uuid::parse_str(s).ok());
-    let recording_id = reused.unwrap_or(id);
-    // Never use a path supplied by a log entry or the webview.
-    let has_audio = action == "dictate"
-        && (run["audio"]["saved"].is_string()
-            || reused.is_some()
-            || evidence["partial_audio_ms"].is_number())
-        && paths
-            .audio()
-            .join(format!("{recording_id}.wav"))
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file());
+    let failure = failure_message(action, outcome, result);
+    let (recording_id, has_audio) = recording_info(paths, &row, id);
+    let source_run_id = linked_run(evidence, "source_run_id");
+    let root = linked_run(evidence, "root_run_id")
+        .or(source_run_id)
+        .unwrap_or(id);
+    let (stages, variants) = versions::variants(
+        original,
+        text,
+        &evidence["steps"],
+        evidence["raw_math"].as_str(),
+    );
     Some(HistoryItem {
+        can_choose_retry: evidence["can_choose_retry"] == true,
+        paste_source: paste_source(outcome, &result["stage"], evidence),
+        source_run_id,
+        root,
+        stages,
+        variants,
+        selected: None,
         id,
         started_at: row["started_at"].as_str()?.to_owned(),
         action: action.to_owned(),
@@ -379,14 +379,53 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
 }
 
 pub(crate) fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
-    Ok(read(paths, 1, Some(id))?.pop())
+    Ok(read(paths, 1, Some(id), |_| true)?.pop())
+}
+
+pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
+    Ok(find(paths, id)?.filter(|item| item.paste_source == PasteSource::Local))
+}
+
+/// Only a previously eligible, in-memory result can survive a log read failure.
+/// Never substitute the cached final text for a version the writer selected.
+pub(crate) fn cached_paste(
+    paths: &Paths,
+    id: Uuid,
+    latest: Latest,
+) -> io::Result<Option<HistoryItem>> {
+    match local_paste(paths, id) {
+        Err(_)
+            if latest == Latest::Dictation
+                || !versions::choices(paths)?.contains_key(&id.to_string()) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
-    read(paths, limit.max(1), None)
+    // Hide cancelled selections but retain the record for exact Paste last checks.
+    read(paths, limit.max(1), None, |item| {
+        item.action == "dictate" || item.outcome != "cancelled"
+    })
 }
 
-fn read(paths: &Paths, limit: usize, wanted: Option<Uuid>) -> io::Result<Vec<HistoryItem>> {
+pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
+    Ok(read(paths, 1, None, |item| {
+        item.eligible()
+            && (latest != Latest::Dictation
+                || (item.action == "dictate" && item.original.is_some()))
+    })?
+    .pop())
+}
+
+fn read(
+    paths: &Paths,
+    limit: usize,
+    wanted: Option<Uuid>,
+    include: impl Fn(&HistoryItem) -> bool,
+) -> io::Result<Vec<HistoryItem>> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(paths.logs())? {
         let entry = entry?;
@@ -399,17 +438,23 @@ fn read(paths: &Paths, limit: usize, wanted: Option<Uuid>) -> io::Result<Vec<His
         }
     }
     logs.sort_unstable();
-    let raw = raw_ids(paths)?;
+    let choices = versions::choices(paths)?;
+    let needle = wanted.map(|id| id.to_string());
     let mut history = Vec::new();
     for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
-            if let Some(mut item) = history_item(paths, line)
-                // Cancelled selections are private, but lookup by run ID must
-                // still block a late cloud result from becoming Paste last.
-                && wanted.map_or(item.action == "dictate" || item.outcome != "cancelled", |id| id == item.id)
+            if needle
+                .as_ref()
+                .is_some_and(|id| !std::str::from_utf8(line).is_ok_and(|s| s.contains(id)))
             {
-                item.raw = item.action == "dictate" && raw.contains(&item.id.to_string());
+                continue;
+            }
+            if let Some(mut item) = history_item(paths, line)
+                && wanted.is_none_or(|id| id == item.id)
+                && include(&item)
+            {
+                item.select(&choices);
                 history.push(item);
                 if history.len() == limit {
                     return Ok(history);
