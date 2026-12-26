@@ -4409,6 +4409,25 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
 }
 
 #[test]
+fn signed_out_math_can_be_reselected_after_a_blocked_replacement() {
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.keychain = None;
+        w.selection = "3*4=".into();
+        w.change = TargetChange::Range;
+    });
+    rig.press(Action::SolveMath);
+    assert!(matches!(rig.finish(), UiEvent::Message { text, .. }
+        if text.contains("Reselect") && !text.contains("Paste last")));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+
+    rig.fake.world().change = TargetChange::None;
+    rig.press(Action::SolveMath);
+    rig.assert_pasted(&rig.finish(), "3 * 4=12");
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    rig.engine.flush_log();
+}
+
+#[test]
 fn replacements_require_same_field_range_and_access() {
     for action in [Action::SpellCheck, Action::SolveMath] {
         for (change, reason) in [
@@ -4429,7 +4448,14 @@ fn replacements_require_same_field_range_and_access() {
                 w.change = change;
             }
             rig.press(action);
-            assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+            let UiEvent::Message { text, .. } = rig.finish() else {
+                panic!("expected a blocked replacement");
+            };
+            if change == TargetChange::Secure {
+                assert_eq!(text, "Duma won’t paste into a password field.");
+            } else {
+                assert!(text.contains("Paste last"));
+            }
             assert_eq!(rig.fake.world().pastes.len(), 0);
             let run = &rig.runs()[0];
             assert_eq!(run["evidence"]["target_check"], reason);
