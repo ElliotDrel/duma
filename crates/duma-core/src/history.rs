@@ -4,6 +4,7 @@ use std::{collections::HashMap, fs, io, io::Write, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::backend::Latest;
@@ -540,10 +541,46 @@ pub(crate) fn cached_paste(
 }
 
 pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
-    // Hide cancelled selections but retain the record for exact Paste last checks.
+    // Count only displayable rows. Exact lookups still need the original record.
     read(paths, limit.max(1), None, |item| {
-        item.action == "dictate" || item.outcome != "cancelled"
+        (item.action == "dictate" || item.outcome != "cancelled")
+            && OffsetDateTime::parse(&item.started_at, &Rfc3339).is_ok()
     })
+}
+
+/// Sync can move an open row beyond the page since the webview last read it.
+/// Check exact IDs in this profile without loading ratings or version preferences.
+pub(crate) fn missing_selections(paths: &Paths, ids: Vec<Uuid>) -> io::Result<Vec<Uuid>> {
+    let mut wanted: std::collections::HashSet<_> = ids.into_iter().collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = read_local(paths, wanted.len(), None, &|item| wanted.contains(&item.id))?;
+    for row in &rows {
+        wanted.remove(&row.id);
+    }
+    if !wanted.is_empty() {
+        sync::remote(paths, None, |line| {
+            if let Some(item) = history_item(paths, line, Origin::Synced)
+                && wanted.remove(&item.id)
+                && !crate::engine::unresolved(paths, item.id)
+            {
+                rows.push(item);
+            }
+            !wanted.is_empty()
+        })
+        .map_err(io::Error::other)?;
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|item| {
+            item.action == "spell_check"
+                && item.outcome != "cancelled"
+                && !item.excluded_from_sync()
+                && item.original.is_none()
+        })
+        .map(|item| item.id)
+        .collect())
 }
 
 /// A late provider answer needs evidence from this device, not a replicated failure.
@@ -714,7 +751,7 @@ fn protect_draft(item: &HistoryItem, version: Option<usize>) -> io::Result<()> {
 // History preference, which another window or device can change mid-note.
 fn rated_version(item: &HistoryItem, preview: Option<usize>) -> io::Result<Option<usize>> {
     let mask = preview.or_else(|| item.variants.len().checked_sub(1));
-    if mask.is_some_and(|i| item.variant(i).is_none()) {
+    if mask.is_some_and(|i| item.variant(i).is_none_or(|text| text.trim().is_empty())) {
         return Err(io::Error::other("Rated version unavailable"));
     }
     Ok(mask)
@@ -757,7 +794,7 @@ pub fn submit_feedback(
     };
     // One revision per run. A stale editor or a different preview must not
     // silently erase an existing correction, even when it has only files.
-    if let Some(previous) = &committed
+    if let Some(previous) = committed.as_ref().or(legacy)
         && (!previous.note.is_empty() || !previous.attachments.is_empty())
         && (previous.version != version || matches!(purpose, Submission::Note))
         && Some(previous) != expected
@@ -1074,6 +1111,71 @@ mod tests {
         assert_eq!(item.text, "");
         assert_eq!(item.failure.as_deref(), Some("Spell check timed out."));
         assert!(!item.has_audio);
+    }
+
+    #[test]
+    fn lookup_includes_synced_spell_checks_but_respects_local_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let synced = Uuid::now_v7();
+        let excluded = Uuid::now_v7();
+        let mut rows = vec![];
+        for id in [synced, excluded] {
+            let mut row = run(id, "The package.");
+            row["run"]["action"] = json!("spell_check");
+            row["run"]["audio"] = Value::Null;
+            rows.push(json!({"kind":"run","id":id,"revision":id,"seq":1,"data":row}));
+            if id == excluded {
+                row["evidence"]["excluded"] = json!(true);
+                crate::log::append(&paths.logs().join("duma-2026-12-12.jsonl"), &row).unwrap();
+            }
+        }
+        sync::cache_latest(&paths, rows).unwrap();
+        assert_eq!(
+            missing_selections(&paths, vec![synced, excluded]).unwrap(),
+            [synced]
+        );
+    }
+
+    #[test]
+    fn invalid_dates_do_not_take_a_page_slot_or_signal_an_older_page() {
+        for synced in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths {
+                root: dir.path().into(),
+            };
+            paths.ensure().unwrap();
+            let add = |id: Uuid, date: &str| {
+                let row = json!({"event":"run_completed","run_id":id,"started_at":date,
+                    "run":{"action":"dictate","outcome":{"status":"completed","output_text":"Result."}},
+                    "evidence":{"transcript":{"text":"result"}}});
+                if synced {
+                    sync::cache_latest(
+                        &paths,
+                        vec![json!({
+                            "kind":"run","id":id,"revision":id,"seq":1,"data":row
+                        })],
+                    )
+                    .unwrap();
+                } else {
+                    crate::log::append(&paths.logs().join("duma-2026-12-12.jsonl"), &row).unwrap();
+                }
+            };
+            let bad = Uuid::now_v7();
+            add(bad, "");
+            let first = Uuid::now_v7();
+            add(first, "2026-12-12T12:30:00-05:00");
+            assert_eq!(list(&paths, 2).unwrap().len(), 1);
+            assert_eq!(require_run(&paths, bad).unwrap().id, bad);
+            add(Uuid::now_v7(), "not a date");
+            let last = Uuid::now_v7();
+            add(last, "2026-12-12T17:31:00.125Z");
+            let rows = list(&paths, 2).unwrap();
+            assert_eq!([rows[0].id, rows[1].id], [last, first]);
+        }
     }
 
     #[test]

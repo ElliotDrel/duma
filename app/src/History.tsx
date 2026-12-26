@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
-import { historyPage } from "./historyPage";
+import { hasTimestamp, historyPage, missingSelections } from "./historyPage";
 import { Feedback } from "./Feedback";
 import { isListening, reviewFeedback, reviewTarget, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
@@ -89,6 +89,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
   const otherVersion = conflict ?? (!rated && item.feedback ? item.feedback.version ?? prepared : undefined);
   function viewVersion(mask: number) {
     const target = reviewTarget(item, mask);
+    setSaveFailed(false);
     setPreview(target.preview);
     setView(target.view);
   }
@@ -162,7 +163,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
       <strong>{math ? "Solve math" : spell ? "Spell check" : "Dictation"}</strong>
       <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
       <span>{item.app}</span>
-      {item.has_audio && (recover || open || active) && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
+      {item.has_audio && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
         aria-pressed={active} onClick={() => play(item.id)}>
         <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
       </button>}
@@ -212,7 +213,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
           onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
           Source result
         </button>}
-        {otherVersion !== undefined && item.variants[otherVersion] != null &&
+        {otherVersion !== undefined && item.variants[otherVersion]?.trim() &&
           <button className="versions-toggle" disabled={saving || editing} onClick={() => viewVersion(otherVersion)}>
             {conflict !== undefined ? "View draft version" : "View rated version"}
           </button>}
@@ -234,7 +235,8 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      {conflict !== undefined && reviewing === undefined ? <small>Finish the draft on its version first.</small> :
+      {version === null ? <small>Feedback unavailable for this version.</small> :
+        conflict !== undefined && reviewing === undefined ? <small>Finish the draft on its version first.</small> :
         <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft} shortcut={shortcut}
           onViewDraft={viewVersion} onEditing={open => {
             setReviewing(open ? chosen : undefined);
@@ -255,6 +257,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
                 // Reset dependent later changes only if the exact combination is unavailable.
                 let mask = next;
                 while (mask && item.variants[mask] == null) mask ^= 1 << (31 - Math.clz32(mask));
+                setSaveFailed(false);
                 setPreview(mask);
                 setView("final");
               }} />
@@ -300,8 +303,9 @@ export function History({ shortcut, warning, openSettings }: {
   const [pinned] = useState(() => new Set<string>());
   const [hasOlder, setHasOlder] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [earlier, setEarlier] = useState<Record<string, string> | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [earlier, setEarlier] = useState<Record<string, string>>({});
+  const [inputStatus, setInputStatus] = useState<"loading" | "failed" | "ready">("ready");
+  const [inputRetry, retryInputs] = useState(0);
   const [copied, setCopied] = useState("");
   const [retrying, setRetrying] = useState<Retrying>();
   const [retryError, setRetryError] = useState<{ id: string; text: string }>();
@@ -309,19 +313,25 @@ export function History({ shortcut, warning, openSettings }: {
   const [error, setError] = useState("");
   const copyTimer = useRef<number>(undefined);
   const player = useRef<HTMLAudioElement | null>(null);
-  const needsInputs = items?.some(item => item.action === "spell_check" && item.original == null);
-  const loadInputs = useCallback(async () => {
-    setOffline(false);
-    try {
-      setEarlier(await api.spellInputs());
-    } catch {
-      setOffline(true);
-    }
-  }, []);
-
+  const missing = useMemo(() => missingSelections(items), [items]);
   useEffect(() => {
-    if (needsInputs) void loadInputs();
-  }, [needsInputs, loadInputs]);
+    if (!missing) return;
+    const ids = missing.split(",").filter(id => !Object.hasOwn(earlier, id));
+    if (!ids.length) {
+      setInputStatus("ready");
+      return;
+    }
+    let active = true;
+    setInputStatus("loading");
+    void api.spellInputs(ids).then(inputs => {
+      if (!active) return;
+      setEarlier(previous => ({ ...previous, ...inputs }));
+      setInputStatus("ready");
+    }, () => {
+      if (active) setInputStatus("failed");
+    });
+    return () => { active = false; };
+  }, [missing, inputRetry]);
 
   const loadId = useRef(0);
   const load = useCallback(async (updatedId?: string) => {
@@ -331,14 +341,15 @@ export function History({ shortcut, warning, openSettings }: {
       const rows = await api.recent(count + 1);
       // Refresh an edited row beyond this page when possible. If unavailable,
       // historyPage keeps the pinned copy alongside the new results.
-      if (updatedId && rows.length > count && !rows.some(row => row.id === updatedId)) {
-        const updated = await api.feedbackResult(updatedId).catch(() => null);
-        if (updated?.id === updatedId) rows.push(updated);
+      let updated: HistoryItem | undefined;
+      if (updatedId && rows.length > count && !rows.some(row => row.id === updatedId && hasTimestamp(row))) {
+        const result = await api.feedbackResult(updatedId).catch(() => null);
+        if (result?.id === updatedId) updated = result;
       }
       if (request !== loadId.current || count !== limit.current) return;
       setHasOlder(rows.length > count);
       const keep = new Set(pinned);
-      setItems(previous => historyPage(rows, count, previous, keep));
+      setItems(previous => historyPage(rows, count, previous, keep, updated));
       setFailed(false);
     } catch {
       if (request === loadId.current) setFailed(true);
@@ -437,7 +448,7 @@ export function History({ shortcut, warning, openSettings }: {
         : !!items?.length && shortcut && <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
     </header>
     {failed && <div role="alert" className="row error">Couldn’t load recent history. <button onClick={() => void load()}>Retry</button></div>}
-    {offline && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={loadInputs}>Retry</button></div>}
+    {missing && inputStatus === "failed" && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={() => retryInputs(n => n + 1)}>Retry</button></div>}
     {error && <p className="error" role="alert">{error}</p>}
     {!failed && !items && <small>Loading history…</small>}
     {items?.length === 0 && <div className="empty">
@@ -457,8 +468,8 @@ export function History({ shortcut, warning, openSettings }: {
       const newDay = !index || new Date(visible[index - 1].started_at).toDateString() !== date.toDateString();
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
-        <HistoryRow pinned={pinned} shortcut={shortcut} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={() => load(item.id)} item={item} original={item.original ?? earlier?.[item.id]}
-          loading={item.action === "spell_check" && !earlier && !offline}
+        <HistoryRow pinned={pinned} shortcut={shortcut} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={() => load(item.id)} item={item} original={item.original ?? earlier[item.id]}
+          loading={item.action === "spell_check" && inputStatus === "loading"}
           copied={copied === item.id} active={playing === item.id} play={play} copy={copy} retry={retry} retrying={retrying}
           retryError={retryError?.id === item.id ? retryError.text : undefined} />
       </div>;

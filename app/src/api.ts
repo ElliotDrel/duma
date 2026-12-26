@@ -134,7 +134,7 @@ export const api = {
     // Before the first successful backup this editor owns nothing on disk.
     if (backup) await invoke("save_feedback", { id, feedback: backup, purpose: "discard", expected: backup });
   },
-  spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
+  spellInputs: (ids: string[]) => invoke<Record<string, string>>("missing_spell_inputs", { ids }),
   retry: (id: string, mode: "full" | NonNullable<HistoryItem["text_retry"]>) => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
   copy: (id: string, side: "original" | "final" | "version", text: string) => invoke<void>("copy_result", { id, side, text }),

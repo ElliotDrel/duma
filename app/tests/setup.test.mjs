@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { nextStep, requestedPage } from "../src/setup.ts";
-import { historyPage } from "../src/historyPage.ts";
+import { historyPage, missingSelections } from "../src/historyPage.ts";
 
 const ready = { signed_in: true, accessibility_trusted: true, listener_running: true };
 
@@ -41,6 +41,34 @@ test("a burst of results keeps older open rows mounted, including the page bound
   assert.deepEqual(current, [a, b, c, updated, e]);
   assert.deepEqual(historyPage([a, b, c, updated, e, f], 5, current, pinned), current);
   assert.deepEqual(historyPage([a, b], 5, current, pinned), [a, b]);
+});
+
+test("a new missing selection changes the lookup even at the same page depth", () => {
+  const a = { id: "a", action: "spell_check", original: null };
+  const b = { ...a, id: "b" };
+  const saved = { ...a, original: "saved" };
+  const voice = { ...b, action: "dictate" };
+  assert.equal(missingSelections([saved, voice]), "");
+  assert.equal(missingSelections([a, voice]), "a");
+  assert.equal(missingSelections([a, b]), "a,b");
+  assert.equal(missingSelections([saved, b]), "b");
+});
+
+test("invalid dates do not displace valid rows or replace a pinned review", () => {
+  const [a, b, c] = Array.from("abc", id => ({ id, started_at: "2026-01-01T00:00:00Z" }));
+  const invalid = { ...c, started_at: "not a date" };
+  const pinned = new Set(["c"]);
+  const updated = { ...c, selected: 0 };
+  assert.deepEqual(historyPage([invalid, a, b], 2, null, pinned), [a, b]);
+  assert.deepEqual(historyPage([invalid, a, b], 2, [c], pinned), [a, b, c]);
+  assert.deepEqual(historyPage([invalid, a, b, updated], 2, [c], pinned), [a, b, updated]);
+  assert.deepEqual(historyPage([invalid, a, updated], 2, [c], pinned), [a, updated]);
+  assert.deepEqual(historyPage([a, b, invalid], 2, [c], pinned), [a, b, c]);
+  assert.deepEqual(historyPage([a, invalid], 2, [c], pinned), [a]);
+  // A separate lookup can refresh a pinned row but never fill a regular slot.
+  assert.deepEqual(historyPage([a, invalid, invalid], 2, [c], new Set(), updated), [a]);
+  assert.deepEqual(historyPage([a, b, invalid], 2, [c], pinned, updated), [a, b, updated]);
+  assert.deepEqual(historyPage([a, b, invalid], 2, [c], pinned, invalid), [a, b, c]);
 });
 
 test("only pinned reviews survive complete page displacement and repeated syncs", () => {

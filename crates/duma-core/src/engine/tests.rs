@@ -94,6 +94,7 @@ struct World {
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
     missing_selection: Option<Uuid>,
+    selection_batches: Vec<usize>,
     /// Holds the next polish request until the test fails it.
     release_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     held_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<Error>)>,
@@ -275,12 +276,16 @@ impl Backend for Fake {
                 .starts_with("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.(") =>
             {
                 assert!(body.is_none());
-                let id = path.split_once("in.(").unwrap().1.trim_end_matches(')');
-                let id = Uuid::parse_str(id).unwrap();
-                if w.missing_selection == Some(id) {
-                    return Ok(json!([]));
+                let ids = path.split_once("in.(").unwrap().1.trim_end_matches(')');
+                let mut rows = Vec::new();
+                for id in ids.split(',') {
+                    let id = Uuid::parse_str(id).unwrap();
+                    if w.missing_selection != Some(id) {
+                        rows.push(json!({"id":id,"input":"  teh original\r\n"}));
+                    }
                 }
-                Ok(json!([{"id":id,"input":"  teh original\r\n"}]))
+                w.selection_batches.push(ids.split(',').count());
+                Ok(Value::Array(rows))
             }
             _ => unreachable!(),
         }
@@ -979,8 +984,16 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     let mut legacy = rig.runs().remove(0);
-    assert!(rig.engine.missing_spell_inputs().await.unwrap().is_empty());
-    let id = Uuid::now_v7().to_string();
+    let client = rig.client();
+    let current = Uuid::parse_str(legacy["run_id"].as_str().unwrap()).unwrap();
+    assert!(
+        client
+            .missing_spell_inputs(vec![current, Uuid::now_v7()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let id = Uuid::now_v7();
     legacy["run_id"] = json!(id);
     legacy["evidence"]["spell_input"] = Value::Null;
     std::fs::write(
@@ -988,10 +1001,9 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
         legacy.to_string(),
     )
     .unwrap();
-    let inputs = rig.engine.missing_spell_inputs().await.unwrap();
+    let inputs = client.missing_spell_inputs(vec![id]).await.unwrap();
     assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[&id], "  teh original\r\n");
-    let id = Uuid::parse_str(&id).unwrap();
+    assert_eq!(inputs[&id.to_string()], "  teh original\r\n");
     rig.fake.world().missing_selection = Some(id);
     assert!(
         rig.engine
@@ -1011,6 +1023,47 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     assert_eq!(row.original.as_deref(), Some("  teh original\r\n"));
     assert_eq!(row.text, "  the original\r\n");
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[tokio::test]
+async fn older_spell_inputs_follow_displayed_ids_in_bounded_batches() {
+    let rig = Rig::new();
+    let client = rig.client();
+    let paths = client.protected_paths().unwrap();
+    // One current check has its selection. The 101 older checks need a lookup.
+    rig.fake.world().selection = "helo world".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Done { .. }));
+    let mut legacy = rig.runs().remove(0);
+    legacy["evidence"]["spell_input"] = Value::Null;
+    let ids: Vec<_> = (0..101).map(|_| Uuid::now_v7()).collect();
+    let rows = ids
+        .iter()
+        .map(|id| {
+            legacy["run_id"] = json!(id);
+            legacy.to_string()
+        })
+        .collect::<Vec<_>>();
+    std::fs::write(paths.logs().join("duma-2001-01-01.jsonl"), rows.join("\n")).unwrap();
+
+    let first = client
+        .missing_spell_inputs(ids[2..].to_vec())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 99);
+    assert!(!first.contains_key(&ids[1].to_string()));
+    assert!(first.contains_key(&ids[2].to_string()));
+    // This pinned row is now outside the first page. A new page read would miss it.
+    let pinned = client
+        .missing_spell_inputs(vec![ids[0], ids[0], Uuid::now_v7()])
+        .await
+        .unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert!(pinned.contains_key(&ids[0].to_string()));
+    let all = client.missing_spell_inputs(ids.clone()).await.unwrap();
+    assert_eq!(all.len(), 101);
+    assert_eq!(all[&ids[0].to_string()], "  teh original\r\n");
+    assert_eq!(rig.fake.world().selection_batches, [99, 1, 100, 1]);
 }
 
 #[test]
@@ -2132,6 +2185,37 @@ impl Rig {
         self.press(Action::SpellCheck);
         started.recv_timeout(Duration::from_secs(3)).unwrap();
         fail
+    }
+}
+
+#[test]
+fn completed_check_leaves_the_pending_action_visible() {
+    for (action, expected) in [
+        (Action::PasteLast, "Paste last"),
+        (Action::PasteRaw, "Paste raw"),
+        (Action::SolveMath, "Math"),
+    ] {
+        let mut queue = Queue::new();
+        let at = Instant::now();
+        queue.active.push(Active {
+            id: A,
+            action,
+            at,
+            control: watch::channel(Recording::Stopped(Some(at))).0,
+        });
+        let (tx, rx) = mpsc::channel();
+        let ui: UiSink = Arc::new(move |event| tx.send(event).unwrap());
+        let done = UiEvent::Done {
+            action: "Spelling",
+            run_id: Some(B),
+            paste_outcome: PasteOutcome::Confirmed,
+        };
+        queue.show_result(&ui, Action::SpellCheck, done);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Working { label }) if label == expected));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::Secondary { run_id, .. }) if run_id == Some(B)
+        ));
     }
 }
 
@@ -4463,7 +4547,8 @@ async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
     assert_eq!(b.settings().unwrap().microphone.as_deref(), Some("usb"));
     assert!(a.set_settings(prefs).is_err());
     assert!(a.sign_out().await.is_err());
-    assert!(a.missing_spell_inputs().await.is_err());
+    assert!(a.missing_spell_inputs(vec![Uuid::now_v7()]).await.is_err());
+    assert_eq!(rig.fake.world().selection_batches, Vec::<usize>::new());
     let profile = b.profile().unwrap();
     assert_eq!(profile.owner, B);
     let other = profile.paths;

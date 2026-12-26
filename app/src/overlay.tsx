@@ -36,7 +36,6 @@ function Overlay() {
   const [event, setEvent] = useState<UiEvent>({ type: "idle" });
   const [secondary, setSecondary] = useState<Extract<UiEvent, { type: "secondary" }> | null>(null);
   const [stack, dispatch] = useReducer(changeStack, { results: [] });
-  const [compare, setCompare] = useState(false);
   const editing = !!stack.open;
   const status = reviewStatus(event, secondary);
   const rows = editing ? 1 : stack.results.length ? stack.results.length + Number(!!status) : 0;
@@ -130,16 +129,10 @@ function Overlay() {
       const current = stack.open === id;
       return <div key={id} className="pill done" hidden={editing && !current}
         onMouseEnter={() => dispatch({ type: "hover", id })} onMouseLeave={() => dispatch({ type: "leave" })}>
-        {current && !compare && !status && <div className="live done" role="status">{label}</div>}
+        {current && !stack.compare && !status && <div className="live done" role="status">{label}</div>}
         {current && status && <div className={`live ${tone(status)}`} role="status"><Status event={status} levels={levels} /></div>}
-        {!current && <button className="result" title="Show changes" onClick={() => {
-          setCompare(true);
-          dispatch({ type: "open", id });
-        }}>{label}</button>}
-        {current && compare ? <Comparison id={id} label={label} close={() => {
-          setCompare(false);
-          dispatch({ type: "back" });
-        }} /> :
+        {!current && <button className="result" title="Show changes" onClick={() => dispatch({ type: "compare", id })}>{label}</button>}
+        {current && stack.compare ? <Comparison id={id} label={label} close={() => dispatch({ type: "back" })} /> :
           <Feedback id={id} initial={null} compact shortcut={isListening(event) ? "" : undefined} onEditing={open => {
             if (open) dispatch({ type: "open", id });
             else dispatch({ type: "close", id });

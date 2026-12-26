@@ -637,6 +637,84 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
 }
 
 #[test]
+fn blank_versions_cannot_receive_feedback_but_failed_attempts_can() -> Result<()> {
+    use history::Submission::{Note, Rating};
+    let root = tempfile::tempdir()?;
+    let p = profile(&root, Uuid::now_v7());
+    let log = p.logs().join("duma-2026-01-01.jsonl");
+    let id = Uuid::now_v7();
+    let mut row = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+        "run":{"action":"dictate","outcome":{"status":"completed","output_text":"Hello."}},
+        "evidence":{"transcript":{"text":"   "}}});
+    crate::log::append(&log, &row)?;
+    let mut vote = Feedback {
+        version: Some(0),
+        helpful: false,
+        note: String::new(),
+        attachments: vec![],
+    };
+    assert_eq!(history::require_run(&p, id)?.variant(0), Some("   "));
+    assert!(history::backup_feedback(&p, id, &vote).is_err());
+    assert!(history::attach(&p, id, vote.version, "note.txt", b"test").is_err());
+    for purpose in [Rating, Note] {
+        assert!(history::submit_feedback(&p, id, &vote, purpose, None).is_err());
+    }
+    assert!(super::submitted(&p, id)?.is_none());
+
+    let failed = Uuid::now_v7();
+    row["run_id"] = json!(failed);
+    row["run"]["outcome"] = json!({"status":"failed","stage":"transcription"});
+    crate::log::append(&log, &row)?;
+    vote.version = None;
+    history::submit_feedback(&p, failed, &vote, Rating, None)?;
+    assert_eq!(super::submitted(&p, failed)?, Some(vote));
+    Ok(())
+}
+
+#[test]
+fn legacy_corrections_need_confirmation_and_a_thumb_only_uploads_the_vote() -> Result<()> {
+    use history::Submission::{Note, Rating};
+    let root = tempfile::tempdir()?;
+    let p = profile(&root, Uuid::now_v7());
+    let id = local(&p)?;
+    let attachment = history::attach(&p, id, None, "old.txt", b"LOCAL_ONLY")?;
+    let mut legacy = Feedback {
+        version: None,
+        helpful: false,
+        note: "LOCAL_ONLY".into(),
+        attachments: vec![Attachment {
+            id: attachment,
+            name: "old.txt".into(),
+        }],
+    };
+    history::save_feedback(&p, id, &legacy)?;
+    let vote = Feedback {
+        version: Some(0),
+        helpful: true,
+        note: String::new(),
+        attachments: vec![],
+    };
+    for purpose in [Rating, Note] {
+        assert!(matches!(
+            history::submit_feedback(&p, id, &vote, purpose, None)?,
+            FeedbackSave::ConfirmReplacement(previous) if previous == legacy
+        ));
+    }
+    assert!(super::submitted(&p, id)?.is_none());
+    let stale = legacy.clone();
+    legacy.note.clear();
+    history::save_feedback(&p, id, &legacy)?;
+    assert!(matches!(
+        history::submit_feedback(&p, id, &vote, Note, Some(&stale))?,
+        FeedbackSave::ConfirmReplacement(previous) if previous == legacy
+    ));
+    history::submit_feedback(&p, id, &vote, Rating, Some(&legacy))?;
+    assert_eq!(super::submitted(&p, id)?, Some(vote));
+    assert_eq!(history::require_run(&p, id)?.draft, Some(legacy));
+    Ok(())
+}
+
+#[test]
 fn replacing_another_version_requires_consent_for_the_exact_saved_note() -> Result<()> {
     use history::Submission::{Note, Rating};
     let root = tempfile::tempdir()?;

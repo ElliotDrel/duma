@@ -70,7 +70,8 @@ impl Action {
             Self::SpellCheck => "Spell check",
             Self::SolveMath => "Math",
             Self::Dictate => "Dictation",
-            Self::PasteLast | Self::PasteRaw => "Text",
+            Self::PasteLast => "Paste last",
+            Self::PasteRaw => "Paste raw",
             Self::Cancel => "Cancel",
         }
     }
@@ -702,14 +703,14 @@ impl Engine {
         Ok(retried)
     }
 
-    /// Only query older local spell checks that predate exact selection logging.
-    pub async fn missing_spell_inputs(&self) -> Result<HashMap<String, String>> {
-        let ids: Vec<_> = self
-            .with_profile(|paths| crate::history::recent(paths).map_err(Into::into))?
-            .into_iter()
-            .filter(|item| item.action == "spell_check" && item.original.is_none())
-            .map(|item| item.id)
-            .collect();
+    /// Only query displayed spell checks that lack an original in this profile.
+    pub async fn missing_spell_inputs(
+        &self,
+        ids: Vec<uuid::Uuid>,
+    ) -> Result<HashMap<String, String>> {
+        let ids = self.with_profile(|paths| {
+            crate::history::missing_selections(paths, ids).map_err(Into::into)
+        })?;
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1552,9 +1553,11 @@ impl Queue {
     }
 
     fn show_result(&self, ui: &UiSink, action: Action, result: UiEvent) {
+        // A secondary completion must leave the remaining action on screen.
+        // Dictation drives its own listening and processing stages.
         if let Some(run) = self.primary()
-            && run.action.selection()
-            && !action.selection()
+            && run.action != Action::Dictate
+            && run.action != action
         {
             ui(UiEvent::Working {
                 label: run.action.label(),
