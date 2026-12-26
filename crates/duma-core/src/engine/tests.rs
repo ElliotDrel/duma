@@ -566,6 +566,14 @@ impl Rig {
         self.profile.clone()
     }
 
+    fn warm_cloud_dictation(&self, input: &str, output: &str) {
+        // The fake skips startup sync. Open the same schema before the warm lookup.
+        let paths = self.client().protected_paths().unwrap();
+        history::sync::restore(&paths, &mut Settings::default()).unwrap();
+        self.engine.log.flush().recv().unwrap();
+        self.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), input, output)));
+    }
+
     fn press(&self, action: Action) {
         self.engine
             .events
@@ -1589,7 +1597,7 @@ fn pending_speech_token_never_blocks_spell_check_or_recovery() {
     waiting.recv_timeout(Duration::from_secs(3)).unwrap();
     rig.press(Action::SpellCheck);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
-    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "new text", "New text.")));
+    rig.warm_cloud_dictation("new text", "New text.");
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "New text.");
     assert_eq!(rig.fake.world().secrets, 0);
@@ -1799,9 +1807,30 @@ fn completed_cloud_edits_keep_local_expansions_and_solved_math() {
 fn paste_last_uses_newer_cloud_run() {
     let rig = Rig::new();
     rig.dictate();
-    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "Cloud", "cloud")));
+    rig.warm_cloud_dictation("Cloud", "cloud");
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "cloud");
+}
+
+#[tokio::test]
+async fn paste_last_uses_cached_result_while_cloud_validation_is_stalled() {
+    let rig = Rig::new();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.warm_cloud_dictation("Cloud", "cloud");
+
+    // The newer row cannot pass its log barrier before the paste finishes.
+    let resume = rig.engine.log.pause();
+    rig.press(Action::PasteLast);
+    let result = rig.finish();
+    drop(resume);
+    rig.assert_pasted(&result, "Hello, world!");
+
+    // Drain any late cache write before removing the temporary profile.
+    rig.engine.sign_out().await.unwrap();
+    let runs = rig.runs();
+    assert!(runs[1]["timings"]["newest_started"].is_number());
+    assert_eq!(runs[1]["evidence"]["source_run_id"], runs[0]["run_id"]);
+    assert_eq!(rig.fake.world().pastes.len(), 2);
 }
 
 #[test]
@@ -4511,6 +4540,48 @@ fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
         }
         assert_eq!(rig.fake.world().requests.len(), 0);
     }
+}
+
+#[test]
+fn settings_restore_retries_a_bad_snapshot_without_reporting_success() {
+    let rig = Rig::new();
+    let profile = rig.client().profile().unwrap();
+    let original = rig.engine.settings().unwrap();
+    let mut updated = original.clone();
+    updated.math_dictation = !original.math_dictation;
+    updated.math_spell_check = !original.math_spell_check;
+    let save = || {
+        history::sync::settings(&profile.paths, &original, &updated, || Ok(()), || Ok(())).unwrap()
+    };
+    assert!(save());
+    let db = rusqlite::Connection::open(rig.profile().join("history.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE writing SET data='broken' WHERE kind='setting' AND id=?1",
+        [Uuid::from_u128(2).to_string()],
+    )
+    .unwrap();
+    profile.session.sync.changed.notify_one();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !rig.engine.status().unwrap().sync_pending {
+        assert!(Instant::now() < until, "failed restore was not surfaced");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        rig.engine.settings().unwrap().math_dictation,
+        original.math_dictation
+    );
+    assert!(
+        !rig.ui
+            .try_iter()
+            .any(|event| matches!(event, UiEvent::Synced))
+    );
+    assert!(save());
+    // A local retry must pick up the repair without another network event.
+    assert!(matches!(rig.next(), UiEvent::Synced));
+    let actual = rig.engine.settings().unwrap();
+    assert_eq!(actual.math_dictation, updated.math_dictation);
+    assert_eq!(actual.math_spell_check, updated.math_spell_check);
+    assert!(!rig.engine.status().unwrap().sync_pending);
 }
 
 #[test]

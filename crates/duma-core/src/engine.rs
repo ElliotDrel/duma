@@ -448,6 +448,7 @@ struct State {
     paths: Paths,
     settings: Settings,
     settings_warning: Option<String>,
+    restore_pending: bool,
     dictionary: Arc<crate::dictionary::ProfileDictionary>,
     session: Arc<Session>,
     shortcut_errors: Vec<(String, String)>,
@@ -555,6 +556,7 @@ impl Engine {
             paths: profile,
             settings: Settings::default(),
             settings_warning: None,
+            restore_pending: false,
             dictionary: Arc::default(),
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
@@ -811,11 +813,21 @@ impl State {
         }
     }
 
+    fn refresh_settings(&mut self) {
+        self.restore_pending =
+            crate::history::sync::restore(&self.paths, &mut self.settings).is_err();
+        if !self.restore_pending {
+            (self.ui)(UiEvent::Synced);
+        }
+    }
+
     fn start_sync(&mut self, ports: &impl Ports) {
+        self.restore_pending = false;
         if let Some(owner) = self.owner
             && ports.backend().sync_enabled()
         {
-            let _ = crate::history::sync::restore(&self.paths, &mut self.settings);
+            self.restore_pending =
+                crate::history::sync::restore(&self.paths, &mut self.settings).is_err();
             crate::history::sync::start(
                 self.paths.clone(),
                 owner,
@@ -948,11 +960,12 @@ impl State {
             Event::Status(reply) => {
                 let account = self.session.account();
                 let _ = reply.send(Status {
-                    sync_pending: self
-                        .session
-                        .sync
-                        .failed
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                    sync_pending: self.restore_pending
+                        || self
+                            .session
+                            .sync
+                            .failed
+                            .load(std::sync::atomic::Ordering::Relaxed),
                     settings_warning: self.settings_warning.clone(),
                     epoch: self.epoch,
                     signed_in: account.owner.is_some() && account.owner == self.owner,
@@ -1382,12 +1395,14 @@ impl State {
                 }
                 event = rx.recv() => match event { Some(event) => event, None => return },
                 () = self.session.sync.changed.notified() => {
-                    let _ = crate::history::sync::restore(&self.paths, &mut self.settings);
-                    (self.ui)(UiEvent::Synced);
+                    self.refresh_settings();
                     continue;
                 }
                 _ = check_keys.tick(), if startup == Startup::Normal => {
                     disconnected |= self.check_listener(&mut ports, mode, queue.recording());
+                    if self.restore_pending && mode == Mode::Idle {
+                        self.refresh_settings();
+                    }
                     continue;
                 }
                 () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed.is_some() && mode == Mode::Idle => {
