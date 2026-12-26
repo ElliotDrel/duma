@@ -74,6 +74,15 @@ pub struct Settings {
     pub capture: Capture,
 }
 
+// Only files written before shortcuts could be cleared need the empty Math repair.
+#[derive(Deserialize, Serialize)]
+struct SavedSettings<T> {
+    #[serde(default)]
+    shortcuts_version: u8,
+    #[serde(flatten)]
+    settings: T,
+}
+
 impl Settings {
     /// Preserve malformed files before offering temporary defaults.
     pub(crate) fn load(path: &Path) -> Result<Self> {
@@ -86,9 +95,13 @@ impl Settings {
             }
             Err(e) => return Err(e.into()),
         };
-        if let Ok(mut settings) = serde_json::from_slice::<Self>(&bytes) {
+        if let Ok(SavedSettings {
+            shortcuts_version,
+            mut settings,
+        }) = serde_json::from_slice::<SavedSettings<Self>>(&bytes)
+        {
             // The first Math Mode build saved an empty string on upgrades.
-            if settings.hotkeys.solve_math.is_empty() {
+            if shortcuts_version == 0 && settings.hotkeys.solve_math.is_empty() {
                 settings.hotkeys.solve_math = Hotkeys::default().solve_math;
             }
             return Ok(settings);
@@ -116,7 +129,11 @@ impl Settings {
     /// Atomic write: a crash mid-save never leaves a truncated file.
     pub fn save(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let saved = SavedSettings {
+            shortcuts_version: 1,
+            settings: self,
+        };
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
         std::fs::rename(tmp, path)?;
         Ok(())
     }
@@ -150,6 +167,35 @@ mod tests {
             .unwrap();
             assert_eq!(Settings::load(&path).unwrap().hotkeys.solve_math, expected);
         }
+    }
+
+    #[test]
+    fn missing_fields_get_defaults_but_explicit_removals_survive_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hotkeys":{"dictate":"Ctrl+K"},"microphone":"test"}"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.hotkeys.solve_math, Hotkeys::default().solve_math);
+        assert_eq!(settings.hotkeys.dictate, "Ctrl+K");
+        settings.hotkeys.solve_math.clear();
+        settings.hotkeys.dictate.clear();
+        settings.hotkeys.spell_check.clear();
+        settings.hotkeys.cancel.clear();
+        settings.hotkeys.paste_last.clear();
+        settings.hotkeys.paste_raw.clear();
+        settings.save(&path).unwrap();
+        let restored = Settings::load(&path).unwrap();
+        assert_eq!(restored, settings);
+        assert!(
+            restored
+                .hotkeys
+                .bindings(crate::engine::Mode::Active)
+                .is_empty()
+        );
     }
 
     #[test]
