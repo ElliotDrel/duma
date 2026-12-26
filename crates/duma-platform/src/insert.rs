@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use crate::native::{self, clipboard_sequence, clipboard_text};
+use crate::native::{self, clipboard_sequence};
 use crate::{ClipboardSnapshot, FieldState, Focus, save_clipboard};
 
 /// Time for the clipboard write to become visible to other processes.
@@ -245,10 +245,29 @@ pub fn insert_text(
     after: ClipboardAfter,
     steps: &mut ClipboardTimings,
 ) -> Result<InsertReport> {
+    deliver(text, target, after, None, steps)
+}
+
+/// Revalidate the captured handle both before taking the clipboard and
+/// after all potentially slow waits and writes. Never retry the shortcut.
+pub fn replace_selection(
+    text: &str,
+    target: &Focus,
+    source: &str,
+    steps: &mut ClipboardTimings,
+) -> Result<InsertReport> {
+    deliver(text, target, ClipboardAfter::Restore, Some(source), steps)
+}
+
+fn deliver(
+    text: &str,
+    target: &Focus,
+    after: ClipboardAfter,
+    source: Option<&str>,
+    steps: &mut ClipboardTimings,
+) -> Result<InsertReport> {
     let started = Instant::now();
-    let _guard = CLIPBOARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_clipboard();
     let clipboard_wait_ms = crate::duration_ms(started.elapsed());
     steps.insert("clipboard_wait_ms", clipboard_wait_ms);
     measure(steps, "modifier_wait_ms", wait_modifiers)?;
@@ -259,6 +278,9 @@ pub fn insert_text(
         ..Default::default()
     };
 
+    if let Some(source) = source {
+        target.check_replacement(source)?;
+    }
     let field = target.field.as_ref();
     let backup = measure(steps, "backup_ms", save_clipboard)?;
     report.backup_ms = steps["backup_ms"];
@@ -271,11 +293,24 @@ pub fn insert_text(
     measure(steps, "settle_ms", || sleep(PUBLISH_SETTLE));
     report.settle_ms = steps["settle_ms"];
     let dispatch = || {
+        let wait = Instant::now();
+        let ready = wait_modifiers();
+        report.modifier_wait_ms += crate::duration_ms(wait.elapsed());
+        ready?;
+        if let Some(source) = source {
+            target.check_replacement(source)?;
+        }
+        ensure!(!native::modifiers_down(), "modifier pressed during paste");
         ensure!(
             clipboard_sequence() == ours,
             "Clipboard changed. Use Paste last to recover the text."
         );
         let dispatched_at = Instant::now();
+        #[cfg(target_os = "macos")]
+        if source.is_some() {
+            native::send_to_original(Shortcut::Paste, target.app.pid)?;
+            return Ok(dispatched_at);
+        }
         native::send_shortcut(Shortcut::Paste)?;
         Ok(dispatched_at)
     };
@@ -313,64 +348,135 @@ pub fn insert_text(
     Ok(report)
 }
 
+pub(crate) fn lock_clipboard() -> std::sync::MutexGuard<'static, ()> {
+    CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct CopyTrace {
+    pub sent: bool,
+    pub backup_formats: usize,
+    /// Only fixed categories. Custom names can contain private data.
+    pub backup_types: std::collections::BTreeSet<&'static str>,
+    pub copied_types: std::collections::BTreeSet<&'static str>,
+    pub plain_text: Option<bool>,
+    pub restored: bool,
+    pub changed_by_other: bool,
+}
+
+#[cfg(any(test, not(windows)))]
+fn stable_copy(before: u64, observed: u64, current: u64) -> bool {
+    observed == before.wrapping_add(1) && observed == current
+}
+
 /// Reads the selection by sending Ctrl/Cmd+C, for fields that do not expose text to accessibility APIs.
 /// Returns `None` when nothing was copied. Restores the saved clipboard while the copied data is still current.
 /// Do not use in terminals (Ctrl+C interrupts) or editors that copy the whole line when nothing is selected.
 pub fn capture_selection_via_clipboard(
     target: &Focus,
+    trace: &mut CopyTrace,
     steps: &mut ClipboardTimings,
 ) -> Result<Option<String>> {
-    let _guard = measure(steps, "clipboard_wait_ms", || {
-        CLIPBOARD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    let _guard = measure(steps, "clipboard_wait_ms", lock_clipboard);
     measure(steps, "modifier_wait_ms", wait_modifiers)?;
-    let backup = measure(steps, "backup_ms", save_clipboard)?;
+    #[cfg(not(windows))]
     let before = clipboard_sequence();
+    let backup = measure(steps, "backup_ms", save_clipboard)?;
+    // Rendering delayed formats under OpenClipboard can advance the sequence.
+    #[cfg(windows)]
+    let before = backup.sequence;
+    trace.backup_formats = backup.format_count();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        trace.backup_types = backup.format_types();
+    }
     let changed = "The selection changed. Select the text again.";
     ensure!(
         target.state.selection.is_some_and(|(_, len)| len > 0),
         changed
     );
     target.check_target().context(changed)?;
+    if native::modifiers_down() {
+        measure(steps, "modifier_recheck_ms", wait_modifiers)?;
+        target.check_target().context(changed)?;
+        ensure!(!native::modifiers_down(), "modifier pressed during Copy");
+    }
     ensure!(
         clipboard_sequence() == before,
         "Clipboard changed before Copy."
     );
-    if let Err(error) = measure(steps, "send_shortcut_ms", || {
-        native::send_shortcut(Shortcut::Copy)
-    }) {
-        // A shortcut that failed part way may still have copied, so put the clipboard back.
-        let sequence = clipboard_sequence();
-        if sequence != before {
-            measure(steps, "restore_ms", || backup.restore_if_current(sequence))?;
-        }
-        return Err(error);
-    }
+    let sent = measure(steps, "send_shortcut_ms", || {
+        #[cfg(target_os = "macos")]
+        let sent = native::send_to_original(Shortcut::Copy, target.app.pid);
+        #[cfg(not(target_os = "macos"))]
+        let sent = native::send_shortcut(Shortcut::Copy);
+        sent
+    });
+    // A partial shortcut can dispatch Copy even when key release fails.
+    // Wait for and restore the owned result before reporting the failure.
+    trace.sent = sent.is_ok();
     let started = Instant::now();
     while started.elapsed() < COPY_TIMEOUT {
-        if clipboard_sequence() != before {
+        let observed = clipboard_sequence();
+        if observed != before {
             sleep(Duration::from_millis(10));
             steps.insert("copy_wait_ms", crate::duration_ms(started.elapsed()));
-            let copied = measure(steps, "read_ms", clipboard_text);
-            // An app that renders its copy lazily advances the sequence again when the text is
-            // read, so the number that identifies the copied data is the one after the read.
-            measure(steps, "restore_ms", || {
-                backup.restore_if_current(clipboard_sequence())
+            #[cfg(windows)]
+            let result = measure(steps, "read_ms", || {
+                native::read_copy(target.app.pid, before, trace)
             })?;
+            #[cfg(not(windows))]
+            let result = measure(steps, "read_ms", || {
+                #[cfg(target_os = "macos")]
+                {
+                    trace.copied_types = native::clipboard_types();
+                }
+                let text = native::clipboard_text();
+                stable_copy(before, observed, clipboard_sequence()).then_some((text, observed))
+            });
+            let Some((copied, generation)) = result else {
+                trace.changed_by_other = true;
+                bail!("Clipboard changed during Copy.");
+            };
+            trace.plain_text = Some(copied.is_some());
+            trace.restored = measure(steps, "restore_ms", || {
+                backup.restore_if_current(generation)
+            })?;
+            trace.changed_by_other = !trace.restored;
+            ensure!(trace.restored, "Clipboard changed before restoration.");
+            sent?;
             target.check_target().context(changed)?;
+            if let Some(ref text) = copied {
+                ensure!(
+                    target
+                        .state
+                        .selection
+                        .is_some_and(|(_, n)| n == crate::utf16_len(text)),
+                    "Copy length did not match the selected range."
+                );
+            }
             return Ok(copied.filter(|t| !t.is_empty()));
         }
         sleep(Duration::from_millis(5));
     }
     steps.insert("copy_wait_ms", crate::duration_ms(started.elapsed()));
-    Ok(None)
+    sent?;
+    bail!("Copy timed out.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_copy_must_own_one_stable_generation() {
+        assert!(stable_copy(4, 5, 5));
+        assert!(!stable_copy(4, 6, 6));
+        assert!(!stable_copy(4, 5, 6));
+        assert!(!stable_copy(4, 4, 4));
+    }
 
     #[test]
     fn only_an_exact_return_to_the_original_selection_recovers_drift() {

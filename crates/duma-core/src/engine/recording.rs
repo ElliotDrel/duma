@@ -44,6 +44,7 @@ impl Chunks {
 
 pub(super) struct Capture {
     tx: Sender<Update>,
+    stop_waiting: Sender<Option<bool>>,
     worker: Option<thread::JoinHandle<Result<Option<PathBuf>>>>,
 }
 
@@ -61,7 +62,7 @@ impl Capture {
         id: Uuid,
         started: String,
         ui: UiSink,
-        permission: mpsc::Receiver<bool>,
+        (stop_waiting, permission): (Sender<Option<bool>>, mpsc::Receiver<Option<bool>>),
         chunks: &mut Chunks,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -71,14 +72,28 @@ impl Capture {
                 let Some(Update::Samples(first)) = rx.iter().next() else {
                     return Ok(None);
                 };
-                if !permission.recv()? {
+                let permitted = match permission.recv()? {
+                    Some(decision) => decision,
+                    // A quick stop can race the first focus check. Give it a
+                    // bounded grace period only when capture is already closing.
+                    None => permission
+                        .recv_timeout(std::time::Duration::from_millis(150))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false),
+                };
+                if !permitted {
                     return Ok(None);
                 }
                 let path = paths.audio().join(format!("{id}.wav"));
                 fs::create_dir_all(pending(&paths))?;
-                let file = File::create_new(&path)?;
-                let mut checkpoint = File::create_new(marker(&paths, id))?;
+                let marker = marker(&paths, id);
+                let mut checkpoint = File::create_new(&marker)?;
                 writeln!(checkpoint, "{started}")?;
+                let file = File::create_new(&path).inspect_err(|_| {
+                    // A collision must not associate a prior WAV with this attempt.
+                    let _ = fs::remove_file(marker);
+                })?;
                 let mut wav = hound::WavWriter::new(BufWriter::new(file), super::job::wav_spec())?;
                 let mut check_at = 0;
                 for update in std::iter::once(Update::Samples(first)).chain(rx) {
@@ -107,6 +122,7 @@ impl Capture {
         chunks.local = Some(tx.clone());
         Ok(Self {
             tx,
+            stop_waiting,
             worker: Some(worker),
         })
     }
@@ -123,6 +139,9 @@ impl Capture {
         let Some(worker) = self.worker.take() else {
             return Ok(None);
         };
+        // Permission already sent wins. If focus is still unknown, fail
+        // closed instead of making cancellation wait on the editor.
+        let _ = self.stop_waiting.send(None);
         let _ = self.tx.send(Update::Finish);
         worker
             .join()
@@ -282,13 +301,13 @@ mod tests {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let mut chunks = Chunks::live(tx);
         let (allow, permission) = mpsc::channel();
-        allow.send(true).unwrap();
+        allow.send(Some(true)).unwrap();
         let capture = Capture::start(
             paths.clone(),
             id,
             crate::log::now_rfc3339(),
             Arc::new(|_| {}),
-            permission,
+            (allow, permission),
             &mut chunks,
         )
         .unwrap();
@@ -446,6 +465,57 @@ mod tests {
         let reader = hound::WavReader::new(saved.as_slice()).unwrap();
         assert_eq!(reader.duration(), 1200);
         assert!(reader.into_samples::<i16>().all(|s| s.unwrap() == 123));
+    }
+
+    #[test]
+    fn closing_while_focus_is_stalled_never_writes_private_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut chunks = Chunks::live(tx);
+        let (allow, permission) = mpsc::channel();
+        let capture = Capture::start(
+            paths.clone(),
+            id,
+            crate::log::now_rfc3339(),
+            Arc::new(|_| {}),
+            (allow.clone(), permission),
+            &mut chunks,
+        )
+        .unwrap();
+        chunks.send(vec![1; 1200]);
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || done.send(capture.finish()).unwrap());
+        assert!(
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        worker.join().unwrap();
+        assert!(allow.send(Some(true)).is_err());
+        assert!(!marker(&paths, id).exists());
+        assert!(!paths.audio().join(format!("{id}.wav")).exists());
+    }
+
+    #[test]
+    fn marker_creation_failure_does_not_orphan_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        fs::create_dir_all(marker(&paths, id)).unwrap();
+        let (capture, chunks) = start(&paths, id);
+        chunks.send(vec![1; 1200]);
+        assert!(capture.finish().is_err());
+        assert!(!paths.audio().join(format!("{id}.wav")).exists());
     }
 
     #[test]
