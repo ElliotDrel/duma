@@ -61,6 +61,8 @@ fn a_longer_reversal_never_reaches_the_editor() {
     rig.dictate();
     check_editor(&rig, "Notes:\nPlease approve the plan", 1, CLIPBOARD);
     assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
+    assert_eq!(history_of(&rig)[0].polish, Some("rejected"));
+    assert_eq!(rig.fake.world().requests.len(), 1);
 }
 
 #[test]
@@ -232,6 +234,11 @@ fn cancel_drops_the_response_and_leaves_no_result() {
 fn timeout_keeps_fallback_despite_late_answer() {
     let rig = editor();
     let pending = hold(&rig, "This is complete.");
+    // The real deadline exceeds the ordinary three-second UI event watchdog.
+    assert_eq!(
+        pending.received.recv_timeout(Duration::from_secs(11)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
     completed(&rig);
     assert!(
         pending.answer.send("Late answer".into()).is_err(),
@@ -244,7 +251,41 @@ fn timeout_keeps_fallback_despite_late_answer() {
     let items = history_of(&rig);
     assert_eq!(items.len(), 1, "fallback History entries");
     assert_eq!(items[0].text, "This is complete.");
+    assert_eq!(items[0].polish, Some("timeout"));
     check_editor(&rig, "Notes:\nThis is complete.", 1, CLIPBOARD);
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        items[0].id,
+        "This is complete.",
+        "Late answer",
+    )));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "This is complete.");
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+}
+
+#[test]
+fn short_polish_survives_both_sides_of_the_old_deadline() {
+    for (spoken, answer, delay) in [
+        ("Yes.", "Yes.", 1150),
+        ("hello, Ada.", "Hello, Ada!", 1250),
+        ("Friday, sorry, Monday.", "Monday.", 1250),
+        ("Duma", "Duma.", 0),
+        ("- first\n- second.", "- First\n- Second.", 0),
+    ] {
+        let rig = editor();
+        let pending = hold(&rig, spoken);
+        std::thread::sleep(Duration::from_millis(delay));
+        pending.reply(answer);
+        completed(&rig);
+        let rows = history_of(&rig);
+        assert_eq!(rows[0].polish, Some("completed"), "{spoken}");
+        assert_eq!(rows[0].original.as_deref(), Some(spoken));
+        assert_eq!(rows[0].text, answer);
+        check_editor(&rig, &format!("Notes:\n{answer}"), 1, CLIPBOARD);
+        let w = rig.fake.world();
+        assert_eq!(w.requests.len(), 1);
+        assert_eq!(w.requests[0]["text"], spoken);
+    }
 }
 
 #[test]

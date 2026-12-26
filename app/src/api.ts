@@ -10,6 +10,7 @@ export type Rating = { helpful: boolean; note: string; attachments?: Attachment[
 export type HistoryItem = {
   id: string;
   raw: boolean;
+  polish: "completed" | "timeout" | "failed" | "rejected" | null;
   feedback: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
   original: string | null;

@@ -159,6 +159,7 @@ pub struct HistoryItem {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub math_ranges: Vec<(usize, usize)>,
     pub raw: bool,
+    pub polish: Option<&'static str>,
     pub text: String,
     pub outcome: String,
     pub duration_ms: u64,
@@ -229,6 +230,22 @@ fn timings(row: &Value) -> Vec<(&'static str, u64)> {
     .into_iter()
     .filter_map(|(label, ms)| Some((label, ms?)))
     .collect()
+}
+
+// Keep old entries with no evidence unlabeled.
+fn polish_label(row: &Value) -> Option<&'static str> {
+    let evidence = &row["evidence"];
+    if row["timings"]["polish_timeout"].is_number() || evidence["polish_error"] == "Timeout" {
+        Some("timeout")
+    } else if evidence["guard_rejected"].is_string() {
+        Some("rejected")
+    } else if evidence["polish_error"].is_string() {
+        Some("failed")
+    } else if evidence["model"].is_string() {
+        Some("completed")
+    } else {
+        None
+    }
 }
 
 fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
@@ -308,6 +325,9 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         original: original.map(str::to_owned),
         math_ranges: serde_json::from_value(evidence["math_ranges"].clone()).unwrap_or_default(),
         raw: false,
+        polish: (action == "dictate" && !text.is_empty())
+            .then(|| polish_label(&row))
+            .flatten(),
         text: text.to_owned(),
         outcome: outcome.to_owned(),
         timings: timings(&row),
