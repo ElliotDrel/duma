@@ -3,7 +3,7 @@
 //! Writes run on a background thread. Every line carries `ts`, `event`, `schema`, `channel`, `app_version`, `pid`.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 
@@ -32,6 +32,33 @@ pub fn now_rfc3339() -> String {
         .unwrap_or_default()
 }
 
+// Duma has one process per channel, but separate log workers can overlap
+// during restart. Serialize the whole record, including any short writes.
+static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn append(path: &std::path::Path, line: &Value) -> std::io::Result<std::fs::File> {
+    let mut record = format!("{line}\n");
+    let _guard = APPEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len() > 0 {
+        // Never concatenate a new event with a record torn by a prior crash.
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            record.insert(0, '\n');
+        }
+    }
+    file.write_all(record.as_bytes())?;
+    Ok(file)
+}
+
 impl EventLog {
     pub fn open(dir: PathBuf, channel: Channel) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<WriteRequest>();
@@ -49,11 +76,7 @@ impl EventLog {
                                 .and_then(|t| t.get(..10))
                                 .unwrap_or("unknown");
                             let path = dir.join(format!("duma-{date}.jsonl"));
-                            let written = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&path)
-                                .and_then(|mut file| writeln!(file, "{line}"));
+                            let written = append(&path, &line);
                             if let Err(error) = written {
                                 // Not log::error!: the logger writes through this thread.
                                 eprintln!("writing {}: {error}", path.display());
@@ -136,6 +159,46 @@ mod tests {
         assert_eq!(lines[1]["a"], 1);
         assert_eq!(lines[0]["channel_name"], "dev");
         assert_eq!(lines[1]["schema"], SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_torn_tail_cannot_swallow_the_next_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("torn.jsonl");
+        std::fs::write(&path, b"{").unwrap();
+        append(&path, &json!({"event":"recovered"})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "{\n{\"event\":\"recovered\"}\n"
+        );
+    }
+
+    #[test]
+    fn overlapping_log_workers_append_complete_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || EventLog::open(dir.path().to_path_buf(), Channel::Dev).unwrap();
+        let (old, new) = (open(), open());
+        for index in 0..32 {
+            old.event("old", json!({"index":index, "text":"first\\nline"}));
+            new.event("new", json!({"index":index, "text":"second"}));
+        }
+        old.flush().recv().unwrap();
+        new.flush().recv().unwrap();
+        let mut counts = [0; 2];
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(text.ends_with('\n'));
+            for line in text.lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                match row["event"].as_str().unwrap() {
+                    "old" => counts[0] += 1,
+                    "new" => counts[1] += 1,
+                    "log_opened" => (),
+                    event => panic!("unexpected event {event}"),
+                }
+            }
+        }
+        assert_eq!(counts, [32, 32]);
     }
 
     #[test]
