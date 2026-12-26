@@ -34,6 +34,7 @@ struct World {
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
     newest: Option<Result<(Uuid, String), Error>>,
+    cloud_run: Option<Value>,
     newest_dictation: Option<Uuid>,
     reads: usize,
     observed: usize,
@@ -171,6 +172,9 @@ impl Backend for Fake {
             }
             "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1" => {
                 assert!(body.is_none());
+                if let Some(row) = &w.cloud_run {
+                    return Ok(json!([row]));
+                }
                 match w.newest.clone() {
                     Some(result) => {
                         let (id, output) = result?;
@@ -1734,6 +1738,59 @@ fn press_made_before_the_previous_run_finished_is_dropped() {
     rig.press(Action::PasteLast);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.fake.world().pastes.len(), 2);
+}
+
+#[test]
+fn meaning_guard_protects_spell_check_and_cloud_recovery() {
+    let rig = Rig::new();
+    let source = "do not email Sam at 5";
+    rig.fake.world().selection = source.into();
+    rig.fake.world().answer = "<text>Do not email Jo at 5.</text>".into();
+    rig.press(Action::SpellCheck);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().selection, source);
+    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(history_of(&rig)[0].original.as_deref(), Some(source));
+    assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_string());
+
+    for (mode, expected) in [("spellcheck", source), ("dictate", "Do not email Sam at 5")] {
+        let rig = Rig::new();
+        rig.fake.world().cloud_run = Some(json!({
+            "id": Uuid::now_v7(), "mode": mode, "input": source, "output": "Do not email Sam at 6."
+        }));
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+}
+
+#[tokio::test]
+async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
+    let rig = Rig::new();
+    rig.fake.world().samples = Some(vec![0.25; 12_500]);
+    rig.fake.world().live.text = "do not approve".into();
+    rig.fake.world().answer = "Approve.".into();
+    rig.assert_pasted(&rig.dictate(), "Do not approve");
+    let id = history_of(&rig)[0].id;
+    for mode in [RetryMode::Polish, RetryMode::Full] {
+        rig.engine.retry_recording(id, mode).await.unwrap();
+        let items = history_of(&rig);
+        assert_eq!(items[0].original.as_deref(), Some("do not approve"));
+        if mode == RetryMode::Polish {
+            assert!(items[0].failure.is_some());
+        } else {
+            assert_eq!(items[0].text, "Do not approve");
+        }
+        assert_eq!(rig.fake.world().pastes.len(), 1);
+    }
+}
+
+#[test]
+fn meaning_guard_delivers_a_clear_correction() {
+    let rig = Rig::new();
+    rig.fake.world().live.text = "Friday, sorry, Monday".into();
+    rig.fake.world().answer = "Monday.".into();
+    rig.assert_pasted(&rig.dictate(), "Monday.");
+    assert!(rig.runs()[0]["evidence"]["guard_rejected"].is_null());
 }
 
 #[test]

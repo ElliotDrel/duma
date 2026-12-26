@@ -437,6 +437,10 @@ impl<P: Ports> Job<P> {
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
+        if let Err(reason) = text::meaning_guard(&source, &output, false) {
+            self.evidence.insert("guard_rejected".into(), json!(reason));
+            bail!("Spell check may have changed the meaning. The selection is unchanged.");
+        }
         if self.snapshot.settings.math_spell_check {
             output = self.solve_math(&output);
         }
@@ -589,7 +593,8 @@ impl<P: Ports> Job<P> {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            return text::dictation_guard(&source, &symbols);
+            text::meaning_guard(spoken, output, true)?;
+            return text::overlap_guard(&source, &symbols);
         }
         text::dictation_guard(spoken, output)
     }

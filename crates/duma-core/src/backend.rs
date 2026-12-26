@@ -531,12 +531,17 @@ impl Session {
         let mut text = crate::text::strip_wrapping(output);
         let mut transcript = None;
         // The server saves model output before the originating client validates it.
+        let spoken = rows[0]["input"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Error::Other)?;
         if rows[0]["mode"] == "dictate" {
-            let spoken = rows[0]["input"].as_str().ok_or(Error::Other)?;
-            transcript = Some(spoken.to_owned()).filter(|s| !s.trim().is_empty());
+            transcript = Some(spoken.to_owned());
             if crate::text::dictation_guard(spoken, &text).is_err() {
                 text = crate::text::rules_cleanup(spoken);
             }
+        } else if crate::text::meaning_guard(spoken, &text, false).is_err() {
+            text = spoken.to_owned();
         }
         Ok((!text.trim().is_empty()).then_some(SavedRun {
             id,

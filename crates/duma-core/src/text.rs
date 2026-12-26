@@ -33,11 +33,165 @@ pub(crate) fn strip_wrapping(output: &str) -> String {
     output.to_owned()
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
+        .map(|w| w.trim_matches(['\'', '’']))
         .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
+}
+
+fn words(text: &str) -> Vec<String> {
+    tokens(text)
+        .map(|w| w.to_lowercase().replace('’', "'"))
         .collect()
+}
+
+fn spoken_number(word: &str) -> Option<usize> {
+    const SMALL: &str = "zero one two three four five six seven eight nine ten eleven twelve \
+                         thirteen fourteen fifteen sixteen seventeen eighteen nineteen";
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    SMALL
+        .split_whitespace()
+        .position(|n| n == word)
+        .or_else(|| TENS.iter().position(|&n| n == word).map(|i| (i + 2) * 10))
+}
+
+// Keep independent numbers separate ("three thirty" → 3:30), but allow
+// "twenty five" → 25 and magnitude words in spoken amounts.
+fn amount(words: &[String]) -> Option<(usize, usize)> {
+    let mut group = spoken_number(&words[0])?;
+    if group == 0 {
+        return Some((0, 1));
+    }
+    let mut total = 0usize;
+    let mut count = 1;
+    for word in &words[1..] {
+        match word.as_str() {
+            "hundred" if group < 10 => group *= 100,
+            "thousand" | "million" | "billion" if group > 0 => {
+                let scale = match word.as_str() {
+                    "thousand" => 1_000,
+                    "million" => 1_000_000,
+                    _ => 1_000_000_000,
+                };
+                total = total.checked_add(group.checked_mul(scale)?)?;
+                group = 0;
+            }
+            _ => {
+                let Some(n) = spoken_number(word) else { break };
+                if n == 0
+                    || !(group.is_multiple_of(100)
+                        || (group.is_multiple_of(10) && group % 100 >= 20 && n < 10))
+                {
+                    break;
+                }
+                group += n;
+            }
+        }
+        count += 1;
+    }
+    Some((total.checked_add(group)?, count))
+}
+
+/// Compare high-risk details in order. Capitalization is evidence for names only
+/// in the source, since cleanup routinely capitalizes ordinary words.
+pub(crate) fn meaning_guard(source: &str, output: &str, dictation: bool) -> Result<(), String> {
+    let mut input = words(source);
+    let result = words(output);
+    let names: std::collections::HashSet<_> = tokens(source)
+        .zip(&input)
+        .filter(|(raw, word)| {
+            raw.starts_with(char::is_uppercase)
+                && !matches!(
+                    word.as_str(),
+                    "i" | "i'm"
+                        | "i'll"
+                        | "we"
+                        | "you"
+                        | "they"
+                        | "he"
+                        | "she"
+                        | "it"
+                        | "um"
+                        | "uh"
+                        | "please"
+                        | "do"
+                        | "does"
+                        | "did"
+                        | "is"
+                        | "are"
+                )
+        })
+        .map(|(_, word)| word.clone())
+        .collect();
+
+    // A correction can supersede one preceding word, never the rest of the sentence.
+    if dictation && input.len() == result.len() + 2 && !result.is_empty() {
+        let explicit_no = source.to_lowercase().contains(", no,");
+        for i in 1..input.len() - 1 {
+            let replaced = &input[i - 1];
+            let replacement = &input[i + 1];
+            let numeric = |s: &str| s.contains(char::is_numeric) || spoken_number(s).is_some();
+            if (input[i] == "sorry" || (input[i] == "no" && explicit_no))
+                && ((names.contains(replaced) && names.contains(replacement))
+                    || (numeric(replaced) && numeric(replacement))
+                    || (input[i] == "no" && !names.contains(replaced) && !numeric(replaced)))
+                && input[..i - 1] == result[..i - 1]
+                && input[i + 1..] == result[i - 1..]
+            {
+                input.drain(i - 1..=i);
+                break;
+            }
+        }
+    }
+    if details(&input, &names) != details(&result, &names) {
+        return Err("output changed a protected detail".into());
+    }
+    Ok(())
+}
+
+fn details(words: &[String], names: &std::collections::HashSet<String>) -> Vec<String> {
+    const PROTECTED: &str = "can could should would will must may might probably maybe perhaps \
+                                 possibly definitely never no without neither nor nothing nobody none";
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if let Some((value, consumed)) = amount(&words[i..]) {
+            kept.push(value.to_string());
+            i += consumed;
+            continue;
+        }
+        let word = &words[i];
+        i += 1;
+        let w = word.as_str();
+        let base = match w {
+            "can't" | "cannot" => "can",
+            "won't" => "will",
+            _ if w.ends_with("'ll") => "will",
+            _ => w.strip_suffix("n't").unwrap_or(w),
+        };
+        if PROTECTED.split_whitespace().any(|term| term == base) {
+            kept.push(base.to_owned());
+        } else if w.contains(char::is_numeric)
+            || matches!(
+                w,
+                "hundred" | "thousand" | "million" | "billion" | "trillion"
+            )
+            || (names.contains(w) && base == w && w != "not")
+        {
+            kept.push(word.clone());
+        }
+        if matches!(w, "not" | "cannot") || w.ends_with("n't") {
+            kept.push("not".into());
+        }
+    }
+    kept
+}
+
+pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+    meaning_guard(transcript, output, true)?;
+    overlap_guard(transcript, output)
 }
 
 /// Rejects cleanup output that added or dropped too much. A rejected output is replaced by the transcript.
@@ -46,7 +200,7 @@ fn words(text: &str) -> Vec<String> {
     clippy::cast_precision_loss,
     reason = "word counts in a dictation are well below the exact integer limit of f64"
 )]
-pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+pub(crate) fn overlap_guard(transcript: &str, output: &str) -> Result<(), String> {
     let source = words(transcript);
     let result = words(output);
     if result.is_empty() && !source.is_empty() {
@@ -160,9 +314,62 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "A13: word counts and overlap cannot detect lost negation"]
     fn a13_guard_rejects_lost_negation() {
         assert!(dictation_guard("do not approve", "Approve.").is_err());
+    }
+
+    #[test]
+    fn meaning_survives_natural_cleanup() {
+        for (source, output) in [
+            (
+                "Um, we should probably remove it",
+                "We should probably remove it.",
+            ),
+            ("Friday, sorry, Monday", "Monday."),
+            ("Tuesday, no, Wednesday", "Wednesday."),
+            ("call Sam, sorry, Jo at five", "Call Jo at five."),
+            ("send 12 sorry 15 copies", "Send 15 copies."),
+            ("do not email Jo", "Don’t email Jo."),
+            ("I won’t call Sam", "I will not call Sam."),
+            ("I cannot attend", "I can’t attend."),
+            (
+                "we should move it to Friday",
+                "We should reschedule for Friday.",
+            ),
+            ("meet Jo at three thirty", "Meet Jo at 3:30."),
+            ("uh we we should go", "We should go."),
+        ] {
+            assert_eq!(
+                dictation_guard(source, output),
+                Ok(()),
+                "{source} → {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_changed_details_even_with_high_overlap() {
+        for (source, output) in [
+            ("We should probably remove it", "Let's delete it."),
+            ("I might finish Friday", "I’ll finish Friday."),
+            ("we should probably remove it", "We should remove it."),
+            ("we can’t ship today", "We can ship today."),
+            ("please approve", "Please do not approve."),
+            ("never send that", "Send that."),
+            ("send it to Sam", "Send it to Jo."),
+            ("Sam called Jo", "Jo called Sam."),
+            ("send 15 copies to Sam", "Send 50 copies to Sam."),
+            ("send five copies", "Send 6 copies."),
+            ("send zero five", "Send 5."),
+            ("do not, sorry, approve", "Do approve."),
+            ("Friday, sorry, Monday", "Friday."),
+            ("do not call Sam, sorry, Jo", "Call Jo."),
+        ] {
+            assert!(
+                dictation_guard(source, output).is_err(),
+                "{source} → {output}"
+            );
+        }
     }
 
     #[test]
