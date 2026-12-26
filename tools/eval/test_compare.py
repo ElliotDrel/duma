@@ -1,0 +1,84 @@
+import json
+import unittest
+from datetime import date
+
+from compare import compare, score
+from sample import sample
+
+
+class ReplayTest(unittest.TestCase):
+    def setUp(self):
+        self.data = json.loads(json.dumps(sample()))
+
+    def report(self, **options):
+        return compare(self.data, date(2026, 12, 25), weeks=2, **options)
+
+    def test_review_changes_and_failures(self):
+        report = self.report()
+        pairs = {p["id"]: p for p in report["pairs"]}
+        self.assertEqual(pairs["list-audio"]["scores"], ["pass", "pass"])
+        self.assertEqual(pairs["list"]["scores"], ["pass", "pass"])
+        self.assertEqual(pairs["list-in-chat"]["scores"], ["pass", "format"])
+        self.assertTrue(pairs["list-in-chat"]["regression"])
+        self.assertEqual(pairs["negation"]["scores"], ["pass", "meaning"])
+        self.assertEqual(score(self.data["cases"][3], "Don't ship."), "pass")
+        self.assertEqual(pairs["ambiguous"]["scores"], ["uncertain"] * 2)
+        self.assertEqual(pairs["rare-name"]["previous_scores"], ["fail", "pass"])
+        self.assertEqual(pairs["rare-name"]["scores"], ["pass", "fail"])
+        self.assertEqual(report["cohort"]["added"], [{"pass": 1}] * 2)
+        self.assertEqual(report["cohort"]["unchanged"][1]["pass"], 7)
+        del self.data["cases"][-2]["reason"]
+        with self.assertRaises(ValueError):
+            self.report()
+
+    def test_reuse_and_invalidation(self):
+        first = self.report()
+        self.assertEqual(first, self.report())
+        self.assertEqual(first["estimated_refresh_usd"], 0)
+        self.data["cases"][0]["request"]["context"] = "notes"
+        report = self.report()
+        self.assertEqual([p["id"] for p in report["plan"] if p["action"] != "reuse"],
+                         ["list-audio"] * 2)
+        self.assertEqual(report["pairs"][0]["scores"], ["missing"] * 2)
+        self.assertGreater(report["estimated_refresh_usd"], 0)
+        self.assertEqual(report["spent_usd"], 0)
+
+    def test_refresh_and_repeats(self):
+        forced = self.report(force=True)
+        self.assertGreater(forced["estimated_refresh_usd"], 0)
+        self.assertEqual(forced["estimated_refresh_usd"],
+                         self.report(repeats=2)["estimated_refresh_usd"])
+        self.data["saved"][0]["date"] = "2026-12-11"
+        self.assertEqual(self.report()["plan"][0]["action"], "expired")
+        self.data["saved"].append(dict(self.data["saved"][0], date="2026-12-25"))
+        latest = self.report()["plan"][0]
+        self.assertEqual(latest["ages_days"], [0, 14])
+        self.assertEqual(latest["action"], "reuse")
+
+    def test_reprice_and_missing_timings(self):
+        result = self.report()["metrics"][0]
+        self.assertEqual(result["ms"]["provider"]["p95"], 80)
+        self.assertEqual(result["ms"]["paste"]["missing"], 12)
+        self.assertEqual(result["fallback"]["rate"], 1 / 12)
+        self.assertEqual(result["usage"]["audio_seconds"], 4)
+        self.data["rates"][0]["audio_seconds"] *= 2
+        new = self.report()
+        self.assertGreater(new["metrics"][0]["usd_per_success"], result["usd_per_success"])
+        self.assertEqual(new["estimated_refresh_usd"], 0)
+
+    def test_blind_and_tuned(self):
+        blind = self.report(blind=True)
+        self.assertNotIn("mock-", json.dumps(blind))
+        self.assertCountEqual(blind[3]["choices"], ["Ship.", "Do not ship."])
+        self.data["models"][1]["prompt"] = "New prompt"
+        with self.assertRaises(ValueError):
+            self.report()
+        self.data["pass"] = "tuned"
+        self.assertEqual(self.report()["stage"]["spell"][1], {"missing": 3})
+
+    def test_reject_ambiguous_answer_keys(self):
+        case = self.data["cases"][3]
+        for invalid in ("Do not ship.", ["Ship."]):
+            case["accepted"] = invalid
+            with self.assertRaises(ValueError):
+                self.report()
