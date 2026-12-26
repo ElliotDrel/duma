@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { api, invoke, onUiEvent, startSession, type HistoryItem, type UiEvent } from "./api";
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import { proseDiff } from "./proseDiff";
-import { canExpire, changeStack, completed, isListening, type Result } from "./review";
+import { changeStack, completed, expiryDelay, isListening, type Result } from "./review";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
@@ -40,20 +40,27 @@ function Overlay() {
   const editing = !!stack.open;
   const status = secondary ?? (event.type === "idle" ? null : event);
   const rows = editing ? 1 : stack.results.length ? stack.results.length + Number(!!status) : 0;
+  // A live status can become a result without changing the window height.
+  // Never re-focus an editor when a new result arrives behind it.
+  const visibleResults = editing ? null : stack.results;
   const active = useRef(false);
 
   useEffect(() => {
     if (!rows && !active.current) return;
     active.current = !!rows;
-    void invoke("feedback_editor", { editing, rows }).then(() => {
+    void invoke<number | null>("feedback_editor", { editing, rows }).then(offset => {
+      // A window appearing under a stationary pointer may never get mouseenter.
+      const result = offset != null && visibleResults?.at(-1 - offset);
+      if (result) dispatch({ type: "hover", id: result.id, expected: stack });
       if (editing && !document.activeElement?.matches("textarea"))
         document.querySelector("textarea")?.focus();
     });
-  }, [editing, rows]);
+  }, [editing, rows, visibleResults]);
 
-  useEffect(() => {
-    if (!canExpire(stack, choices.length > 0)) return;
-    const timer = window.setTimeout(() => dispatch({ type: "expire" }), 4000);
+  useLayoutEffect(() => {
+    const delay = expiryDelay(stack, choices.length > 0);
+    if (delay === null) return;
+    const timer = window.setTimeout(() => dispatch({ type: "expire", expected: stack }), delay);
     return () => window.clearTimeout(timer);
   }, [stack, choices.length]);
 
@@ -99,7 +106,7 @@ function Overlay() {
       {!pending && <div className={`pill ${tone(event)}`} role="status"><Status event={event} levels={levels} /></div>}
     </div>
   );
-  return <div className="stage reviewing">
+  return <div className="stage reviewing" onMouseLeave={() => dispatch({ type: "leave" })}>
     {prompt}
     {!editing && status && <div className={`pill live-status ${tone(status)}`} role="status">
       <Status event={status} levels={levels} />
@@ -136,7 +143,7 @@ function Status({ event, levels }: { event: UiEvent; levels: number[] }) {
     {event.type === "hands_free" && "Hands-free"}
     {event.type === "working" && event.label}
     {event.type === "secondary" && <span>{keyboard.message(event.label)}</span>}
-    {event.type === "done" && <span className="result">{event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent"}</span>}
+    {event.type === "done" && <span className="result">{event.action} · {event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent"}</span>}
     {event.type === "message" && <span className="message" title={keyboard.message(event.text)}>{keyboard.message(event.text)}</span>}
   </>;
 }

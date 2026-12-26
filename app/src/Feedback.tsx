@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, currentEpoch, invoke, type Rating } from "./api";
+import { api, currentEpoch, type Rating } from "./api";
 import { keyboard } from "./keyboard";
 import { feedbackEdit, reviewFeedback } from "./review";
 import "./feedback.css";
@@ -12,9 +12,7 @@ function guard(id: string, dirty: boolean) {
   if (dirty) pending.add(id);
   else pending.delete(id);
   const isDirty = pending.size > 0;
-  if (wasDirty !== isDirty) {
-    void invoke("feedback_pending", { pending: isDirty, orphaned: orphans.size > 0 });
-  }
+  if (wasDirty !== isDirty) void api.feedbackPending(isDirty, orphans.size > 0);
 }
 
 // Drafts whose row unmounted before a save succeeded. The row gives up its
@@ -66,7 +64,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
   const saved = useRef(initial);
   const committed = useRef(initial);
   const submitted = useRef(false);
-  const queued = useRef<Rating | null>(null);
+  const queued = useRef<{ next: Rating; localOnly: boolean } | null>(null);
   const writes = useRef<Promise<void> | null>(null);
   const chooser = useRef<HTMLInputElement>(null);
   const choosing = useRef(false);
@@ -91,9 +89,9 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
   function save(purpose: "draft" | "rating" | "submit" = "draft", confirmed?: Rating) {
     const next = draft.current;
     const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
-    if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
+    if (!next || (purpose === "draft" && (next === saved.current || next === queued.current?.next))) return writes.current;
     if (purpose === "submit") submitted.current = false;
-    queued.current = next;
+    queued.current = { next, localOnly: purpose === "draft" };
     setStatus("Saving…");
     // Invoke immediately on a thumb click. Serialize only overlapping writes.
     const write = () => api.feedback(id, next, purpose,
@@ -111,7 +109,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
         saved.current = next;
         orphans.delete(orphanKey);
       }
-      if (queued.current !== next || writes.current !== active) return;
+      if (writes.current !== active) return;
       queued.current = null;
       writes.current = null;
       if (draft.current !== next) return;
@@ -157,7 +155,10 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
         return;
       }
     }
-    const { next, saveVote } = feedbackEdit(draft.current, editing ? null : local.current, mask, vote);
+    // A resumed draft is not a vote. A pending vote does count, so a quick
+    // reversal queues behind it even when it matches the last saved rating.
+    const rated = queued.current && !queued.current.localOnly ? queued.current.next : committed.current;
+    const { next, saveVote } = feedbackEdit(rated, editing ? draft.current : local.current, mask, vote);
     if (!next) { close(); return; }
     if (next !== draft.current) change(next);
     if (saveVote) void save("rating");
@@ -210,6 +211,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     orphans.delete(orphanKey);
     guard(id, false);
     setPrompt(false);
+    setReplacement(undefined);
     setOpening(undefined);
     setEditing(false);
     onEditing?.(false);
@@ -218,7 +220,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
   const backup = useEffectEvent(() => {
     // A pending vote or submission can still ask for confirmation. A timer
     // or blur must not enqueue a newer write that supersedes its reply.
-    if (!replacement && !writes.current) void save();
+    if (currentEpoch() && !replacement && !writes.current) void save();
   });
   const leave = useEffectEvent(() => {
     if (choosing.current || replacement) return;
@@ -231,7 +233,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
   // After unmount no editor can retry or discard, so hand the draft to
   // `orphans` and drop the guard once the last save and upload have settled.
   function release() {
-    if (mounted.current || uploading.current) return;
+    if (!currentEpoch() || mounted.current || uploading.current) return;
     if (draft.current && draft.current !== saved.current) orphans.set(orphanKey, draft.current);
     guard(id, false);
   }
@@ -241,7 +243,11 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     onEditing?.(true);
   });
   const abandon = useEffectEvent(() => {
-    if (pending.has(id)) void Promise.resolve(save()).then(release);
+    if (!currentEpoch()) {
+      // Sign-out cleared both native guards. Never retain this profile's drafts.
+      pending.clear();
+      orphans.clear();
+    } else if (pending.has(id)) void Promise.resolve(save()).then(release);
   });
 
   useEffect(() => {

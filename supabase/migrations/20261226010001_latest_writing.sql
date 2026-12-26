@@ -4,7 +4,8 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 with candidate as (
     select w.id,w.data,w.revision,w.kind,w.data#>>'{run,action}' as mode,
         w.data#>>'{evidence,transcript,text}' as input,
-        w.data#>>'{run,outcome,output_text}' as exact,
+        case when w.data#>>'{run,outcome,status}'='completed'
+             then w.data#>>'{run,outcome,output_text}' end as exact,
         r.output as model
     from public.writing_state w
     left join public.runs r on r.id=w.id and r.user_id=auth.uid()
@@ -13,11 +14,17 @@ with candidate as (
       and w.data#>>'{evidence,source_run_id}' is null
       and (not dictation or w.data#>>'{run,action}'='dictate')
       and (w.data#>>'{run,action}' <> 'dictate'
-          or nullif(btrim(w.data#>>'{evidence,transcript,text}'),'') is not null)
+          or (jsonb_typeof(w.data#>'{evidence,transcript,text}')='string'
+              and public.writing_has_text(w.data#>>'{evidence,transcript,text}')))
       and w.data#>>'{evidence,target_at_paste,secure}' is distinct from 'true'
-      and (w.data#>>'{run,outcome,status}'='completed' or (
-         w.id=local_timeout and w.data#>>'{run,outcome,status}'='failed'
-         and w.data#>>'{run,outcome,stage}' in ('polish','spell_check') and r.output is not null))
+      -- Filter before LIMIT. Only a timeout can use model text, and a bad
+      -- newer result must not hide the last usable result on either shortcut.
+      and ((w.data#>>'{run,outcome,status}'='completed'
+            and jsonb_typeof(w.data#>'{run,outcome,output_text}')='string'
+            and public.writing_has_text(w.data#>>'{run,outcome,output_text}'))
+         or (w.id=local_timeout and w.data#>>'{run,outcome,status}'='failed'
+            and w.data#>>'{run,outcome,stage}' in ('polish','spell_check')
+            and public.writing_has_text(r.output)))
     order by w.id desc limit 1
 )
 select coalesce(jsonb_agg(jsonb_build_object('id',c.id,'input',c.input,'mode',c.mode,

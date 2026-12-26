@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canExpire, changeStack, completed, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
+import { changeStack, completed, expiryDelay, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -20,22 +20,32 @@ test("both completion orders keep independent feedback targets and hide text", (
 
 test("hover pauses expiry and the pointer stays over the same result", () => {
   let stack = add({ results: [] }, spelling);
-  stack = changeStack(stack, { type: "hover", id: "s" });
+  const original = stack;
+  assert.equal(expiryDelay(stack, false), 4000);
+  stack = changeStack(stack, { type: "hover", id: "s", expected: original });
+  assert.equal(expiryDelay(stack, false), null);
   stack = add(stack, dictation);
   assert.equal(stack.results.at(-1).id, "s");
-  assert.equal(changeStack(stack, { type: "expire" }), stack);
-  stack = changeStack(stack, { type: "leave" });
-  assert.deepEqual(changeStack(stack, { type: "expire" }), { results: [] });
+  assert.equal(changeStack(stack, { type: "expire", expected: stack }), stack);
+  const left = changeStack(stack, { type: "leave" });
+  assert.equal(expiryDelay(left, false), 2000);
+  assert.equal(changeStack(left, { type: "hover", id: "s", expected: original }), left);
+  assert.equal(changeStack(left, { type: "expire", expected: original }), left);
+  const back = changeStack(left, { type: "hover", id: "s" });
+  assert.equal(expiryDelay(back, false), null);
+  assert.equal(changeStack(back, { type: "expire", expected: left }), back);
+  assert.equal(expiryDelay(add(left, { ...dictation, run_id: "fresh" }), false), 4000);
+  assert.deepEqual(changeStack(left, { type: "expire", expected: left }), { results: [] });
 });
 
 test("formatting choices pause expiry without replacing a result or its editor", () => {
   const result = add({ results: [] }, dictation);
-  assert.equal(canExpire(result, false), true);
-  assert.equal(canExpire(result, true), false);
+  assert.equal(expiryDelay(result, false), 4000);
+  assert.equal(expiryDelay(result, true), null);
   assert.equal(completed({ type: "formatting", run_id: "choice", open: true }), undefined);
   const note = changeStack(result, { type: "open", id: "d" });
-  assert.equal(canExpire(note, true), false);
-  assert.equal(canExpire(note, false), false);
+  assert.equal(expiryDelay(note, true), null);
+  assert.equal(expiryDelay(note, false), null);
   assert.equal(add(note, spelling).open, "d");
 });
 
@@ -44,7 +54,7 @@ test("later completions cannot retarget a draft or diff", () => {
   stack = changeStack(stack, { type: "open", id: "s" });
   for (let i = 0; i < 20; i++) stack = add(stack, { ...dictation, run_id: String(i) });
   assert.equal(stack.open, "s");
-  assert.equal(changeStack(stack, { type: "expire" }), stack);
+  assert.equal(changeStack(stack, { type: "expire", expected: stack }), stack);
   assert.deepEqual(stack.results.map(r => r.id), ["s", "19"]);
   assert.deepEqual(changeStack(stack, { type: "back" }), { results: stack.results });
   assert.deepEqual(changeStack(stack, { type: "close", id: "s" }).results.map(r => r.id), ["19"]);
@@ -69,17 +79,33 @@ test("the active preview, original, and delivered version have separate identiti
   assert.equal(viewedVersion({ variants: [] }, -1, false), undefined);
 });
 
-test("opening a note respects the fresh vote and never votes for a deleted draft", () => {
+test("opening a note prefers the local draft and never votes, even after its deletion", () => {
   const fresh = { version: 0, helpful: false, note: "Updated elsewhere" };
   const draft = { version: 0, helpful: true, note: "My draft" };
   const edit = feedbackEdit(fresh, null, 0);
   assert.equal(edit.next, fresh);
   assert.equal(edit.saveVote, false);
   assert.deepEqual(feedbackEdit(fresh, draft, 0), {
-    next: { ...draft, helpful: false }, saveVote: false,
+    next: draft, saveVote: false,
   });
   assert.deepEqual(feedbackEdit(null, null, 0), { next: null, saveVote: false });
   assert.deepEqual(feedbackEdit(null, draft, 0), { next: draft, saveVote: false });
+});
+
+test("resuming a local thumb does not vote until clicked, and quick reversals follow the pending vote", () => {
+  const rated = { version: 1, helpful: true, note: "Submitted" };
+  const draft = { version: 1, helpful: false, note: "Local", attachments: [{ id: "a", name: "a.png" }] };
+  const resume = feedbackEdit(rated, draft, 1);
+  assert.equal(resume.next, draft);
+  assert.equal(resume.saveVote, false);
+  const vote = feedbackEdit(rated, resume.next, 1, false);
+  assert.equal(vote.next, draft);
+  assert.equal(vote.saveVote, true);
+  assert.equal(feedbackEdit(rated, draft, 1, true).saveVote, false);
+  assert.equal(feedbackEdit(vote.next, draft, 1, false).saveVote, false);
+  assert.deepEqual(feedbackEdit(vote.next, draft, 1, true), {
+    next: { ...draft, helpful: true }, saveVote: true,
+  });
 });
 
 test("an explicit thumb click changes the vote without losing an active correction", () => {

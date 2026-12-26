@@ -2,7 +2,10 @@
 use super::{Feedback, Paths, Result, Row, Uuid, Value, ensure, fs, json};
 use crate::history::{attachment, attachment_dir};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::{io::Cursor, path::Path};
+use std::{
+    io::{Cursor, ErrorKind, Write},
+    path::{Path, PathBuf},
+};
 
 const MAX: usize = 8 * 1024 * 1024;
 
@@ -102,23 +105,74 @@ pub(super) fn pack(paths: &Paths, row: &mut Row) -> Result<()> {
     Ok(())
 }
 
-// Own only newly created files until SQLite commits. Never remove an existing file.
+// Own only the files and directories created by this page until SQLite commits.
 #[derive(Default)]
-pub(super) struct Incoming(Vec<std::path::PathBuf>);
+pub(super) struct Incoming {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
 
 impl Incoming {
     pub(super) fn commit(mut self) {
-        self.0.clear();
+        self.files.clear();
+        self.dirs.clear();
+    }
+
+    // False means this local ID is occupied by another file. I/O errors retry the page.
+    fn install(&mut self, paths: &Paths, dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+        // Check each component before descending. An interrupted import can
+        // leave an empty directory, but a link must never redirect a write.
+        let mut current = paths.root.clone();
+        ensure!(
+            current.symlink_metadata()?.is_dir(),
+            "invalid profile directory"
+        );
+        for part in dir.strip_prefix(&paths.root)? {
+            current.push(part);
+            match fs::create_dir(&current) {
+                Ok(()) => self.dirs.push(current.clone()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    ensure!(
+                        current.symlink_metadata()?.is_dir(),
+                        "invalid attachment directory"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // History opens the first directory entry. Reuse only an exact match.
+        let mut entries = fs::read_dir(dir)?;
+        if let Some(entry) = entries.next().transpose()? {
+            return Ok(entries.next().transpose()?.is_none()
+                && entry.file_name() == name
+                && entry.file_type()?.is_file()
+                && entry.metadata()?.len() == u64::try_from(bytes.len())?
+                && fs::read(entry.path())? == bytes);
+        }
+
+        // Stage beside the directory so even a crash cannot expose a partial
+        // attachment. A hard link publishes atomically without replacing a file.
+        let tmp = dir.with_file_name(format!("{}.tmp", Uuid::now_v7()));
+        let mut staging = Self::default();
+        let mut file = fs::File::create_new(&tmp)?;
+        staging.files.push(tmp.clone());
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let path = dir.join(name);
+        fs::hard_link(tmp, &path)?;
+        self.files.push(path);
+        Ok(true)
     }
 }
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        for path in &self.0 {
+        for path in &self.files {
             let _ = fs::remove_file(path);
-            if let Some(parent) = path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+        }
+        for dir in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
         }
     }
 }
@@ -130,13 +184,13 @@ pub(super) fn unpack(
     data: &mut Value,
     incoming: &mut Incoming,
 ) -> Result<bool> {
-    let Ok(feedback) = serde_json::from_value::<Feedback>(data["feedback"].clone()) else {
+    let Ok(mut feedback) = serde_json::from_value::<Feedback>(data["feedback"].clone()) else {
         return Ok(false);
     };
     let mut remaining = MAX;
     let mut seen = std::collections::HashSet::new();
     let mut pending = Vec::new();
-    for file in &feedback.attachments {
+    for file in &mut feedback.attachments {
         let Some(encoded) = data["files"][file.id.to_string()].as_str() else {
             return Ok(false);
         };
@@ -147,30 +201,26 @@ pub(super) fn unpack(
             return Ok(false);
         }
         remaining -= bytes.len();
-        let dir = attachment_dir(paths, run, file.id);
-        let path = dir.join(&file.name);
-        if dir.try_exists()? {
-            if !path.try_exists()?
-                || !path.symlink_metadata()?.is_file()
-                || fs::read(&path)? != bytes
-            {
-                return Ok(false);
-            }
-        } else {
-            pending.push((dir, path, &file.name, bytes));
+        pending.push((file, bytes));
+    }
+    for (file, bytes) in pending {
+        // An edited file must neither be overwritten nor block unrelated rows.
+        // The same remote file gets the same alternate ID on subsequent revisions.
+        while !incoming.install(
+            paths,
+            &attachment_dir(paths, run, file.id),
+            &file.name,
+            &bytes,
+        )? {
+            let mut key = ring::digest::Context::new(&ring::digest::SHA256);
+            key.update(file.id.as_bytes());
+            key.update(file.name.as_bytes());
+            key.update(&bytes);
+            file.id = Uuid::from_slice(&key.finish().as_ref()[..16])?;
+            ensure!(seen.insert(file.id), "duplicate attachment ID");
         }
     }
-    for (dir, path, name, bytes) in pending {
-        let tmp = dir.with_extension(format!("{}.tmp", Uuid::now_v7()));
-        fs::create_dir_all(&tmp)?;
-        let part = tmp.join(name);
-        incoming.0.push(part.clone());
-        fs::write(&part, bytes)?;
-        fs::File::options().write(true).open(part)?.sync_all()?;
-        fs::rename(tmp, dir)?;
-        incoming.0.pop();
-        incoming.0.push(path);
-    }
+    data["feedback"] = json!(feedback);
     data.as_object_mut().map(|map| map.remove("files"));
     Ok(true)
 }

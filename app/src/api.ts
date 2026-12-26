@@ -117,6 +117,16 @@ export const api = {
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
+  feedbackPending: async (pending: boolean, orphaned: boolean) => {
+    // The native side clears both close guards before notifying us of sign-out.
+    const initial = epoch;
+    if (!initial) return;
+    try {
+      await invoke("feedback_pending", { pending, orphaned });
+    } catch (error) {
+      if (epoch === initial) throw error;
+    }
+  },
   feedbackResult: (id: string) => invoke<HistoryItem>("feedback_result", { id }),
   feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit", expected?: Rating | null) =>
     invoke<Rating | null>("save_feedback", { id, feedback, purpose, expected }),

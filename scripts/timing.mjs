@@ -45,6 +45,9 @@ export async function summarize(rows) {
     add('focus', span(t.focus_started, t.focus_ready));
     add('selection', span(t.focus_ready, t.selection_ready));
     add('mic_open', span(t.mic_opening, t.mic_started ?? t.mic_open_failed));
+    if (action === 'dictate' && !retry && valid(e.pending_at_start))
+      add(e.pending_at_start === 0 ? 'press_to_mic_idle' : 'press_to_mic_overlap', t.mic_started);
+    add('polish_wait', span(t.polish_queued, t.polish_admitted));
     add('mic_stop', span(t.mic_stopping, t.mic_stopped ?? t.mic_stop_failed));
     fields('recording_', e.recording, 'open first_audio');
     fields('speech_', e.transcript, 'connect session_ready first_delta commit_sent committed final commit_to_final');

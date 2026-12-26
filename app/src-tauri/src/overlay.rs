@@ -35,15 +35,47 @@ tauri_nspanel::tauri_panel! {
     })
 }
 
-fn position(app: &AppHandle, (width, height): (f64, f64)) -> Option<(f64, f64)> {
-    let monitor = app.primary_monitor().ok().flatten()?;
+fn position(app: &AppHandle, size: (f64, f64)) -> Option<(f64, f64)> {
+    Some(origin(&app.primary_monitor().ok().flatten()?, size))
+}
+
+fn origin(monitor: &tauri::Monitor, (width, height): (f64, f64)) -> (f64, f64) {
     let scale = monitor.scale_factor();
     let size = monitor.work_area().size.to_logical::<f64>(scale);
     let origin = monitor.work_area().position.to_logical::<f64>(scale);
-    Some((
+    (
         origin.x + (size.width - width) / 2.0,
         origin.y + size.height - height - BOTTOM_MARGIN,
-    ))
+    )
+}
+
+// The panel grows upwards. Only return a row counted from the bottom,
+// never the desktop coordinates or any position outside the result area.
+fn hovered_result(app: &AppHandle, rows: u8) -> Option<u8> {
+    let monitor = app.primary_monitor().ok().flatten()?;
+    let (left, top) = origin(&monitor, RESULT);
+    let point = app
+        .cursor_position()
+        .ok()?
+        .to_logical::<f64>(monitor.scale_factor());
+    result_row(rows, point.x - left, point.y - top)
+}
+
+fn result_row(rows: u8, x: f64, y: f64) -> Option<u8> {
+    if !(0.0..RESULT.0).contains(&x) {
+        return None;
+    }
+    (0..rows.min(2)).find(|&row| (0.0..RESULT.1).contains(&(y + f64::from(row) * (RESULT.1 + GAP))))
+}
+
+#[test]
+fn stationary_pointer_targets_only_the_visible_result_rows() {
+    assert_eq!(result_row(1, 100.0, 12.0), Some(0));
+    assert_eq!(result_row(2, 100.0, -20.0), Some(1));
+    assert_eq!(result_row(1, 100.0, -20.0), None);
+    assert_eq!(result_row(2, 100.0, -2.0), None);
+    assert_eq!(result_row(3, 100.0, -50.0), None);
+    assert_eq!(result_row(2, RESULT.0, 12.0), None);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -112,7 +144,8 @@ pub(super) fn feedback_editor(
     window: tauri::WebviewWindow,
     editing: bool,
     rows: u8,
-) {
+) -> Option<u8> {
+    let mut hovered = None;
     if window.label() == LABEL {
         let _ = engine.scoped(epoch).with_profile(|_| {
             if editing {
@@ -122,12 +155,14 @@ pub(super) fn feedback_editor(
                 // hit area tight and never focus a window just for a result.
                 let height = (RESULT.1 + GAP) * f64::from(rows.min(3)) - GAP;
                 show_review(window.app_handle(), (RESULT.0, height));
+                hovered = hovered_result(window.app_handle(), rows);
             } else {
                 close(window.app_handle());
             }
             Ok(())
         });
     }
+    hovered
 }
 
 fn review() -> MutexGuard<'static, Option<(f64, f64)>> {

@@ -55,6 +55,7 @@
 
 .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .done .dot { background: #7cc49a; }
+.stage:not(.reviewing) .pill.done { width: fit-content; padding: 0 10px; }
 .warning .dot { background: #f4bd69; }
 .error .dot { background: #f07a6a; }
 

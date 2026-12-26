@@ -1,7 +1,7 @@
 use super::*;
 use crate::dictionary::{Change, Dictionary};
 
-fn save(rig: &Rig, term: &str, alias: Option<&str>) {
+pub(super) fn save(rig: &Rig, term: &str, alias: Option<&str>) {
     let root = rig.profile();
     let rev = Dictionary::load(&root).unwrap().revision;
     Dictionary::change(
@@ -275,7 +275,7 @@ fn an_old_server_cannot_change_the_case_of_a_dictated_address() {
 }
 
 #[tokio::test]
-async fn fallback_preserves_exact_saved_terms_on_delivery_and_audio_retry() {
+async fn live_fallback_and_rejected_audio_retry_preserve_saved_terms() {
     let rig = Rig::new();
     for term in ["iPhone", "eBay", "macOS", "npm"] {
         save(&rig, term, None);
@@ -301,9 +301,10 @@ async fn fallback_preserves_exact_saved_terms_on_delivery_and_audio_retry() {
             .await
             .unwrap();
         let rows = history_of(&rig);
-        assert_eq!(rows[0].text, expected);
+        assert_eq!(rows[0].outcome, "failed");
         assert_eq!(rows[0].original.as_deref(), Some(spoken));
-        assert_eq!(rows[0].polish, Some("rejected"));
+        assert_eq!(rows[0].text_retry, Some(RetryMode::Polish));
+        assert!(rig.runs().last().unwrap()["evidence"]["guard_rejected"].is_string());
     }
     assert_eq!(rig.fake.world().pastes.len(), 6);
 }

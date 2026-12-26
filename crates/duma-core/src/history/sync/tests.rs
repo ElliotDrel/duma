@@ -112,6 +112,30 @@ fn local(paths: &Paths) -> Result<Uuid> {
     Ok(id)
 }
 
+#[test]
+fn paste_lookup_never_moves_the_sync_cursor_or_rewrites_a_cache_hit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let id = Uuid::now_v7();
+    let row = json!({"kind":"run","id":id,"revision":id,"seq":999,
+        "data":{"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+        "run":{"action":"dictate","outcome":{"status":"completed","output_text":"New."}},"evidence":{"transcript":{"text":"new"}}}});
+    super::cache_latest(&paths, vec![row.clone()])?;
+    let db = super::open(&paths)?;
+    let cursor: i64 = db.query_row(
+        "SELECT count(*) FROM offsets WHERE file='cursor'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cursor, 0);
+    let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    let before = version()?;
+    super::cache_latest(&paths, vec![row])?;
+    assert_eq!(version()?, before);
+    assert_eq!(history::require_run(&paths, id)?.text, "New.");
+    Ok(())
+}
+
 fn png() -> Result<Vec<u8>> {
     let mut bytes = vec![];
     let mut writer = png::Encoder::new(&mut bytes, 1, 1).write_header()?;
@@ -401,7 +425,12 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
         });
         receive(&p, &[], &rows, Page::Complete)?;
         let reopened = profile(&dir, owner);
-        assert!(!history::require_run(&reopened, id)?.eligible());
+        let item = history::require_run(&reopened, id)?;
+        assert!(!item.eligible());
+        if status == "failed" && stage == "polish" {
+            assert_eq!(item.failure.as_deref(), Some("AI polish failed."));
+            assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        }
         if status == "failed" && stage == "delivery" {
             let original = tempfile::tempdir()?;
             let device = profile(&original, owner);
@@ -419,6 +448,30 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             assert!(history::latest(&reopened, latest)?.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn legacy_synced_cancellation_keeps_text_without_authorizing_polish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let id = Uuid::now_v7();
+    // A previous sync client sent neither the failed stage nor the error.
+    let row = super::Row {
+        kind: "run".into(),
+        id,
+        revision: id,
+        data: json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}},
+            "evidence":{"transcript":{"text":"partial"}}}),
+        seq: 1,
+    };
+    receive(&paths, &[], &[row], Page::Complete)?;
+    let item = history::require_run(&profile(&dir, owner), id)?;
+    assert_eq!(item.original.as_deref(), Some("partial"));
+    assert_eq!(item.text_retry, None);
+    assert!(!item.eligible());
     Ok(())
 }
 
@@ -859,25 +912,35 @@ fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<(
     Ok(())
 }
 
+fn attachment_page(id: Uuid, first: Uuid, second: Uuid) -> [super::Row; 1] {
+    [super::Row {
+        id,
+        revision: Uuid::now_v7(),
+        seq: 4,
+        kind: "feedback".into(),
+        data: json!({"feedback":{"helpful":true,"note":"","attachments":[
+            {"id":first,"name":"a.txt"},{"id":second,"name":"b.txt"}
+        ]},"files":{(first.to_string()):"YQ==",(second.to_string()):"Yg=="}}),
+    }]
+}
+
 #[test]
 fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = profile(&dir, Uuid::now_v7());
     let id = local(&paths)?;
     let file = Uuid::now_v7();
-    let rows = [super::Row {
-        id,
-        revision: Uuid::now_v7(),
-        seq: 4,
-        kind: "feedback".into(),
-        data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":file,"name":"a.txt"}]},"files":{(file.to_string()):"YQ=="}}),
-    }];
+    let second = Uuid::now_v7();
+    let empty = history::attachment_dir(&paths, id, second);
+    fs::create_dir_all(&empty)?;
+    let rows = attachment_page(id, file, second);
     let db = super::open(&paths)?;
     let (_, batch) = pending(&paths)?;
     assert!(!batch.is_empty());
     db.execute_batch("CREATE TRIGGER fail_store BEFORE INSERT ON writing WHEN NEW.kind='feedback' BEGIN SELECT RAISE(ABORT,'blocked'); END;")?;
     assert!(receive(&paths, &batch, &rows, Page::Complete).is_err());
-    assert!(history::attachment(&paths, id, file).is_err());
+    assert!(!history::attachment_dir(&paths, id, file).try_exists()?);
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
     let (cursor, retry) = pending(&paths)?;
     assert_eq!(cursor, 0);
     assert_eq!(retry.len(), batch.len());
@@ -885,6 +948,54 @@ fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<
     assert!(receive(&paths, &retry, &rows, Page::Complete)?);
     assert_eq!(pending(&paths)?.0, 4);
     assert_eq!(fs::read(history::attachment(&paths, id, file)?)?, b"a");
+    assert_eq!(fs::read(history::attachment(&paths, id, second)?)?, b"b");
+    Ok(())
+}
+
+#[test]
+fn conflicting_local_attachment_keeps_both_files_and_sync_progress() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    for name in ["other.txt", "b.txt"] {
+        let id = Uuid::now_v7();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        let mut rows = attachment_page(id, first, second);
+        let existing = history::attachment_dir(&paths, id, second);
+        fs::create_dir_all(&existing)?;
+        let conflict = existing.join(name);
+        fs::write(&conflict, b"local")?;
+        assert!(receive(&paths, &[], &rows, Page::Complete)?);
+        let saved = super::submitted(&paths, id)?.unwrap();
+        assert_eq!(saved.attachments[0].id, first);
+        let alternate = saved.attachments[1].id;
+        assert_ne!(alternate, second);
+        assert_eq!(fs::read(history::attachment(&paths, id, alternate)?)?, b"b");
+        rows[0].revision = Uuid::now_v7();
+        rows[0].seq = 5;
+        rows[0].data["feedback"]["note"] = json!("updated");
+        assert!(receive(&paths, &[], &rows, Page::Complete)?);
+        let updated = super::submitted(&paths, id)?.unwrap();
+        assert_eq!(updated.note, "updated");
+        assert_eq!(updated.attachments[1].id, alternate);
+        assert_eq!(fs::read(&conflict)?, b"local");
+        assert_eq!(fs::read_dir(&existing)?.count(), 1);
+        assert_eq!(pending(&paths)?.0, 5);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn attachment_recovery_never_follows_a_link() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let outside = tempfile::tempdir()?;
+    let rows = attachment_page(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    std::os::unix::fs::symlink(outside.path(), paths.root.join("feedback"))?;
+    assert!(receive(&paths, &[], &rows, Page::Complete).is_err());
+    assert_eq!(pending(&paths)?.0, 0);
+    assert_eq!(fs::read_dir(outside.path())?.count(), 0);
     Ok(())
 }
 
