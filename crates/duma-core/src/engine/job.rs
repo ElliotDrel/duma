@@ -271,10 +271,13 @@ impl<P: Ports> Job<P> {
             }
             (Outcome::Cancelled | Outcome::Retried { .. }, _) => UiEvent::Idle,
             (Outcome::Completed { delivery, .. }, _) => UiEvent::Done {
-                action: if action == Action::SpellCheck {
-                    "Spelling"
-                } else {
-                    "Dictation"
+                action: match action {
+                    Action::Dictate => "Dictation",
+                    Action::SpellCheck => "Spelling",
+                    Action::SolveMath => "Math",
+                    Action::PasteLast => "Paste last",
+                    Action::PasteRaw => "Paste raw",
+                    Action::Cancel => "Cancel",
                 },
                 run_id: matches!(action, Action::Dictate | Action::SpellCheck).then_some(self.id),
                 paste_outcome: delivery.paste_outcome,

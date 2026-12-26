@@ -1047,7 +1047,14 @@ fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
     rig.fake.world().selection = "fixd".into();
     rig.fake.world().answer = "fixed".into();
     rig.press(Action::SpellCheck);
-    rig.finish();
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Done {
+            action: "Spelling",
+            run_id: Some(_),
+            ..
+        }
+    ));
     let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
     let paths = Paths {
         root: rig.profile(),
@@ -2992,7 +2999,7 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         assert_eq!(report["restored_clipboard"], true);
         assert_eq!(
             ui,
-            json!({"type":"done", "paste_outcome":expected, "run_id":rig.runs()[0]["run_id"]})
+            json!({"type":"done", "action":"Dictation", "paste_outcome":expected, "run_id":run["run_id"]})
         );
         if expected == "Unverified" {
             rig.fake.world().newest = Some(Ok(cloud_dictation(
@@ -3983,7 +3990,14 @@ fn local_math_outranks_an_older_cloud_result() {
     )));
     rig.fake.world().selection = "3+4=".into();
     rig.press(Action::SolveMath);
-    assert!(matches!(rig.finish(), UiEvent::Done { run_id: None, .. }));
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Done {
+            action: "Math",
+            run_id: None,
+            ..
+        }
+    ));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "3+4=7");
 }
