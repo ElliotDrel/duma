@@ -431,7 +431,10 @@ pub fn capture_selection_via_clipboard(
         let observed = clipboard_sequence();
         if observed != before {
             sleep(Duration::from_millis(10));
-            steps.insert("copy_wait_ms", crate::duration_ms(started.elapsed()));
+            steps.insert(
+                "copy_observed_wait_ms",
+                crate::duration_ms(started.elapsed()),
+            );
             #[cfg(windows)]
             let result = measure(steps, "read_ms", || {
                 native::read_copy(target.app.pid, before, trace)
@@ -470,7 +473,7 @@ pub fn capture_selection_via_clipboard(
         }
         sleep(Duration::from_millis(5));
     }
-    steps.insert("copy_wait_ms", crate::duration_ms(started.elapsed()));
+    steps.insert("copy_timeout_ms", crate::duration_ms(started.elapsed()));
     sent?;
     bail!("Copy timed out.")
 }

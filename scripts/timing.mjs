@@ -65,8 +65,14 @@ export async function summarize(rows) {
     add('delivery_schedule', span(t.delivery_queued, t.delivery_lock_started));
     add('delivery_lock', span(t.delivery_lock_started, t.delivery_started));
     add('target', span(t.delivery_started, t.target_ready));
-    const clipboard = 'clipboard_wait modifier_wait backup clipboard_write settle send_shortcut copy_wait read restore';
-    fields('copy_', e.copy_timings, clipboard);
+    const clipboard = 'clipboard_wait modifier_wait backup clipboard_write settle send_shortcut read restore';
+    const copy = e.copy_timings;
+    fields('copy_', copy, clipboard);
+    if (valid(copy?.copy_timeout_ms)) add('copy_timeout', copy.copy_timeout_ms);
+    else if (valid(copy?.copy_observed_wait_ms)) add('copy_wait', copy.copy_observed_wait_ms);
+    // Old logs used the same wait key for both paths. Only a clipboard
+    // change reached the read step, even if reading or restoration failed.
+    else add(valid(copy?.read_ms) ? 'copy_wait' : 'copy_wait_unknown', copy?.copy_wait_ms);
     fields('failed_paste_', e.failed_paste_timings, clipboard);
     const d = outcome?.delivery;
     if (outcome?.status !== 'completed' || !valid(d?.paste_sent_ms)) continue;
