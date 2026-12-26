@@ -134,7 +134,7 @@ Show the next required setup step and skip completed ones. Prioritize the result
 
 The account owns the writing history, recordings, dictionary, learned preferences, feedback and evaluation examples. Sync permitted non-audio data. Keep microphone choice and OS permissions device-specific and allow device overrides for shortcuts.
 
-Sign-out must immediately block access to that account's records and pending operations while preserving local work for its return. Never assign signed-out math or legacy records to the next person who signs in. Reassignment requires an explicit migration decision. The [current build](guide.md#history-and-recovery) still shares local History within an OS account.
+Sign-out must immediately block access to that account's records and pending operations while preserving local work for its return. Never assign signed-out math or legacy records to the next person who signs in. Reassignment requires an explicit migration decision. The [current build](guide.md#history-and-recovery) separates local History by account within Duma. Files remain readable to the OS user.
 
 ## Recording retention
 
