@@ -428,7 +428,7 @@ impl Ports for Fake {
         let mut w = self.world();
         assert_ne!(w.selection.len(), 0, "unexpected copy at empty caret");
         w.copies += 1;
-        steps.insert("copy_wait_ms", 9);
+        steps.insert("copy_observed_wait_ms", 9);
         trace.restored = true;
         Ok(Some(w.selection.clone()))
     }
@@ -903,7 +903,10 @@ fn spell_check_recovers_a_real_selection_behind_an_accessibility_space() {
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.runs()[0]["evidence"]["spell_input"], "helo world");
-    assert_eq!(rig.runs()[0]["evidence"]["copy_timings"]["copy_wait_ms"], 9);
+    assert_eq!(
+        rig.runs()[0]["evidence"]["copy_timings"]["copy_observed_wait_ms"],
+        9
+    );
     let w = rig.fake.world();
     assert_eq!(w.requests[0]["text"], "helo world");
     assert_eq!(w.before, "Hello, world!");
