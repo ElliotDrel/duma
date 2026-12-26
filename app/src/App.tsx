@@ -279,7 +279,7 @@ export function App() {
             Keep the audio of every dictation
           </label>
           <label>
-            Never read text in these apps (one per line)
+            Never read text or save audio in these apps (one per line)
             <textarea rows={2} key={capture.excluded_apps.join("\n")} defaultValue={capture.excluded_apps.join("\n")}
               onBlur={(event) => {
                 const apps = event.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);

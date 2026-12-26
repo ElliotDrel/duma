@@ -1,15 +1,16 @@
 //! Only the operations that touch hardware, the desktop or the network.
+use super::recording::Chunks;
 use anyhow::Result;
 use duma_openai::transcribe::{self, Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::backend::{Backend, Http};
 
 pub(super) type Stop = Box<dyn FnOnce() -> Result<(Vec<f32>, Value)>>;
 pub(super) trait Ports: Clone + Send + 'static {
-    fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop>;
+    fn record(&self, device: Option<String>, chunks: Chunks) -> Result<Stop>;
     fn live(
         &self,
         secret: &str,
@@ -69,12 +70,12 @@ pub(super) struct Native {
 
 impl Ports for Native {
     #[cfg(not(feature = "audio"))]
-    fn record(&self, _device: Option<String>, _chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
+    fn record(&self, _device: Option<String>, _chunks: Chunks) -> Result<Stop> {
         anyhow::bail!("microphone capture is disabled in this build")
     }
 
     #[cfg(feature = "audio")]
-    fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
+    fn record(&self, device: Option<String>, chunks: Chunks) -> Result<Stop> {
         let ui = std::sync::Arc::clone(&self.ui);
         ui(super::UiEvent::Working { label: "Starting" });
         // Bracket input with mute. Opening or closing a Bluetooth mic can
@@ -88,7 +89,7 @@ impl Ports for Native {
                 ui(super::UiEvent::Level {
                     peak: duma_platform::audio::level(samples),
                 });
-                let _ = chunks.send(transcribe::pcm16(samples).collect());
+                chunks.send(transcribe::pcm16(samples).collect());
             }),
         )?;
         Ok(Box::new(move || {

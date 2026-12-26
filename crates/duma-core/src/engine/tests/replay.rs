@@ -226,7 +226,7 @@ impl Pending {
 }
 
 #[test]
-fn cancel_drops_the_response_and_leaves_no_result() {
+fn cancel_keeps_the_recording_without_a_result_or_paste() {
     let rig = editor();
     let pending = hold(&rig, "hello world");
     cancel(&rig);
@@ -234,7 +234,11 @@ fn cancel_drops_the_response_and_leaves_no_result() {
         pending.answer.send("Late answer".into()).is_err(),
         "cancelled polish still listening"
     );
-    assert_eq!(history_of(&rig).len(), 0, "cancelled History entries");
+    let history = history_of(&rig);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, "cancelled");
+    assert!(history[0].has_audio);
+    assert_eq!(history[0].text, "");
     check_editor(&rig, "Notes:\n", 0, CLIPBOARD);
 }
 
@@ -451,7 +455,8 @@ fn twenty_rapid_dictations_keep_order_across_distinct_and_repeated_checks() {
     assert!(rig.engine.status().unwrap().busy);
     assert!(abandoned.answer.send("Late answer".into()).is_err());
     first.reply("Sentence 1.");
-    let events = rig.until(|e| matches!(e, UiEvent::Idle));
+    // Writers can finish in either order, independently of ordered pastes.
+    let events = rig.until(|e| matches!(e, UiEvent::Idle | UiEvent::Done { .. }));
     let ids: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -460,15 +465,16 @@ fn twenty_rapid_dictations_keep_order_across_distinct_and_repeated_checks() {
         })
         .collect();
     let runs = rig.runs();
-    let dictations: Vec<_> = runs
+    let mut dictations: Vec<_> = runs
         .iter()
         .filter(|row| row["run"]["action"] == "dictate")
         .collect();
     assert_eq!(dictations.len(), 21);
+    dictations.sort_by_key(|row| row["evidence"]["pending_at_start"].as_u64());
     assert_eq!(dictations[20]["run"]["outcome"]["status"], "cancelled");
     assert_eq!(ids.len(), 20);
-    for (index, (id, row)) in ids.iter().zip(dictations).enumerate() {
-        assert_eq!(row["run_id"], json!(id));
+    for (index, row) in dictations.into_iter().take(20).enumerate() {
+        assert!(ids.iter().any(|id| row["run_id"] == json!(id)));
         assert_eq!(row["evidence"]["pending_at_start"], index);
         assert_eq!(row["run"]["outcome"]["status"], "completed");
         assert!(row["timings"]["polish_admitted"].is_number());
@@ -794,4 +800,41 @@ fn overlapping_formatting_answers_only_authorize_their_own_selection() {
     assert!(matches!(rig.finish(),UiEvent::Done {run_id:Some(id),..} if id==second));
     assert_eq!(rig.runs().len(), 2);
     check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
+}
+
+#[test]
+fn cancelled_recording_waits_for_permission_without_blocking_the_next_dictation() {
+    let rig = editor();
+    let (entered, started) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    rig.fake.world().held_focus = Some((entered, held));
+    rig.press(Action::Dictate);
+    rig.until(|e| matches!(e, UiEvent::Listening));
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::Cancel);
+    hold(&rig, "hello there").reply("Hello there.");
+    let events = rig.until(secondary_result);
+    let Some(UiEvent::Secondary {
+        run_id: Some(id), ..
+    }) = events.last()
+    else {
+        panic!("expected the later dictation to finish first: {events:?}");
+    };
+    check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
+    release.send(()).unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    let items = history_of(&rig);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|row| row.has_audio));
+    assert!(
+        items
+            .iter()
+            .any(|row| row.id == *id && row.text == "Hello there.")
+    );
+    assert!(
+        items
+            .iter()
+            .any(|row| row.id != *id && row.outcome == "cancelled")
+    );
+    assert_eq!(rig.fake.world().model_started, 1);
 }
