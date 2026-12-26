@@ -314,6 +314,19 @@ struct Cache {
     secret: Option<Token>,
 }
 
+impl Cache {
+    // A late 401 must not discard credentials refreshed by a concurrent request.
+    fn invalidate(&mut self, access: &str) {
+        if self
+            .access
+            .as_ref()
+            .is_some_and(|token| token.value == access)
+        {
+            self.access = None;
+        }
+    }
+}
+
 #[derive(serde::Serialize, Deserialize)]
 struct Stored {
     owner: uuid::Uuid,
@@ -554,18 +567,14 @@ impl Session {
                 result = backend.send(TOKEN, Some(&access), None) => result,
             };
             let mut cache = session.cache.lock().await;
-            // Sign-out or a credential change during fetch invalidates this reply.
-            if session.account().revoked
-                || cache
-                    .access
-                    .as_ref()
-                    .is_none_or(|token| token.value != access)
-            {
+            // Refresh can rotate access while this request is in flight. The
+            // session is bound to one owner and revoked on an account switch.
+            if session.account().revoked || cache.refresh.is_none() {
                 return Err(Error::SignedOut);
             }
             let response = response.inspect_err(|error| {
                 if *error == Error::Unauthorized {
-                    cache.access = None;
+                    cache.invalidate(&access);
                 }
             })?;
             let secret: Token = serde_json::from_value(response).map_err(|_| Error::Other)?;
@@ -600,14 +609,7 @@ impl Session {
             result = backend.send(path, Some(&access), body) => result,
         };
         if matches!(result, Err(Error::Unauthorized)) {
-            let mut cache = self.cache.lock().await;
-            if cache
-                .access
-                .as_ref()
-                .is_some_and(|token| token.value == access)
-            {
-                cache.access = None;
-            }
+            self.cache.lock().await.invalidate(&access);
         }
         result
     }

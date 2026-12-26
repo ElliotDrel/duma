@@ -121,6 +121,13 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
+        // A concurrent request may refresh access before this reply arrives.
+        if !path.starts_with("/auth/v1/token?") {
+            assert_eq!(
+                bearer.unwrap(),
+                format!("fake-access-{}", self.world().refreshes)
+            );
+        }
         let reply = self.wait_for_server(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             self.wait_for_refresh().await;
@@ -150,7 +157,6 @@ impl Backend for Fake {
                 "expires_in":w.first_access_ttl.take().unwrap_or(3600),"user":{"id":w.owner,"email":"duma@example.com"}}),
             );
         }
-        assert_eq!(bearer.unwrap(), format!("fake-access-{}", w.refreshes));
         match path {
             "/functions/v1/token" => {
                 assert!(body.is_none());
@@ -1313,6 +1319,25 @@ fn pending_speech_token_never_blocks_spell_check_or_recovery() {
     assert_eq!(rig.runs().len(), 3);
     let w = rig.fake.world();
     assert_eq!((w.refreshes, w.secrets, w.requests.len()), (1, 1, 2));
+}
+
+#[test]
+fn access_rotation_preserves_a_pending_speech_request_for_the_same_owner() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.first_access_ttl = Some(-1);
+        w.secret_wait = Some((started, wait));
+        w.selection = "helo world".into();
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    assert_eq!(rig.fake.world().refreshes, 2);
+    resume.send(()).unwrap();
+    rig.assert_pasted(&rig.dictate(), " Hello, world!");
+    assert_eq!(rig.runs().len(), 2);
+    assert_eq!(rig.fake.world().secrets, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
