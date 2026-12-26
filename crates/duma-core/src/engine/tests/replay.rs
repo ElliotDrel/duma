@@ -146,11 +146,13 @@ fn blocked_delivery_survives_restart_without_automatic_replay() {
     assert_eq!(items[0].original.as_deref(), Some("hello world"));
     assert_eq!(items[0].text, "Hello, world!");
     check_editor(&rig, "", 0, "");
-    // Paste last after restart currently needs a controlled cloud result.
-    rig.fake.world().newest = Some(Ok(cloud_dictation(id, "hello world", &items[0].text)));
+    // Recover the prepared result directly from local History after restart.
+    rig.fake.world().newest = Some(Err(Error::Offline));
     rig.pulse(PASTE_LAST, Instant::now());
     completed(&rig);
-    assert_eq!(rig.runs()[1]["evidence"]["source_run_id"], json!(id));
+    let recovery = &rig.runs()[1];
+    assert_eq!(recovery["evidence"]["source_run_id"], json!(id));
+    assert!(recovery["timings"]["newest_started"].is_null());
     assert_eq!(
         rig.fake.world().requests.len(),
         0,

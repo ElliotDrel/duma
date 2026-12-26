@@ -312,6 +312,7 @@ fn copy_result(
         let item = history::require_run(paths, id)?;
         let valid = match side {
             "final" => item.text == text,
+            "version" => item.can_copy_version(text),
             "original" => {
                 item.original.as_deref() == Some(text)
                     || (item.action == "spell_check" && item.original.is_none())

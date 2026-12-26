@@ -1024,6 +1024,20 @@ fn paste_raw_keeps_text_on_clipboard_in_the_current_app() {
 }
 
 #[test]
+fn cached_paste_does_not_wait_for_unrelated_log_writes() {
+    let rig = Rig::new();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.engine.flush_log();
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    let resume = rig.engine.log.pause();
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "hello world");
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    drop(resume);
+}
+
+#[test]
 fn paste_last_uses_most_recent_result() {
     let rig = Rig::new();
     rig.dictate();
@@ -1617,7 +1631,7 @@ fn secret_prefetched_once_and_replaced_near_expiry() {
 }
 
 #[tokio::test]
-async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
+async fn returning_owner_recovers_on_disk_choices_after_sign_in() {
     let rig = Rig::new();
     rig.dictate();
     let paths = rig.client().protected_paths().unwrap();
@@ -1637,12 +1651,12 @@ async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
         .unwrap();
     assert!(rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_some());
+    // A fresh login for this same verified owner recovers the disk copy.
+    // A different owner is covered by profiles_survive_offline_restart.
     rig.press(Action::PasteRaw);
-    assert!(matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("No dictation")));
+    rig.assert_pasted(&rig.finish(), "hello world");
     rig.press(Action::PasteLast);
-    assert!(
-        matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("Nothing to paste"))
-    );
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
     rig.dictate();
     assert_eq!(rig.fake.world().secrets, 2);
 }
@@ -1705,6 +1719,21 @@ fn paste_last_ignores_same_run_after_unchanged_spell_check() {
     rig.fake.world().newest = Some(Ok(cloud_dictation(id, "Unchanged", "unchanged")));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "Hello, world!");
+}
+
+#[test]
+fn paste_last_rejects_unresolved_cloud_markers_before_caching() {
+    let rig = Rig::new();
+    let marked = "__DUMA_KEEP_0__";
+    rig.fake.world().newest = Some(Ok(json!({
+        "id":Uuid::now_v7(), "mode":"spellcheck", "input":marked, "output":marked,
+    })));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
@@ -2592,6 +2621,31 @@ fn a8_cancel_polishing() {
 }
 
 #[test]
+fn unreadable_log_never_overrides_a_chosen_version() {
+    let rig = Rig::new();
+    let paths = Paths {
+        root: rig.profile(),
+    };
+    rig.fake.world().live.text = " hello world ".into();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    let id = history_of(&rig)[0].id;
+    history::set_version(&paths, id, Version::Raw).unwrap();
+    std::fs::rename(paths.logs(), paths.root.join("unavailable")).unwrap();
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "unknown", "unknown")));
+    rig.press(Action::PasteLast);
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Message {
+            level: Level::Error,
+            ..
+        }
+    ));
+    assert_eq!(rig.fake.world().pastes.len(), 1);
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), " hello world ");
+}
+
+#[test]
 fn unreadable_log_cannot_replace_the_last_eligible_paste() {
     let rig = Rig::new();
     rig.assert_pasted(&rig.dictate(), "Hello, world!");
@@ -2653,9 +2707,9 @@ fn failed_terminal_write_blocks_only_that_remote_result_after_log_recovery() {
     rig.fake.world().newest_dictation = Some(cancelled);
     for action in [Action::PasteLast, Action::PasteRaw] {
         rig.press(action);
-        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        // Restart now restores the previous eligible local version, never the cancelled one.
+        rig.assert_pasted(&rig.finish(), " hello world ");
     }
-    assert_eq!(rig.fake.world().pastes.len(), 0);
     rig.fake.world().newest = Some(Ok(cloud_dictation(other, "cloud", "cloud")));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "cloud");
@@ -4152,4 +4206,226 @@ async fn switching_accounts_cancels_a_detached_history_retry() {
             .is_empty()
     );
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn spelling_and_math_versions_preserve_literals_and_answer_offsets() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    let source = "teh `🍒 1+1=` total is 4+5=";
+    let spelled = "The `🍒 1+1=` total is 4+5=";
+    rig.fake.world().selection = source.into();
+    rig.fake.world().answer = spelled.into();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), &format!("{spelled}9"));
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.stages, ["Spelling", "Math"]);
+    let start = spelled.encode_utf16().count();
+    assert_eq!(item.math_ranges, [(start, start + 1)]);
+    assert_eq!(item.variant(0), Some(source));
+    assert_eq!(item.variant(1), Some(spelled));
+    assert_eq!(item.variant(2).unwrap(), format!("{source}9"));
+    assert_eq!(item.variant(3).unwrap(), format!("{spelled}9"));
+}
+
+#[test]
+fn versions_undo_independent_steps_and_survive_offline_beyond_the_first_page() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    {
+        let mut w = rig.fake.world();
+        w.before = "Cost".into();
+        w.live.text = "the total is 4+5=".into();
+        w.answer = "The total is 4+5=".into();
+    }
+    rig.assert_pasted(&rig.dictate(), " The total is 4+5=9");
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.stages, ["AI polish", "Cursor spacing", "Math"]);
+    let paths = rig.client().protected_paths().unwrap();
+    let rating = history::Feedback {
+        helpful: true,
+        note: "keep".into(),
+        attachments: vec![],
+    };
+    history::save_feedback(&paths, item.id, &rating).unwrap();
+    for (mask, expected) in [
+        "the total is 4+5=",
+        "The total is 4+5=",
+        " the total is 4+5=",
+        " The total is 4+5=",
+        "the total is 4+5=9",
+        "The total is 4+5=9",
+        " the total is 4+5=9",
+        " The total is 4+5=9",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(item.variant(mask), Some(expected));
+        history::set_version(&paths, item.id, Version::Edits(mask)).unwrap();
+        let current = history::require_run(&paths, item.id).unwrap();
+        assert_eq!(current.selected, Some(mask));
+        assert_eq!(current.text, item.text);
+        assert_eq!(current.feedback.as_ref(), Some(&rating));
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    assert_eq!(rig.fake.world().requests.len(), 1);
+    assert!(history::set_version(&paths, item.id, Version::Edits(8)).is_err());
+    let mut log = String::new();
+    for _ in 0..111 {
+        let row = json!({"event":"run_completed", "run_id":Uuid::now_v7(), "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}}});
+        log.push_str(&row.to_string());
+        log.push('\n');
+    }
+    std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), log).unwrap();
+    assert!(
+        history::recent(&paths)
+            .unwrap()
+            .iter()
+            .all(|r| r.id != item.id)
+    );
+    history::set_version(&paths, item.id, Version::Edits(3)).unwrap();
+    drop(rig.engine);
+    let rig = Rig::start(rig.dir);
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), " The total is 4+5=");
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "the total is 4+5=");
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        item.id,
+        "obsolete polish",
+        "obsolete polish",
+    )));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), " The total is 4+5=");
+    assert_eq!(rig.fake.world().requests.len(), 0);
+}
+
+#[tokio::test]
+async fn retry_is_only_used_after_explicit_choice_and_never_changes_raw() {
+    let rig = Rig::new();
+    rig.dictate();
+    let paths = rig.client().protected_paths().unwrap();
+    let source = history_of(&rig)[0].id;
+    rig.fake.world().answer = "Hello world.".into();
+    let retry = rig
+        .client()
+        .retry_recording(source, RetryMode::Polish)
+        .await
+        .unwrap();
+    let row = history::require_run(&paths, retry).unwrap();
+    assert_eq!(row.source_run_id, Some(source));
+    assert_eq!(row.selected, None);
+    assert!(row.can_copy_version(&row.text));
+    assert!(!row.can_copy_version("not a stored version"));
+    let mut copy_only = row;
+    copy_only.can_choose_retry = false;
+    assert!(!copy_only.can_copy_version(&copy_only.text));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        retry,
+        "unselected retry",
+        "unselected retry",
+    )));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    history::set_version(&paths, retry, Version::Polished).unwrap();
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello world.");
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "hello world");
+    history::set_version(&paths, source, Version::Polished).unwrap();
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    assert_eq!(rig.fake.world().requests.len(), 2);
+}
+
+#[test]
+fn cancelled_and_secure_results_cannot_be_selected_even_with_a_cloud_answer() {
+    let rig = blocked(Block::Model, Action::Dictate);
+    cancel(&rig);
+    let paths = rig.client().protected_paths().unwrap();
+    let cancelled = history_of(&rig)[0].id;
+    assert!(history::set_version(&paths, cancelled, Version::Edits(0)).is_err());
+    rig.fake.world().blocked = None;
+    rig.fake.world().secure = true;
+    rig.dictate();
+    let secure = history_of(&rig)[0].id;
+    assert_ne!(secure, cancelled);
+    assert!(history::set_version(&paths, secure, Version::Polished).is_err());
+    rig.fake.world().secure = false;
+    for id in [cancelled, secure] {
+        rig.fake.world().newest = Some(Ok(cloud_dictation(id, "late result", "late result")));
+        rig.fake.world().newest_dictation = Some(id);
+        for action in [Action::PasteLast, Action::PasteRaw] {
+            rig.press(action);
+            assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        }
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn recover_server_completion_only_after_a_model_failure() {
+    for (stage, secure, retry, allowed) in [
+        ("polish", false, false, true),
+        ("polish", true, false, false),
+        ("polish", false, true, false),
+        ("delivery", false, false, false),
+    ] {
+        let rig = Rig::new();
+        let paths = rig.client().protected_paths().unwrap();
+        let id = Uuid::now_v7();
+        let row = json!({"event":"run_completed", "run_id":id, "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"failed","stage":stage,"error":"timed out"}},
+            "evidence":{"source_run_id":retry.then(Uuid::now_v7), "target":{"secure":secure},
+                        "transcript":{"text":"hello"}}});
+        std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), row.to_string()).unwrap();
+        rig.fake.world().newest = Some(Ok(cloud_dictation(id, "hello", "Hello!")));
+        rig.fake.world().newest_dictation = Some(id);
+        for (action, expected) in [(Action::PasteLast, "Hello!"), (Action::PasteRaw, "hello")] {
+            rig.press(action);
+            if allowed {
+                rig.assert_pasted(&rig.finish(), expected);
+            } else {
+                assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+                assert_eq!(rig.fake.world().pastes.len(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
+    // Server-only rows remain a compatibility fallback pending #38. When a
+    // terminal local outcome exists, it always beats an earlier cloud response.
+    for status in ["cancelled", "interrupted", "retried"] {
+        let rig = Rig::new();
+        rig.dictate();
+        let original = history_of(&rig)[0].id;
+        let paths = rig.client().protected_paths().unwrap();
+        let id = Uuid::now_v7();
+        let row = json!({"event":"run_completed", "run_id":id, "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":status,"output_text":"unselected"}},
+            "evidence":{"source_run_id":original, "transcript":{"text":"unselected raw"}}});
+        std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), row.to_string()).unwrap();
+        drop(rig.engine);
+        let rig = Rig::start(rig.dir);
+        rig.fake.world().newest = Some(Ok(cloud_dictation(id, "unselected", "unselected")));
+        rig.fake.world().newest_dictation = Some(id);
+        for _ in 0..2 {
+            rig.press(Action::PasteLast);
+            rig.assert_pasted(&rig.finish(), "Hello, world!");
+            rig.press(Action::PasteRaw);
+            rig.assert_pasted(&rig.finish(), "hello world");
+        }
+        assert_eq!(rig.fake.world().requests.len(), 0);
+    }
 }
