@@ -175,22 +175,26 @@ pub(super) fn variants(
                     "Math" if before.strip_prefix(' ') == Some(current) => {
                         after.strip_prefix(' ').map(str::to_owned)
                     }
-                    "Math" if current == original => raw_math.map(str::to_owned),
-                    "Math" if current.strip_prefix(' ') == Some(original) => {
-                        raw_math.map(|solved| format!(" {solved}"))
-                    }
                     "Math" => {
-                        let raw = current.strip_prefix(' ').unwrap_or(current);
-                        let key = if Some(raw) == evidence["dictionary_raw"].as_str() {
-                            "dictionary_math"
-                        } else if steps.first().is_some_and(|(_, s)| s == raw) {
-                            "clean_math"
-                        } else {
-                            return None;
-                        };
-                        evidence[key]
-                            .as_str()
-                            .map(|s| format!("{}{s}", &current[..current.len() - raw.len()]))
+                        let alternatives = [
+                            (Some(original), raw_math),
+                            (
+                                evidence["dictionary_raw"].as_str(),
+                                evidence["dictionary_math"].as_str(),
+                            ),
+                            (
+                                steps.first().map(|(_, text)| text.as_str()),
+                                evidence["clean_math"].as_str(),
+                            ),
+                        ];
+                        alternatives.into_iter().find_map(|(source, solved)| {
+                            let (source, solved) = (source?, solved?);
+                            if current == source {
+                                return Some(solved.to_owned());
+                            }
+                            (current.strip_prefix(' ') == Some(source))
+                                .then(|| format!(" {solved}"))
+                        })
                     }
                     _ => None,
                 }
@@ -209,12 +213,7 @@ pub(crate) fn alternate_math(original: &str, before: &str) -> Option<String> {
     if before == original || before.strip_prefix(' ') == Some(original) {
         return None;
     }
-    let symbols = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_ascii_digit() || "=+-*/%(),.".contains(*c))
-            .collect::<String>()
-    };
-    if symbols(before) != symbols(original) {
+    if !crate::math::same_equations(before, original) {
         return None;
     }
     let solved = crate::math::solve(original).0;
@@ -244,6 +243,34 @@ mod tests {
         assert_eq!(options[2].as_deref(), Some(" two plus two equals"));
         let (steps, _) = variants(Some("older"), "Older!", &Value::Null);
         assert_eq!(steps, ["Prepared text"]);
+    }
+
+    #[test]
+    fn math_versions_preserve_indentation_and_depend_only_on_unchanged_equations() {
+        let raw = " teh myemail total 2+2=";
+        let clean = " The myemail total 2+2=";
+        let expanded = " teh writer42@example.org total 2+2=";
+        let before = " The writer42@example.org total 2+2=";
+        let solved = " The writer42@example.org total 2+2=4";
+        let (_, variants) = variants(
+            Some(raw),
+            solved,
+            &json!({
+                "steps":[["Spelling", clean], ["Dictionary", before], ["Math", solved]],
+                "dictionary_raw":expanded,
+                "raw_math":alternate_math(raw, before),
+                "dictionary_math":alternate_math(expanded, before),
+                "clean_math":alternate_math(clean, before)
+            }),
+        );
+        assert_eq!(variants[4].as_deref(), Some(" teh myemail total 2+2=4"));
+        assert_eq!(variants[5].as_deref(), Some(" The myemail total 2+2=4"));
+        assert_eq!(
+            variants[6].as_deref(),
+            Some(" teh writer42@example.org total 2+2=4")
+        );
+        assert_eq!(alternate_math("2+3=", before), None);
+        assert_eq!(alternate_math("2+2= and 1+1=", before), None);
     }
 
     #[test]

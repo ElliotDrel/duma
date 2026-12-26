@@ -109,19 +109,19 @@ fn spelling_alias_and_math_can_be_undone_without_touching_each_other() {
     let mut settings = rig.engine.settings().unwrap();
     settings.math_spell_check = true;
     rig.engine.set_settings(settings).unwrap();
-    save(&rig, "Akiflow", Some("aky flow"));
-    let source = "teh aky flow total 2+2=";
+    save(&rig, "writer@example.org", Some("myemail"));
+    let source = "teh myemail total 2+2=";
     rig.fake.world().selection = source.into();
-    rig.fake.world().answer = "The aky flow total 2+2=".into();
+    rig.fake.world().answer = "The myemail total 2+2=".into();
     rig.press(Action::SpellCheck);
-    rig.assert_pasted(&rig.finish(), "The Akiflow total 2+2=4");
+    rig.assert_pasted(&rig.finish(), "The writer@example.org total 2+2=4");
     let rows = history_of(&rig);
     let item = &rows[0];
     assert_eq!(item.original.as_deref(), Some(source));
     assert_eq!(item.stages, ["Spelling", "Dictionary", "Math"]);
-    assert_eq!(item.variant(5), Some("The aky flow total 2+2=4"));
-    assert_eq!(item.variant(6), Some("teh Akiflow total 2+2=4"));
-    assert_eq!(item.variant(3), Some("The Akiflow total 2+2="));
+    assert_eq!(item.variant(5), Some("The myemail total 2+2=4"));
+    assert_eq!(item.variant(6), Some("teh writer@example.org total 2+2=4"));
+    assert_eq!(item.variant(3), Some("The writer@example.org total 2+2="));
     assert_eq!(rig.fake.world().requests.len(), 1);
 }
 
@@ -178,9 +178,64 @@ async fn sign_out_revokes_dictionary_access_without_sharing_or_erasing_terms() {
     assert!(hints(&a).is_err());
     assert!(hints(&rig.client()).is_err());
     rig.login(B).await;
+    rig.dictate();
+    assert!(rig.fake.world().keywords[0].is_empty());
     assert_eq!(hints(&rig.client()).unwrap(), Vec::<String>::new());
     assert!(hints(&a).is_err());
     rig.client().sign_out().await.unwrap();
     rig.login(A).await;
+    rig.dictate();
+    assert_eq!(rig.fake.world().keywords[1], ["Akiflow"]);
     assert_eq!(hints(&rig.client()).unwrap(), ["Akiflow"]);
+}
+
+#[test]
+fn unavailable_dictionary_does_not_block_recording_or_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_owned(),
+    }
+    .scoped(Some(A));
+    paths.ensure().unwrap();
+    std::fs::write(paths.root.join("dictionary.json"), b"{").unwrap();
+    let rig = Rig::start(dir);
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    let world = rig.fake.world();
+    assert_eq!(world.keywords, [Vec::<String>::new()]);
+    assert_eq!(world.requests.len(), 1);
+    assert!(world.requests[0]["context"]["vocabulary"].is_null());
+}
+
+#[tokio::test]
+async fn capture_keeps_its_snapshot_and_retry_uses_the_next_saved_edits() {
+    let rig = Rig::new();
+    save(&rig, "Akiflow", None);
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    save(&rig, "Supabase", None);
+    save(&rig, "Greetings", Some("hello"));
+    rig.release();
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    let id = Uuid::parse_str(rig.runs()[0]["run_id"].as_str().unwrap()).unwrap();
+    // Neither action needs the file once the account has published its edits.
+    std::fs::write(rig.profile().join("dictionary.json"), b"{").unwrap();
+    rig.fake.world().answer = "Hello world.".into();
+    rig.engine
+        .retry_recording(id, RetryMode::Polish)
+        .await
+        .unwrap();
+    let rows = history_of(&rig);
+    assert_eq!(rows[0].text, "Greetings world.");
+    let world = rig.fake.world();
+    assert_eq!(world.keywords[0], ["Akiflow"]);
+    assert_eq!(
+        world.requests[0]["context"]["vocabulary"],
+        json!(["Akiflow"])
+    );
+    assert_eq!(
+        world.requests[1]["context"]["vocabulary"],
+        json!(["Supabase", "Akiflow"])
+    );
+    assert_eq!(world.recordings, 1);
+    assert_eq!(world.pastes.len(), 1);
 }

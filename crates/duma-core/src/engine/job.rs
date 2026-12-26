@@ -86,7 +86,7 @@ pub(super) struct Job<P> {
     stage: Stage,
     audio: Audio,
     capture: Option<Capture>,
-    dictionary: crate::dictionary::Dictionary,
+    dictionary: std::sync::Arc<crate::dictionary::Dictionary>,
     steps: Vec<(&'static str, String)>,
     original: Option<(Focus, String)>,
     evidence: serde_json::Map<String, Value>,
@@ -104,7 +104,7 @@ impl<P: Ports> Job<P> {
             stage: Stage::SignIn,
             audio: Audio::Skipped,
             capture: None,
-            dictionary: crate::dictionary::Dictionary::default(),
+            dictionary: state.dictionary.snapshot(),
             steps: vec![],
             original: None,
             evidence: serde_json::Map::new(),
@@ -229,7 +229,9 @@ impl<P: Ports> Job<P> {
         });
         self.finish_capture();
         self.log(action, &outcome);
-        self.record_usage(&outcome);
+        if matches!(action, Action::Dictate | Action::SpellCheck) {
+            self.record_usage(&outcome);
+        }
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) if action == Action::SolveMath => {
                 UiEvent::message(Level::Info, "No unfinished equations found.")
@@ -263,18 +265,29 @@ impl<P: Ports> Job<P> {
     }
 
     fn record_usage(&self, outcome: &Outcome) {
-        if let Outcome::Completed {
+        let Outcome::Completed {
             output_text: Some(text),
             ..
         } = outcome
-            && let Ok(_lease) = self.snapshot.session.lease(self.snapshot.owner)
-            && self
-                .dictionary
-                .record(&self.snapshot.paths.root, text)
-                .is_err()
-        {
-            log::warn!("Could not record dictionary usage");
+        else {
+            return;
+        };
+        if self.dictionary.keywords.is_empty() {
+            return;
         }
+        // A slow usage write must not hold up the next capture or delivery.
+        let book = std::sync::Arc::clone(&self.dictionary);
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let owner = self.snapshot.owner;
+        let root = self.snapshot.paths.root.clone();
+        let text = text.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(_lease) = session.lease(owner)
+                && book.record(&root, &text).is_err()
+            {
+                log::warn!("Could not record dictionary usage");
+            }
+        });
     }
 
     fn log(&self, action: Action, outcome: &Outcome) {
@@ -533,7 +546,6 @@ impl<P: Ports> Job<P> {
 
     async fn selection(&mut self, action: Action) -> Result<Ready> {
         self.stage = Stage::Selection;
-        let dictionary = (action == Action::SpellCheck).then(|| self.read_dictionary());
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
@@ -590,9 +602,6 @@ impl<P: Ports> Job<P> {
             return Ok(Ready::Paste(output));
         }
         self.stage = Stage::SpellCheck;
-        if let Some(book) = dictionary {
-            self.dictionary = book.await??;
-        }
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
         self.evidence
@@ -638,7 +647,6 @@ impl<P: Ports> Job<P> {
 
     async fn dictate(&mut self, release: watch::Receiver<Recording>) -> Result<Ready> {
         self.stage = Stage::Microphone;
-        let dictionary = self.read_dictionary();
         // Capture polish context at key-down, even if macOS stalls opening the mic.
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
@@ -680,13 +688,6 @@ impl<P: Ports> Job<P> {
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
-        // Never hold up the microphone for a disk read. Its first frames queue
-        // while the account snapshot and transcription socket become available.
-        let Ok(Ok(book)) = dictionary.await else {
-            stop()?;
-            bail!("Couldn’t read your dictionary. Check the Dictionary page.");
-        };
-        self.dictionary = book;
         let mut live = self.start_live(rx);
         let released = self.wait_for_stop(release).await?;
         if let Some(at) = released {
@@ -733,14 +734,14 @@ impl<P: Ports> Job<P> {
         let speech = self.ports.clone();
         let session = std::sync::Arc::clone(&self.snapshot.session);
         let mut live = JoinSet::new();
-        let keywords = self.dictionary.hints("");
+        let keywords = self.dictionary.keywords.clone();
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
             let socket_started = at.elapsed().as_millis();
             let mut record = tokio::select! {
                 biased;
                 () = session.revoked() => return Err(backend::Error::SignedOut),
-                record = speech.live(&secret,&keywords, rx, source) => record,
+                record = speech.live(&secret, &keywords, rx, source) => record,
             };
             if let Some(error) = &mut record.error {
                 // A server message or socket close reason can echo the bearer credential.
@@ -804,16 +805,6 @@ impl<P: Ports> Job<P> {
         if before != after {
             self.steps.push((label, after.to_owned()));
         }
-    }
-
-    fn read_dictionary(&self) -> tokio::task::JoinHandle<Result<crate::dictionary::Dictionary>> {
-        let session = std::sync::Arc::clone(&self.snapshot.session);
-        let owner = self.snapshot.owner;
-        let root = self.snapshot.paths.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let _lease = session.lease(owner)?;
-            crate::dictionary::Dictionary::load(&root)
-        })
     }
 
     fn replace_shortcuts(&mut self, text: String) -> String {
@@ -919,7 +910,6 @@ impl<P: Ports> Job<P> {
             self.snapshot.owner.is_some() && self.current(),
             backend::SIGN_IN
         );
-        self.dictionary = self.read_dictionary().await??;
         let paths = self.snapshot.paths.clone();
         // A retry can follow Done before the worker has persisted the source row.
         let flushed = self.snapshot.log.flush();

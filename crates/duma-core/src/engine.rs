@@ -394,6 +394,7 @@ struct State {
     paths: Paths,
     settings: Settings,
     settings_warning: Option<String>,
+    dictionary: Arc<crate::dictionary::ProfileDictionary>,
     session: Arc<Session>,
     shortcut_errors: Vec<(String, String)>,
     shortcut_mode: ShortcutMode,
@@ -488,6 +489,7 @@ impl Engine {
             paths: profile,
             settings: Settings::default(),
             settings_warning: None,
+            dictionary: Arc::default(),
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
             #[cfg(target_os = "macos")]
@@ -724,6 +726,10 @@ impl State {
         self.log = self.log.scoped(self.paths.logs());
         let (settings, warning) = Settings::profile(&self.device, &self.paths);
         self.settings = settings;
+        self.dictionary = self
+            .owner
+            .map(|_| crate::dictionary::ProfileDictionary::open(&self.paths.root))
+            .unwrap_or_default();
         self.settings_warning =
             warning.map(|error| format!("Writing paused. Review and save your settings. {error}"));
         if self.owner.is_some() {

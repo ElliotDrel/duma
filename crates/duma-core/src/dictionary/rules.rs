@@ -28,7 +28,7 @@ impl<'a> Rules<'a> {
             Regex::new(concat!(
                 r"(?s)\x60{3}.*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60?|",
                 r"\S*[=@/_\\+*^%<>(){}]\S*|[\w.-]+\.[\w.-]*\w+|",
-                r"([\pL\pN]+)"
+                r"([\pL\pN\pM]+)"
             ))
             .expect("dictionary token")
         });
