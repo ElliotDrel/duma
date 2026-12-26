@@ -25,7 +25,7 @@ test("Windows skips Accessibility and optional shortcut choices do not restart s
 
 test("a burst of results keeps older open rows mounted, including the page boundary", () => {
   const [a, b, c, d, e, f] = Array.from("abcdef", id => ({ id, started_at: "2026-01-01T00:00:00Z" }));
-  const pinned = new Set(["e"]);
+  const pinned = new Set(["d", "e"]);
   const previous = historyPage([c, d, e, f], 3, null, pinned);
   assert.deepEqual(previous, [c, d, e]);
   const updated = { ...d, selected: 0 };
@@ -34,4 +34,32 @@ test("a burst of results keeps older open rows mounted, including the page bound
   assert.deepEqual(current, [a, b, c, updated, e]);
   assert.deepEqual(historyPage([a, b, c, updated, e, f], 5, current, pinned), current);
   assert.deepEqual(historyPage([a, b], 5, current, pinned), [a, b]);
+});
+
+test("only pinned reviews survive complete page displacement and repeated syncs", () => {
+  const page = prefix => Array.from({ length: 101 }, (_, i) =>
+    ({ id: prefix + i, started_at: "2026-01-01T00:00:00Z" }));
+  const previous = page("old").slice(0, 100);
+  const incoming = page("new");
+  const pinned = new Set(["old99", "old0"]);
+  const displaced = historyPage(incoming, 100, previous, pinned);
+  assert.deepEqual(displaced, [...incoming.slice(0, 100), previous[0], previous[99]]);
+  assert.deepEqual(historyPage(incoming, 100, displaced, pinned), displaced);
+
+  const saved = { ...previous[99], selected: 0 };
+  const refreshed = historyPage([...incoming, saved], 100, displaced, pinned);
+  assert.equal(refreshed.at(-1), saved);
+  pinned.delete("old0");
+  assert.deepEqual(historyPage(incoming, 100, refreshed, pinned), [...incoming.slice(0, 100), saved]);
+  pinned.clear();
+  assert.deepEqual(historyPage(incoming, 100, refreshed, pinned), incoming.slice(0, 100));
+});
+
+test("reappearing pinned rows use fresh data once and a new profile starts empty", () => {
+  const [old, a, b] = Array.from("oab", id => ({ id, started_at: "2026-01-01T00:00:00Z" }));
+  const pinned = new Set(["o"]);
+  const saved = { ...old, selected: 1 };
+  assert.deepEqual(historyPage([saved, a, b], 2, [a, b, old], pinned), [saved, a]);
+  assert.deepEqual(historyPage([], 2, [old], pinned), []);
+  assert.deepEqual(historyPage([a, b], 1, null, pinned), [a]);
 });

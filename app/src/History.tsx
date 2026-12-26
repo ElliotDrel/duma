@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
 import { historyPage } from "./historyPage";
 import { Feedback } from "./Feedback";
-import { forVersion, reviewTarget, viewedVersion } from "./review";
+import { forVersion, isListening, reviewTarget, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
 import { api, onUiEvent, type HistoryItem } from "./api";
@@ -58,8 +58,8 @@ function duration(ms: number) {
 type RetryMode = Parameters<typeof api.retry>[1];
 type Retrying = { id: string; mode: RetryMode };
 
-function HistoryRow({ item, pinned, original, loading, active, copied, play, copy, retry, retrying, retryError, refresh, sourceVisible }: {
-  item: HistoryItem; pinned: Set<string>; original?: string; loading: boolean; active: boolean; copied: boolean;
+function HistoryRow({ item, pinned, shortcut, original, loading, active, copied, play, copy, retry, retrying, retryError, refresh, sourceVisible }: {
+  item: HistoryItem; pinned: Set<string>; shortcut: string; original?: string; loading: boolean; active: boolean; copied: boolean;
   sourceVisible: boolean; refresh: () => Promise<void>; play: (id: string) => void; copy: typeof api.copy;
   retry: (id: string, mode: RetryMode) => void; retrying?: Retrying; retryError?: string;
 }) {
@@ -228,7 +228,7 @@ function HistoryRow({ item, pinned, original, loading, active, copied, play, cop
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft}
+      <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft} shortcut={shortcut}
         onEditing={open => {
           setReviewing(open ? chosen : undefined);
           if (!open) void refresh();
@@ -292,9 +292,6 @@ export function History({ shortcut, warning, openSettings }: {
   const limit = useRef(100);
   const [pinned] = useState(() => new Set<string>());
   const [hasOlder, setHasOlder] = useState(false);
-  useEffect(() => {
-    if (items) limit.current = Math.max(limit.current, items.length);
-  }, [items]);
   const [failed, setFailed] = useState(false);
   const [earlier, setEarlier] = useState<Record<string, string> | null>(null);
   const [offline, setOffline] = useState(false);
@@ -320,11 +317,16 @@ export function History({ shortcut, warning, openSettings }: {
   }, [needsInputs, loadInputs]);
 
   const loadId = useRef(0);
-  const load = useCallback(async () => {
+  const load = useCallback(async (updatedId?: string) => {
     const request = ++loadId.current;
     try {
       const count = limit.current;
       const rows = await api.recent(count + 1);
+      // A local edit to a displaced row should refresh its saved choice or note
+      // without loading every intervening page.
+      if (updatedId && rows.length > count && !rows.some(row => row.id === updatedId)) {
+        rows.push(await api.feedbackResult(updatedId));
+      }
       if (request !== loadId.current || count !== limit.current) return;
       setHasOlder(rows.length > count);
       const keep = new Set(pinned);
@@ -345,19 +347,20 @@ export function History({ shortcut, warning, openSettings }: {
   }, []);
 
   useEffect(() => {
-    void load();
-    window.addEventListener("focus", load);
-    const synced = listen("duma://synced", load);
+    const refresh = () => { void load(); };
+    refresh();
+    window.addEventListener("focus", refresh);
+    const synced = listen("duma://synced", refresh);
     const close = listen("duma://close", stop);
     const events = onUiEvent(event => {
       if (document.hasFocus() && (event.type === "done" || event.type === "idle" || event.type === "message" ||
           (event.type === "secondary" && !event.working))) void load();
-      if (event.type === "listening" || event.type === "hands_free") stop();
+      if (isListening(event)) stop();
     });
     return () => {
       stop();
       clearTimeout(copyTimer.current);
-      window.removeEventListener("focus", load);
+      window.removeEventListener("focus", refresh);
       void synced.then(unlisten => unlisten());
       void close.then(unlisten => unlisten());
       void events.then(unlisten => unlisten());
@@ -425,7 +428,7 @@ export function History({ shortcut, warning, openSettings }: {
       {warning ? <button onClick={openSettings}>Check settings</button>
         : !!items?.length && shortcut && <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
     </header>
-    {failed && <div role="alert" className="row error">Couldn’t load recent history. <button onClick={load}>Retry</button></div>}
+    {failed && <div role="alert" className="row error">Couldn’t load recent history. <button onClick={() => void load()}>Retry</button></div>}
     {offline && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={loadInputs}>Retry</button></div>}
     {error && <p className="error" role="alert">{error}</p>}
     {!failed && !items && <small>Loading history…</small>}
@@ -446,7 +449,7 @@ export function History({ shortcut, warning, openSettings }: {
       const newDay = !index || new Date(visible[index - 1].started_at).toDateString() !== date.toDateString();
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
-        <HistoryRow pinned={pinned} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={load} item={item} original={item.original ?? earlier?.[item.id]}
+        <HistoryRow pinned={pinned} shortcut={shortcut} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={() => load(item.id)} item={item} original={item.original ?? earlier?.[item.id]}
           loading={item.action === "spell_check" && !earlier && !offline}
           copied={copied === item.id} active={playing === item.id} play={play} copy={copy} retry={retry} retrying={retrying}
           retryError={retryError?.id === item.id ? retryError.text : undefined} />

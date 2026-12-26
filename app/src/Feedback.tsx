@@ -35,13 +35,15 @@ type Props = {
   version?: number;
   backupNote?: Rating | null;
   compact?: boolean;
+  shortcut?: string;
   onEditing?: (editing: boolean) => void;
 };
 
-export function Feedback({ id, version, initial, backupNote, compact = false, onEditing }: Props) {
+export function Feedback({ id, version, initial, backupNote, compact = false, shortcut: suppliedShortcut, onEditing }: Props) {
   const orphanKey = id + ":" + (version ?? "final");
   const orphan = orphans.get(orphanKey);
-  const [shortcut, setShortcut] = useState("");
+  const [pillShortcut, setPillShortcut] = useState("");
+  const shortcut = suppliedShortcut ?? pillShortcut;
   const [rating, setRating] = useState(orphan ?? initial);
   const [editing, setEditing] = useState(!!orphan);
   const [prompt, setPrompt] = useState(false);
@@ -119,9 +121,9 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       change({ note: "", ...draft.current, version, helpful });
       void save("rating");
     }
-    if (!helpful) void api.settings().then(settings => {
-      setShortcut(keyboard.display(settings.hotkeys.dictate));
-    }).catch(() => setShortcut(""));
+    if (!helpful && compact) void api.settings().then(settings => {
+      setPillShortcut(keyboard.display(settings.hotkeys.dictate));
+    }).catch(() => setPillShortcut(""));
     setEditing(true);
     onEditing?.(true);
     setPrompt(false);

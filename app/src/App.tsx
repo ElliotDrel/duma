@@ -1,8 +1,9 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, onUiEvent, type Settings, type Status } from "./api";
+import { api, onUiEvent, type Settings, type Status, type UiEvent } from "./api";
 import { core, Shortcut, type CoreAction } from "./Shortcut";
+import { isListening } from "./review";
 import { nextStep } from "./setup";
 import { keyboard } from "./keyboard";
 import { Dictionary } from "./Dictionary";
@@ -55,7 +56,9 @@ export function App() {
   const { value: inputs, load: list, retry: inputRetry, failed: inputFailed } = useLoad("microphones", api.inputDevices);
   const [heard, setHeard] = useState("");
   const [level, setLevel] = useState(0);
-  const [activity, setActivity] = useState("");
+  const [primary, setPrimary] = useState<UiEvent>({ type: "idle" });
+  const activity = primary.type === "listening" ? "Listening" : primary.type === "hands_free" ? "Hands-free" :
+    primary.type === "working" ? primary.label : "";
   const [testing, setTesting] = useState(false);
   const [micError, setMicError] = useState("");
   const [folderError, setFolderError] = useState("");
@@ -85,11 +88,8 @@ export function App() {
 
   useEffect(() => {
     const events = onUiEvent(event => {
-      if (event.type === "listening") setActivity("Listening");
       setCancelError("");
-      if (event.type === "hands_free") setActivity("Hands-free");
-      if (event.type === "working") setActivity(event.label);
-      if (event.type === "message" || event.type === "idle" || event.type === "done") setActivity("");
+      if (event.type !== "secondary") setPrimary(event);
     });
     return () => { void events.then(stop => stop()); };
   }, []);
@@ -240,7 +240,7 @@ export function App() {
       </div>}
       {status.sync_pending && <p role="status">Sync delayed. Duma will retry automatically.</p>}
       {current === "dictionary" ? <Dictionary /> : current === "history" ? (
-        <History shortcut={problems.includes("dictate") ? "" : display(hotkeys.dictate)} warning={setup || !!status.settings_warning || !!retry}
+        <History key={status.epoch} shortcut={isListening(primary) || problems.includes("dictate") ? "" : display(hotkeys.dictate)} warning={setup || !!status.settings_warning || !!retry}
           openSettings={() => setPage(setup ? null : "settings")} />
       ) : <main className="settings">
       <header className="row">

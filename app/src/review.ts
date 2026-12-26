@@ -7,6 +7,10 @@ export type Change =
   | { type: "open" | "close" | "hover"; id: string }
   | { type: "back" | "leave" | "expire" };
 
+export function isListening(event: UiEvent) {
+  return event.type === "listening" || event.type === "hands_free";
+}
+
 export function completed(event: UiEvent): Result | undefined {
   if (event.type === "done" && event.run_id) {
     const delivery = event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent";

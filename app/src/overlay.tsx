@@ -5,7 +5,7 @@ import { api, invoke, onUiEvent, startSession, type HistoryItem, type UiEvent } 
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import { proseDiff } from "./proseDiff";
-import { changeStack, completed, type Result } from "./review";
+import { changeStack, completed, isListening, type Result } from "./review";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
@@ -68,7 +68,7 @@ function Overlay() {
         return;
       }
       if (next.type === "done" || next.type === "idle" || next.type === "message") setSecondary(null);
-      if (next.type === "listening" || next.type === "hands_free") setLevels(quiet);
+      if (isListening(next)) setLevels(quiet);
       setEvent(result ? { type: "idle" } : next);
     });
     const meter = listen<number>("duma-level", ({ payload }) => setLevels(old => [...old.slice(1), payload]));
@@ -102,7 +102,7 @@ function Overlay() {
           setCompare(false);
           dispatch({ type: "back" });
         }} /> :
-          <Feedback id={id} initial={null} compact onEditing={open => {
+          <Feedback id={id} initial={null} compact shortcut={isListening(event) ? "" : undefined} onEditing={open => {
             if (open) dispatch({ type: "open", id });
             else dispatch({ type: "close", id });
           }} />}
@@ -112,9 +112,8 @@ function Overlay() {
 }
 
 function Status({ event, levels }: { event: UiEvent; levels: number[] }) {
-  const listening = event.type === "listening" || event.type === "hands_free";
   return <>
-    {listening ? <div className="wave" aria-hidden="true">
+    {isListening(event) ? <div className="wave" aria-hidden="true">
       {levels.map((peak, i) => <i key={i} className={`bar b${Math.round(peak / 10)}`} />)}
     </div> : <span className="dot" />}
     {event.type === "listening" && "Listening"}
