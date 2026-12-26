@@ -1355,12 +1355,18 @@ async fn sign_out_discards_a_late_speech_token() {
         async move { session.secret(&backend).await }
     });
     waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    session.revoke();
     tokio::time::timeout(Duration::from_secs(3), session.sign_out(&backend))
         .await
         .unwrap()
         .unwrap();
-    resume.send(()).unwrap();
-    assert!(fetch.await.unwrap().is_err());
+    let result = tokio::time::timeout(Duration::from_secs(3), fetch)
+        .await
+        .expect("revocation must cancel the pending request")
+        .unwrap();
+    assert_eq!(result, Err(Error::SignedOut));
+    assert!(resume.send(()).is_err(), "late speech reply still accepted");
+    assert_eq!(backend.world().secrets, 0);
     assert!(matches!(
         session.secret(&backend).await,
         Err(Error::SignedOut)
@@ -2157,7 +2163,7 @@ impl Fake {
             let wait = self.world().secret_wait.take();
             if let Some((started, resume)) = wait {
                 started.send(()).unwrap();
-                resume.await.unwrap();
+                resume.await.map_err(|_| Error::SignedOut)?;
             }
         }
         if path != "/functions/v1/polish" {
