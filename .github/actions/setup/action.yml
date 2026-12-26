@@ -1,0 +1,26 @@
+name: Set up Duma's toolchain
+description: Pinned Rust (rust-toolchain.toml), Rust cache, pnpm and Node with the app's lockfile.
+inputs:
+  rust-targets:
+    description: Extra Rust targets to install, space separated
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Rust tools
+      shell: bash
+      run: |
+        rustup toolchain install
+        for target in ${{ inputs.rust-targets }}; do rustup target add "$target"; done
+    - uses: Swatinem/rust-cache@v2
+      with:
+        # PR runs read main's cache but never write their own.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - uses: pnpm/action-setup@v5
+      with:
+        package_json_file: app/package.json
+    - uses: actions/setup-node@v5
+      with:
+        node-version: 26
+        cache: pnpm
+        cache-dependency-path: app/pnpm-lock.yaml
