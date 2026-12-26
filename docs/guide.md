@@ -14,7 +14,7 @@ There are no published installers yet. If no test build is available, [run from 
 
 ## First run
 
-Open Duma from Spotlight, the Dock or Applications on Mac, or from the system tray on Windows. Setup skips completed steps. **Settings** at the bottom left is always available. Closing the window keeps shortcuts active.
+Open Duma from Spotlight, the Dock or Applications on Mac, or from the system tray on Windows. Setup skips completed steps. Using the Dictate shortcut while signed out opens sign-in. **Settings** at the bottom left is always available. Closing the window keeps shortcuts active.
 
 1. Choose **Sign in with Google** and finish in your browser. If the browser stalls, choose **Try again** in Duma.
 2. Allow microphone access if prompted. If access is denied, choose **Open privacy settings**. On Mac, enable Duma. On Windows, allow desktop apps to use your microphone.

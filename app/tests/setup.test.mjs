@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nextStep } from "../src/setup.ts";
+import { nextStep, requestedPage } from "../src/setup.ts";
 import { historyPage } from "../src/historyPage.ts";
 
 const ready = { signed_in: true, accessibility_trusted: true, listener_running: true };
+
+test("opening Duma for sign-in preserves guidance while explicit Settings still opens", () => {
+  assert.equal(requestedPage(null, "history"), null);
+  assert.equal(requestedPage(null, "settings"), "settings");
+  assert.equal(requestedPage("settings", "history"), "history");
+  assert.equal(requestedPage("history", "settings"), "settings");
+});
 
 test("setup only requests the next missing requirement", () => {
   const fresh = { signed_in: false, accessibility_trusted: false, listener_running: false };

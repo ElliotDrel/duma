@@ -644,7 +644,8 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
                 return;
             }
             if matches!(event, UiEvent::ShowSettings) {
-                open_page(&ui_handle, "settings");
+                // A signed-out shortcut needs the same guided sign-in as a normal launch.
+                show_main(&ui_handle);
                 return;
             }
             if let UiEvent::Level { peak } = event {

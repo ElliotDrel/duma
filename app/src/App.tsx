@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status, type UiEvent } from "./api";
 import { core, Shortcut, type CoreAction } from "./Shortcut";
 import { isListening } from "./review";
-import { nextStep } from "./setup";
+import { nextStep, requestedPage } from "./setup";
 import { keyboard } from "./keyboard";
 import { Dictionary } from "./Dictionary";
 import { History, Sidebar, type Page } from "./History";
@@ -68,10 +68,7 @@ export function App() {
 
   useEffect(() => {
     const synced = listen("duma://synced", () => { const tail = writes.current; void tail.then(() => { if (tail === writes.current) return reload(); }); });
-    // Native "Open Duma" also fires on sign-in. Keep following setup until it finishes.
-    const pages = listen<Page>("duma://page", e => {
-      setPage(current => current === null && e.payload === "history" ? null : e.payload);
-    });
+    const pages = listen<Page>("duma://page", e => setPage(current => requestedPage(current, e.payload)));
     const preferences = (e: KeyboardEvent) => {
       if (mac && e.metaKey && e.key === ",") {
         e.preventDefault();
