@@ -9,7 +9,22 @@ const MAX: usize = 8 * 1024 * 1024;
 // Check the container, not just a suffix or the PNG signature. Reject trailing
 // streams, arbitrary private chunks, text payloads and animation.
 pub(super) fn permitted(name: &str, bytes: &[u8]) -> bool {
-    if name.contains(['/', '\\', ':', '\0'])
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "AUX" | "NUL" | "PRN")
+        || matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        );
+    if reserved
+        || name.len() > 255
+        || name.contains(char::is_control)
+        || name.contains(['<', '>', '"', '|', '?', '*'])
+        || name.contains(['/', '\\', ':', '\0'])
         || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name)
         || bytes.len() > MAX
     {
@@ -108,45 +123,54 @@ impl Drop for Incoming {
     }
 }
 
+// Invalid remote bytes are skippable. Local read and write failures must retry.
 pub(super) fn unpack(
     paths: &Paths,
     run: Uuid,
     data: &mut Value,
     incoming: &mut Incoming,
-) -> Result<()> {
-    let feedback: Feedback = serde_json::from_value(data["feedback"].clone())?;
+) -> Result<bool> {
+    let Ok(feedback) = serde_json::from_value::<Feedback>(data["feedback"].clone()) else {
+        return Ok(false);
+    };
     let mut remaining = MAX;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
     for file in &feedback.attachments {
-        let bytes = STANDARD.decode(
-            data["files"][file.id.to_string()]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing attachment"))?,
-        )?;
-        ensure!(
-            bytes.len() <= remaining && permitted(&file.name, &bytes),
-            "unsafe attachment"
-        );
+        let Some(encoded) = data["files"][file.id.to_string()].as_str() else {
+            return Ok(false);
+        };
+        let Ok(bytes) = STANDARD.decode(encoded) else {
+            return Ok(false);
+        };
+        if !seen.insert(file.id) || bytes.len() > remaining || !permitted(&file.name, &bytes) {
+            return Ok(false);
+        }
         remaining -= bytes.len();
         let dir = attachment_dir(paths, run, file.id);
         let path = dir.join(&file.name);
-        if path.try_exists()? {
-            ensure!(
-                fs::read(attachment(paths, run, file.id)?)? == bytes,
-                "different existing attachment"
-            );
+        if dir.try_exists()? {
+            if !path.try_exists()?
+                || !path.symlink_metadata()?.is_file()
+                || fs::read(&path)? != bytes
+            {
+                return Ok(false);
+            }
         } else {
-            // A partial transfer never publishes an attachment.
-            let tmp = dir.with_extension(format!("{}.tmp", Uuid::now_v7()));
-            fs::create_dir_all(&tmp)?;
-            let part = tmp.join(&file.name);
-            incoming.0.push(part.clone());
-            fs::write(&part, bytes)?;
-            fs::File::options().write(true).open(part)?.sync_all()?;
-            fs::rename(tmp, dir)?;
-            incoming.0.pop();
-            incoming.0.push(path);
+            pending.push((dir, path, &file.name, bytes));
         }
     }
+    for (dir, path, name, bytes) in pending {
+        let tmp = dir.with_extension(format!("{}.tmp", Uuid::now_v7()));
+        fs::create_dir_all(&tmp)?;
+        let part = tmp.join(name);
+        incoming.0.push(part.clone());
+        fs::write(&part, bytes)?;
+        fs::File::options().write(true).open(part)?.sync_all()?;
+        fs::rename(tmp, dir)?;
+        incoming.0.pop();
+        incoming.0.push(path);
+    }
     data.as_object_mut().map(|map| map.remove("files"));
-    Ok(())
+    Ok(true)
 }

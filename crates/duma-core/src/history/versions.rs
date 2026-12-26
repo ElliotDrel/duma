@@ -46,7 +46,8 @@ impl HistoryItem {
         matches!(
             self.outcome.as_str(),
             "confirmed" | "unverified" | "not_pasted"
-        ) && !self.text.is_empty()
+        ) && !(self.paste_source == super::PasteSource::Synced && self.outcome == "not_pasted")
+            && !self.text.is_empty()
     }
 
     pub(super) fn select(&mut self, choices: &Choices) {
