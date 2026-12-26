@@ -12,12 +12,14 @@ function guard(id: string, dirty: boolean) {
   if (dirty) pending.add(id);
   else pending.delete(id);
   const isDirty = pending.size > 0;
-  if (wasDirty !== isDirty) void invoke("feedback_pending", { pending: isDirty });
+  if (wasDirty !== isDirty) {
+    void invoke("feedback_pending", { pending: isDirty, orphaned: orphans.size > 0 });
+  }
 }
 
 // Drafts whose row unmounted before a save succeeded. The row gives up its
-// close guard, since nothing on screen could clear it, and reopens the draft
-// when it mounts again.
+// close guard, since nothing on screen could clear it. Still defer automatic
+// restarts until it mounts again and the writer saves or discards the draft.
 const orphans = new Map<string, Rating>();
 
 // One listener for the whole History list. A save in the other window can

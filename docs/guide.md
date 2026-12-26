@@ -45,10 +45,10 @@ Settings save automatically. If Duma cannot read your settings, writing pauses. 
 
 ## Personal dictionary
 
-Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and syncs with this account. If two computers create conflicting shortcuts while offline, Duma keeps both spellings as hints and pauses conflicting replacements. Edit or remove the conflict to restore the remaining rule. If Duma cannot read it at sign-in, you can still write without dictionary hints or shortcuts.
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and syncs with this account. Open Dictionary or switch back to it to check for changes from another device. Incoming entries appear after you finish editing. If two computers create conflicting shortcuts while offline, Duma keeps both spellings as hints and pauses conflicting replacements. Edit or remove the conflict to restore the remaining rule. If Duma cannot read it at sign-in, you can still write without dictionary hints or shortcuts.
 
-- **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. Recognition can vary.
-- **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Matching ignores case and skips links, paths, references, code spans and equation tokens. For overlapping shortcuts, the longest match wins. If cleanup times out or changes your meaning, Duma applies your shortcuts to the original words. Duma keeps expansion rules out of model hints.
+- **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. If AI cleanup fails, Duma keeps an exact saved spelling like `iPhone` at the start of a sentence. Recognition can vary.
+- **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Shortcuts also work in parentheses, bold text and bullet lists. Matching ignores case and skips links, paths, references, code spans and equation tokens. For overlapping shortcuts, the longest match wins. If cleanup times out or changes your meaning, Duma applies your shortcuts to the original words. Duma keeps expansion rules out of model hints.
 - **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Editing a learned entry keeps the original spelling visible. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
 
 Open **Versions** in History to undo the dictionary step without another model request. Editing your dictionary later leaves earlier versions unchanged. Standalone selection math skips the dictionary.
@@ -67,7 +67,7 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 **Not checked** shows a failed spell check with its saved selection. **Dictation failed** keeps unsuccessful dictations visible. Failed attempts show available retries immediately. On other results choose **Retry…**.
 
-- **Retry polish** uses the saved transcript, including after failed polish. A partial transcription cannot be polished.
+- **Retry polish** uses a complete transcript, including after failed polish. Older interrupted attempts may contain only part of what you said. You can still copy that text or retry the recording on the original computer.
 - **Retry spell check** checks the saved selection again. Duma leaves the current field alone.
 - **Retry from audio** transcribes and polishes the original recording on this device. Only this option sends the recording.
 
@@ -111,10 +111,10 @@ Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End
 
 ## Develop
 
-Install the [pinned Rust toolchain](../rust-toolchain.toml), Node 26, pnpm and [Deno 2](https://docs.deno.com/runtime/getting_started/installation/). Use Git Bash on Windows.
+Install the [pinned Rust toolchain](../rust-toolchain.toml), Node 26, pnpm, Python 3.11+ and [Deno 2](https://docs.deno.com/runtime/getting_started/installation/). Use Git Bash on Windows.
 
 ```sh
-scripts/check                               # frontend, Rust and backend
+scripts/check                               # frontend, Rust, backend and offline tools
 (cd app && pnpm install && pnpm tauri dev)   # run the dev app
 ```
 
@@ -132,7 +132,7 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 ## Release
 
-Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
+Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma downloads newer stable releases, verifies the package and signed version, then waits for ten quiet seconds after writing or leaving Settings. Close the Duma window to let it update. Minimizing it or switching to another app keeps the window open. Duma also waits for the floating pill to disappear, sign-in, microphone tests and History writes to finish, and feedback to be saved or discarded. Once installation starts, Duma ignores new shortcuts and requests to reopen its windows until it restarts or installation fails. A failed check or download leaves the running app usable until the next check. In **Settings**, choose **Release notes** to see what changed in the installed version. Dev builds never auto-update.
 
 **Production remains on hold.** Complete the [release setup and disposable rehearsal](releasing.md) with separate authorization before rollout. Public launch is a separate decision.
 

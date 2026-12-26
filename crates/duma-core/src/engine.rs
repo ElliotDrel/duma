@@ -495,13 +495,21 @@ impl Engine {
         let (events, rx) = unbounded_channel();
         let ports = connect(&events, &ui)?;
         let refresh = match startup {
-            Startup::Normal => ports.backend().load().unwrap_or_else(|error| {
-                ui(UiEvent::message(
-                    Level::Error,
-                    error.message("Couldn't restore sign-in."),
-                ));
-                None
-            }),
+            Startup::Normal => {
+                let started = Instant::now();
+                let credentials = ports.backend().load();
+                log.event(
+                    "credential_read",
+                    json!({"elapsed_ms":started.elapsed().as_millis(), "success":credentials.is_ok()}),
+                );
+                credentials.unwrap_or_else(|error| {
+                    ui(UiEvent::message(
+                        Level::Error,
+                        error.message("Couldn't restore sign-in."),
+                    ));
+                    None
+                })
+            }
             Startup::Smoke => None,
         };
         let session = Session::new(refresh);
@@ -556,6 +564,8 @@ impl Engine {
 
     /// Serialize a short synchronous operation with revocation. Do not call back into the engine.
     pub fn with_profile<T>(&self, work: impl FnOnce(&Paths) -> Result<T>) -> Result<T> {
+        // History, attachments and feedback must complete before the updater can exit.
+        let _activity = self.settings_activity()?;
         let profile = self.profile()?;
         let _lease = profile.session.lease(Some(profile.owner))?;
         work(&profile.paths)
@@ -861,6 +871,30 @@ impl State {
         Ok(())
     }
 
+    fn start_retry(
+        &self,
+        id: uuid::Uuid,
+        retry_mode: RetryMode,
+        reply: oneshot::Sender<Result<uuid::Uuid>>,
+        ports: &impl Ports,
+    ) {
+        if let Some(warning) = &self.settings_warning {
+            let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
+            return;
+        }
+        // A second webview or reopened History must not queue a second paid request.
+        let Ok(retrying) = Arc::clone(&self.retrying).try_lock_owned() else {
+            let _ = reply.send(Err(anyhow::anyhow!("A History retry is already running.")));
+            return;
+        };
+        let job = Job::new(Instant::now(), self, ports.clone());
+        tokio::spawn(async move {
+            let result = job.retry(id, retry_mode).await;
+            drop(retrying);
+            let _ = reply.send(result);
+        });
+    }
+
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
             Event::Scoped(..) => unreachable!(),
@@ -883,23 +917,7 @@ impl State {
             Event::Settings(reply) => {
                 let _ = reply.send(self.settings.clone());
             }
-            Event::Retry(id, retry_mode, reply) => {
-                if let Some(warning) = &self.settings_warning {
-                    let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
-                    return;
-                }
-                // A second webview or reopened History must not queue a second paid request.
-                let Ok(retrying) = Arc::clone(&self.retrying).try_lock_owned() else {
-                    let _ = reply.send(Err(anyhow::anyhow!("A History retry is already running.")));
-                    return;
-                };
-                let job = Job::new(Instant::now(), self, ports.clone());
-                tokio::spawn(async move {
-                    let result = job.retry(id, retry_mode).await;
-                    drop(retrying);
-                    let _ = reply.send(result);
-                });
-            }
+            Event::Retry(id, mode, reply) => self.start_retry(id, mode, reply, ports),
             Event::SpellInputs(ids, reply) => {
                 let session = Arc::clone(&self.session);
                 let backend = ports.backend().clone();

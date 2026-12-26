@@ -65,13 +65,18 @@ fn key(s: &str) -> String {
         .to_lowercase()
 }
 
+fn valid_term(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 128
+        && !s.contains(['<', '>', '\u{2028}', '\u{2029}'])
+        && !s.contains(char::is_control)
+}
+
 fn checked(s: &str) -> Result<String> {
     let s = s.trim();
     ensure!(
-        !s.is_empty()
-            && s.chars().count() <= 128
-            && !s.contains(['<', '>', '\u{2028}', '\u{2029}'])
-            && !s.contains(char::is_control),
+        valid_term(s),
         "Use 1–128 characters on one line without angle brackets."
     );
     Ok(s.to_owned())
@@ -132,11 +137,25 @@ impl ProfileDictionary {
 
     fn publish(&self, book: &Dictionary) {
         // Correction evidence and deletion history stay out of writing jobs.
-        let next = Arc::new(Dictionary {
-            entries: book.entries.clone(),
-            keywords: book.hints(""),
+        // Validate older files once per snapshot. Malformed terms must not
+        // control local spelling, shortcuts or the vocabulary sent to a model.
+        let mut snapshot = Dictionary {
+            entries: book
+                .entries
+                .iter()
+                .filter(|entry| {
+                    valid_term(&entry.term)
+                        && entry
+                            .alias
+                            .as_deref()
+                            .is_none_or(|alias| valid_term(alias) && valid_alias(alias).is_ok())
+                })
+                .cloned()
+                .collect(),
             ..Dictionary::default()
-        });
+        };
+        snapshot.keywords = snapshot.hints("");
+        let next = Arc::new(snapshot);
         let mut current = self
             .current
             .lock()
@@ -310,6 +329,19 @@ impl Dictionary {
 
     pub(crate) fn apply(&self, text: &str) -> (String, Vec<Uuid>) {
         Rules::new(self).apply(text)
+    }
+
+    /// Local cleanup may capitalize an ordinary sentence, but never a saved
+    /// spelling at its start. A partial word is not a dictionary match.
+    pub(crate) fn cleanup(&self, spoken: &str) -> String {
+        let text = spoken.trim();
+        if self.entries.iter().any(|entry| {
+            text.strip_prefix(&entry.term)
+                .is_some_and(|tail| !tail.starts_with(char::is_alphanumeric))
+        }) {
+            return text.to_owned();
+        }
+        crate::text::rules_cleanup(spoken)
     }
 
     pub(crate) fn preserves(&self, source: &str, output: &str) -> bool {

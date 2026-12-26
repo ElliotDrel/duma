@@ -121,7 +121,9 @@ impl Capture {
                             }
                         }
                         Update::Finish => break,
-                        Update::Transcript(text) => serde_json::to_writer(&mut checkpoint, &text)?,
+                        Update::Transcript(text) => {
+                            serde_json::to_writer(&mut checkpoint, &json!({"text":text,"complete":true}))?;
+                        }
                     }
                 }
                 wav.finalize()?;
@@ -136,7 +138,7 @@ impl Capture {
         })
     }
 
-    pub(super) fn transcript(&self, text: &str) {
+    pub(super) fn complete_transcript(&self, text: &str) {
         let _ = self.tx.send(Update::Transcript(text.to_owned()));
     }
 
@@ -267,13 +269,17 @@ fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
     let checkpoint = marker(paths, id);
     if history::find(paths, id)?.is_none() {
         // A process can die in the middle of a UTF-8 transcript character.
-        // Keep the WAV and timestamp even if the JSON string is incomplete.
+        // Keep the WAV and timestamp even if the JSON is incomplete.
         let contents = fs::read(&checkpoint)?;
         let mut fields = contents.splitn(2, |b| *b == b'\n');
         let started = std::str::from_utf8(fields.next().unwrap_or_default()).unwrap_or_default();
-        let transcript = fields
+        // Older versions wrote a bare string before checking for a live error.
+        // Keep it available to copy, but only trust a verified checkpoint for polish.
+        let saved = fields
             .next()
-            .and_then(|text| serde_json::from_slice::<String>(text).ok());
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .unwrap_or_default();
+        let transcript = saved["text"].as_str().or_else(|| saved.as_str());
         let path = paths.audio().join(format!("{id}.wav"));
         let duration = repair(&path);
         let audio = match &duration {
@@ -285,7 +291,8 @@ fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
             json!({
                 "run_id":id, "started_at":if started.is_empty() { crate::log::now_rfc3339() } else { started.to_owned() },
                 "run":{"action":"dictate","outcome":{"status":"interrupted"},"audio":audio},
-                "evidence":{"transcript":{"text":transcript},"recording":{"duration_ms":duration.as_ref().ok()}}
+                "evidence":{"transcript":{"text":transcript,"complete":saved["complete"] == true},
+                    "recording":{"duration_ms":duration.as_ref().ok()}}
             }),
         );
         let date = line["ts"]
@@ -417,7 +424,7 @@ mod tests {
             chunks.send(vec![1; 1200]);
         }
         let queued = at.elapsed();
-        capture.transcript("synthetic\ntext");
+        capture.complete_transcript("synthetic\ntext");
         drop(chunks);
         let path = capture.finish().await.unwrap().unwrap();
         eprintln!(
@@ -443,8 +450,31 @@ mod tests {
         fs::copy(&log, device.logs().join(log.file_name().unwrap())).unwrap();
         let item = history::find(&device, id).unwrap().unwrap();
         assert_eq!(item.original.as_deref(), Some("synthetic\ntext"));
+        assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
         assert!(!item.has_audio);
         assert!(history::audio(&device, &id.to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_checkpoint_keeps_text_and_audio_without_authorizing_polish() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        let id = Uuid::now_v7();
+        let (capture, chunks) = start(&paths, id);
+        chunks.send(vec![1; 1200]);
+        drop(chunks);
+        capture.finish().await.unwrap().unwrap();
+        let legacy = format!("{}\n\"partial speech\"", crate::log::now_rfc3339());
+        fs::write(marker(&paths, id), legacy).unwrap();
+
+        recover(&paths).unwrap();
+        let item = history::require_run(&paths, id).unwrap();
+        assert_eq!(item.original.as_deref(), Some("partial speech"));
+        assert_eq!(item.text_retry, None);
+        assert!(item.has_audio);
     }
 
     #[test]

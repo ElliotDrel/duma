@@ -53,6 +53,7 @@ struct World {
     refresh_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     cleared: Option<mpsc::Sender<()>>,
     token_error: Option<Error>,
+    secret_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
     newest: Option<Result<Value, Error>>,
@@ -86,7 +87,7 @@ struct World {
     microphone_error: Option<String>,
     samples: Option<Vec<f32>>,
     model_error: Option<Error>,
-    missing_selection: bool,
+    missing_selection: Option<Uuid>,
     /// Holds the next polish request until the test fails it.
     release_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     held_polish: Option<(mpsc::Sender<()>, oneshot::Receiver<Error>)>,
@@ -192,7 +193,14 @@ impl Backend for Fake {
             }
             return Ok(json!({"owner":self.world().owner,"rows":[],"more":false}));
         }
-        let reply = self.wait_for_model(path).await?;
+        // A concurrent request may refresh access before this reply arrives.
+        if !path.starts_with("/auth/v1/token?") {
+            assert_eq!(
+                bearer.unwrap(),
+                format!("fake-access-{}", self.world().refreshes)
+            );
+        }
+        let reply = self.wait_for_server(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             self.wait_for_refresh().await;
         }
@@ -221,7 +229,6 @@ impl Backend for Fake {
                 "expires_in":w.first_access_ttl.take().unwrap_or(3600),"user":{"id":w.owner,"email":"duma@example.com"}}),
             );
         }
-        assert_eq!(bearer.unwrap(), format!("fake-access-{}", w.refreshes));
         match path {
             "/functions/v1/token" => {
                 assert!(body.is_none());
@@ -261,8 +268,8 @@ impl Backend for Fake {
             {
                 assert!(body.is_none());
                 let id = path.split_once("in.(").unwrap().1.trim_end_matches(')');
-                assert!(Uuid::parse_str(id).is_ok());
-                if w.missing_selection {
+                let id = Uuid::parse_str(id).unwrap();
+                if w.missing_selection == Some(id) {
                     return Ok(json!([]));
                 }
                 Ok(json!([{"id":id,"input":"  teh original\r\n"}]))
@@ -927,7 +934,7 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[&id], "  teh original\r\n");
     let id = Uuid::parse_str(&id).unwrap();
-    rig.fake.world().missing_selection = true;
+    rig.fake.world().missing_selection = Some(id);
     assert!(
         rig.engine
             .retry_recording(id, RetryMode::SpellCheck)
@@ -935,7 +942,7 @@ async fn earlier_spell_checks_fetch_only_missing_selections_by_id() {
             .is_err()
     );
     assert_eq!(rig.fake.world().requests.len(), 1);
-    rig.fake.world().missing_selection = false;
+    rig.fake.world().missing_selection = None;
     rig.fake.world().answer = "  the original\r\n".into();
     let result = rig
         .engine
@@ -1430,6 +1437,34 @@ fn credentials_stay_out_of_logs_settings_and_status() {
 }
 
 #[test]
+fn device_log_times_credentials_and_omits_sensitive_updater_diagnostics() {
+    let rig = Rig::new();
+    ::log::Log::log(
+        &rig.engine.log,
+        &::log::Record::builder()
+            .target("tauri_plugin_updater::updater")
+            .args(format_args!("synthetic-redirect-token"))
+            .build(),
+    );
+    rig.engine.log.flush().recv().unwrap();
+    let mut timed = 0;
+    for entry in std::fs::read_dir(rig.dir.path().join("device-logs")).unwrap() {
+        let lines = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!lines.contains("synthetic-redirect-token"));
+        assert!(!lines.contains("fake-credential"));
+        for line in lines.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            if event["event"] == "credential_read" {
+                assert!(event["elapsed_ms"].is_u64());
+                assert_eq!(event["success"], true);
+                timed += 1;
+            }
+        }
+    }
+    assert_eq!(timed, 1);
+}
+
+#[test]
 fn smoke_never_reads_a_saved_credential() {
     let fake = Fake::default();
     fake.world().keychain = Some("test-credential".into());
@@ -1527,6 +1562,81 @@ fn rejected_refresh_clears_session() {
     assert!(matches!(rig.next(), UiEvent::ShowSettings));
     assert!(matches!(rig.finish(), UiEvent::Message { text, .. } if text == backend::SIGN_IN));
     assert_eq!(rig.fake.world().recordings, 0);
+}
+
+#[test]
+fn pending_speech_token_never_blocks_spell_check_or_recovery() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.secret_wait = Some((started, wait));
+        w.selection = "helo world".into();
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "new text", "New text.")));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "New text.");
+    assert_eq!(rig.fake.world().secrets, 0);
+    resume.send(()).unwrap();
+    rig.assert_pasted(&rig.dictate(), " Hello, world!");
+    assert_eq!(rig.runs().len(), 3);
+    let w = rig.fake.world();
+    assert_eq!((w.refreshes, w.secrets, w.requests.len()), (1, 1, 2));
+}
+
+#[test]
+fn access_rotation_preserves_a_pending_speech_request_for_the_same_owner() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.first_access_ttl = Some(-1);
+        w.secret_wait = Some((started, wait));
+        w.selection = "helo world".into();
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    assert_eq!(rig.fake.world().refreshes, 2);
+    resume.send(()).unwrap();
+    rig.assert_pasted(&rig.dictate(), " Hello, world!");
+    assert_eq!(rig.runs().len(), 2);
+    assert_eq!(rig.fake.world().secrets, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_discards_a_late_speech_token() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let backend = Fake::default();
+    backend.world().secret_wait = Some((started, wait));
+    backend.world().owner = A;
+    backend.world().keychain = Some(stored(A, "test-session"));
+    let session = backend::Session::new(backend.load().unwrap());
+    let fetch = tokio::spawn({
+        let session = Arc::clone(&session);
+        let backend = backend.clone();
+        async move { session.secret(&backend).await }
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    session.revoke();
+    tokio::time::timeout(Duration::from_secs(3), session.sign_out(&backend))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), fetch)
+        .await
+        .expect("revocation must cancel the pending request")
+        .unwrap();
+    assert_eq!(result, Err(Error::SignedOut));
+    assert!(resume.send(()).is_err(), "late speech reply still accepted");
+    assert_eq!(backend.world().secrets, 0);
+    assert!(matches!(
+        session.secret(&backend).await,
+        Err(Error::SignedOut)
+    ));
+    assert!(backend.world().keychain.is_none());
 }
 
 #[test]
@@ -2072,6 +2182,7 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
             .is_err()
     );
     assert!(engine.settings_activity().is_err());
+    assert!(engine.with_profile(|_| Ok(())).is_err());
     // The status reply is ordered after all three presses.
     assert!(engine.status().unwrap().signed_in);
     assert_eq!(rig.fake.world().recordings, 0);
@@ -2080,6 +2191,45 @@ async fn restart_refuses_new_work_until_a_failed_install_releases_it() {
     drop(restart);
     engine.set_settings(engine.settings().unwrap()).unwrap();
     assert!(matches!(rig.dictate(), UiEvent::Done { .. }));
+}
+
+#[test]
+fn restart_waits_for_history_writes_and_their_data_survives_a_failed_install() {
+    let rig = Rig::new();
+    let engine = &rig.engine;
+    std::thread::scope(|scope| {
+        let (started, writing) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        scope.spawn(move || {
+            engine
+                .with_profile(|paths| {
+                    let draft = paths.root.join("draft");
+                    std::fs::write(&draft, "pending")?;
+                    started.send(()).unwrap();
+                    finish.recv_timeout(Duration::from_secs(5)).unwrap();
+                    std::fs::write(&draft, "saved")?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(rig.reserve_restart().is_none(), "active feedback write");
+        release.send(()).unwrap();
+    });
+
+    let install = || -> std::io::Result<()> {
+        let _reservation = rig.reserve_restart().unwrap();
+        assert!(engine.with_profile(|_| Ok(())).is_err());
+        Err(std::io::ErrorKind::Interrupted.into())
+    };
+    assert_eq!(
+        install().unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    let draft = engine
+        .with_profile(|paths| Ok(std::fs::read_to_string(paths.root.join("draft"))?))
+        .unwrap();
+    assert_eq!(draft, "saved");
 }
 
 #[test]
@@ -2317,12 +2467,22 @@ fn only_live_failures_before_session_ready_replace_the_secret() {
 fn live_failure_discards_partial_text_without_polish_or_paste() {
     let rig = Rig::new();
     rig.fake.world().live.error = Some("disconnected".into());
+    // Hold the terminal log write to inspect what would survive a crash.
+    let resume = rig.engine.log.pause();
     assert!(matches!(
         rig.dictate(),
         UiEvent::Message { level: Level::Error, text } if text == "Transcription failed, so try again. The audio was saved."
     ));
     assert_eq!(rig.fake.world().requests.len(), 0);
     assert_eq!(rig.fake.world().pastes.len(), 0);
+    let marker = std::fs::read_dir(rig.profile().join("pending-recordings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read_to_string(marker).unwrap().lines().count(), 1);
+    drop(resume);
     let rows = rig.runs();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["run"]["outcome"]["stage"], "transcription");
@@ -2378,7 +2538,14 @@ enum Block {
     Model,
 }
 impl Fake {
-    async fn wait_for_model(&self, path: &str) -> Result<Option<String>, Error> {
+    async fn wait_for_server(&self, path: &str) -> Result<Option<String>, Error> {
+        if path == "/functions/v1/token" {
+            let wait = self.world().secret_wait.take();
+            if let Some((started, resume)) = wait {
+                started.send(()).unwrap();
+                resume.await.map_err(|_| Error::SignedOut)?;
+            }
+        }
         if path != "/functions/v1/polish" {
             return Ok(None);
         }
@@ -4219,7 +4386,7 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     .unwrap();
     chunks.send(vec![123; 12_500]);
     drop(chunks);
-    capture.transcript("partial speech");
+    capture.complete_transcript("complete speech");
     let wav = capture.finish().await.unwrap().unwrap();
     let bytes = std::fs::read(&wav).unwrap();
 
@@ -4232,7 +4399,8 @@ async fn recovery_waits_for_its_owner_and_never_promotes_an_interrupted_result()
     assert!(!recording::marker(&paths, id).exists());
     let row = history::require_run(&paths, id).unwrap();
     assert_eq!(row.outcome, "interrupted");
-    assert_eq!(row.original.as_deref(), Some("partial speech"));
+    assert_eq!(row.original.as_deref(), Some("complete speech"));
+    assert_eq!(row.text_retry, Some(RetryMode::Polish));
     assert_eq!(history::audio(&paths, &id.to_string()).unwrap(), bytes);
     rig.fake.world().newest = Some(Ok(cloud_dictation(id, "unconfirmed", "unconfirmed")));
     rig.fake.world().newest_dictation = Some(id);

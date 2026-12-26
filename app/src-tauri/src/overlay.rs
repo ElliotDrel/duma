@@ -141,6 +141,21 @@ fn show_review(app: &AppHandle, size: (f64, f64)) {
     show(app, Some(size));
 }
 
+// A hovered result, comparison or note remains active until React releases it.
+pub(super) fn reviewing() -> bool {
+    review().is_some()
+}
+
+#[test]
+fn compact_results_and_open_notes_both_defer_updates_until_closed() {
+    for size in [RESULT, EDITOR] {
+        *review() = Some(size);
+        assert!(reviewing());
+        *review() = None;
+        assert!(!reviewing());
+    }
+}
+
 pub(super) fn show_editor(app: &AppHandle) {
     show_review(app, EDITOR);
 }
@@ -180,8 +195,7 @@ fn resize(app: &AppHandle, window: &tauri::WebviewWindow, (width, height): (f64,
 
 fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    super::show_if_running(app, move |handle| {
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -197,7 +211,7 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
         let _ = window.set_ignore_cursor_events(!pending && interactive.is_none());
         #[cfg(windows)]
         let _ = window.set_focusable(interactive == Some(EDITOR));
-        resize(&handle, &window, size);
+        resize(handle, &window, size);
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             use windows::Win32::Foundation::HWND;
@@ -314,7 +328,7 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         Ordering::SeqCst,
     );
     // React owns the lifetime of the interactive stack, including hover and drafts.
-    if review().is_some() || CHOICES.load(Ordering::SeqCst) > 0 {
+    if reviewing() || CHOICES.load(Ordering::SeqCst) > 0 {
         return;
     }
     match event {

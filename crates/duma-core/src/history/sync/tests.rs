@@ -3,7 +3,7 @@
     reason = "fixture setup propagates I/O failures and test conditions use assertions"
 )]
 use super::{
-    Backend, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, pending,
+    Backend, Page, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, pending,
     receive, restore, settings,
 };
 use crate::{
@@ -241,14 +241,14 @@ fn concurrent_edits_survive_old_ack_and_out_of_order_delivery() -> Result<()> {
     settings(&p, &original, &enabled, || Ok(()), || Ok(()))?;
     let older = pending(&p)?.1;
     settings(&p, &enabled, &original, || Ok(()), || Ok(()))?;
-    receive(&p, &older, &older, true)?;
+    receive(&p, &older, &older, Page::Complete)?;
     let newer = pending(&p)?.1;
     assert_eq!(newer.len(), 1);
     let other = tempfile::tempdir()?;
     let q = profile(&other, owner);
-    receive(&q, &[], &newer, true)?;
-    assert!(!receive(&q, &[], &older, true)?);
-    assert!(!receive(&q, &[], &newer, true)?);
+    receive(&q, &[], &newer, Page::Complete)?;
+    assert!(!receive(&q, &[], &older, Page::Complete)?);
+    assert!(!receive(&q, &[], &newer, Page::Complete)?);
     let mut actual = enabled;
     restore(&q, &mut actual)?;
     assert!(!actual.math_spell_check);
@@ -375,7 +375,7 @@ fn sync_cannot_promote_a_run_with_unresolved_local_markers() -> Result<()> {
     };
     let marker = p.root.join(format!("{id}.pending"));
     fs::write(&marker, [])?;
-    receive(&p, &[], &[row], true)?;
+    receive(&p, &[], &[row], Page::Complete)?;
     let reopened = profile(&dir, owner);
     assert!(history::find(&reopened, id)?.is_none());
     assert!(history::latest(&reopened, crate::backend::Latest::Result)?.is_none());
@@ -407,7 +407,7 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             data,
             seq: 0,
         });
-        receive(&p, &[], &rows, true)?;
+        receive(&p, &[], &rows, Page::Complete)?;
         let reopened = profile(&dir, owner);
         assert!(!history::require_run(&reopened, id)?.eligible());
         if status == "failed" && stage == "delivery" {
@@ -426,6 +426,38 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             assert!(history::local_model_failure(&reopened, latest)?.is_none());
             assert!(history::latest(&reopened, latest)?.is_none());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_polish_requires_a_verified_checkpoint_on_both_devices() -> Result<()> {
+    let owner = Uuid::now_v7();
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let writer = profile(&a, owner);
+    let reader = profile(&b, owner);
+    let service = Service::default();
+    let legacy = Uuid::now_v7();
+    let verified = Uuid::now_v7();
+    for (id, transcript) in [
+        (legacy, json!({"text":"partial"})),
+        (verified, json!({"text":"complete", "complete":true})),
+    ] {
+        let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"interrupted"}},
+            "evidence":{"transcript":transcript}});
+        crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    for device in [&writer, &reader] {
+        let item = history::require_run(device, legacy)?;
+        assert_eq!(item.original.as_deref(), Some("partial"));
+        assert_eq!(item.text_retry, None);
+        let item = history::require_run(device, verified)?;
+        assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        assert!(!item.has_audio);
     }
     Ok(())
 }
@@ -476,7 +508,7 @@ fn reject_incomplete_attachment_set_without_leaving_an_orphan() -> Result<()> {
         kind: "feedback".into(),
         data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":id,"name":"a.txt"},{"id":missing,"name":"b.txt"}]},"files":{(id.to_string()):"YQ=="}}),
     };
-    assert!(!receive(&paths, &[], &[row], true)?);
+    assert!(!receive(&paths, &[], &[row], Page::Complete)?);
     assert_eq!(pending(&paths)?.0, 1);
     assert!(history::attachment(&paths, run, id).is_err());
     assert!(super::submitted(&paths, run)?.is_none());
@@ -611,14 +643,14 @@ fn interrupted_dictionary_pages_never_enable_partial_rules() -> Result<()> {
         seq,
         data: json!({"entry":{"term":term,"alias":"localkey","learned_from":null}}),
     };
-    receive(&paths, &[], &[entry("Alpha", 1)], false)?;
+    receive(&paths, &[], &[entry("Alpha", 1)], Page::Partial)?;
     let reopened = profile(&dir, owner);
     assert_eq!(
         Dictionary::load(&reopened.root)?.apply("localkey").0,
         "localkey"
     );
     assert!(pending(&reopened)?.1.is_empty());
-    receive(&reopened, &[], &[entry("Bravo", 2)], true)?;
+    receive(&reopened, &[], &[entry("Bravo", 2)], Page::Complete)?;
     assert_eq!(
         Dictionary::load(&reopened.root)?.apply("localkey").0,
         "localkey"
@@ -717,6 +749,78 @@ async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() 
     Ok(())
 }
 
+#[tokio::test]
+async fn damaged_choices_never_block_an_upload_or_force_a_different_paste() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let service = Service::default();
+    let good = local(&paths)?;
+    let broken = local(&paths)?;
+    let db = super::open(&paths)?;
+    history::set_version(&paths, good, Version::Raw)?;
+    history::set_version(&paths, broken, Version::Raw)?;
+    // Old builds could leave an invalid copy pending alongside its source.
+    db.execute(
+        "INSERT INTO writing SELECT 'choice',root,revision,json_object('run',run,'edits',256),1
+        FROM choices WHERE root=?1",
+        [broken.to_string()],
+    )?;
+    for mask in [256, -1] {
+        db.execute(
+            "UPDATE choices SET edits=?1 WHERE root=?2",
+            rusqlite::params![mask, broken.to_string()],
+        )?;
+        let item = history::require_run(&paths, broken)?;
+        assert!(history::preferred(&paths, &item).is_err());
+        let (_, batch) = pending(&paths)?;
+        assert_eq!(batch.iter().filter(|r| r.kind == "choice").count(), 1);
+        assert!(batch.iter().any(|r| r.kind == "choice" && r.id == good));
+    }
+    // More than a page of malformed IDs cannot starve a valid edit.
+    for i in 0..65 {
+        let id = Uuid::now_v7().to_string();
+        let invalid = String::from("not-an-id");
+        let row = match i % 3 {
+            0 => [format!("invalid-{i}"), id.clone(), id],
+            1 => [id.clone(), invalid, id],
+            _ => [id.clone(), id, invalid],
+        };
+        db.execute("INSERT INTO choices VALUES(?1,?2,1,?3)", row)?;
+    }
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM choices", [], |r| r.get::<_, i64>(0))?,
+        67
+    );
+    {
+        let store = service.0.lock().unwrap();
+        assert_eq!(store.rows.len(), 3);
+        assert!(
+            store
+                .rows
+                .iter()
+                .any(|r| r["kind"] == "choice" && r["id"] == good.to_string())
+        );
+    }
+    history::set_version(&paths, broken, Version::Polished)?;
+    let repaired = history::require_run(&paths, broken)?;
+    assert_eq!(history::preferred(&paths, &repaired)?.1, " 2+2=4 ");
+    let (_, edits) = pending(&paths)?;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].id, broken);
+    assert_eq!(edits[0].data["edits"], 1);
+    history::set_version(&paths, broken, Version::Raw)?;
+    receive(&paths, &edits, &[], Page::Complete)?;
+    let (_, latest) = pending(&paths)?;
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].data["edits"], 0);
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    Ok(())
+}
+
 #[test]
 fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -736,7 +840,7 @@ fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<(
         kind: "dictionary".into(),
         data: json!({"entry":{"term":"Bravo"}}),
     };
-    assert!(receive(&paths, &[], &[row], true)?);
+    assert!(receive(&paths, &[], &[row], Page::Complete)?);
     assert_eq!(super::Dictionary::sync_changes(&paths.root)?.len(), 1);
     assert_eq!(
         db.query_row("SELECT count(*) FROM writing WHERE dirty=2", [], |r| r
@@ -763,13 +867,13 @@ fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<
     let (_, batch) = pending(&paths)?;
     assert!(!batch.is_empty());
     db.execute_batch("CREATE TRIGGER fail_store BEFORE INSERT ON writing WHEN NEW.kind='feedback' BEGIN SELECT RAISE(ABORT,'blocked'); END;")?;
-    assert!(receive(&paths, &batch, &rows, true).is_err());
+    assert!(receive(&paths, &batch, &rows, Page::Complete).is_err());
     assert!(history::attachment(&paths, id, file).is_err());
     let (cursor, retry) = pending(&paths)?;
     assert_eq!(cursor, 0);
     assert_eq!(retry.len(), batch.len());
     db.execute_batch("DROP TRIGGER fail_store;")?;
-    assert!(receive(&paths, &retry, &rows, true)?);
+    assert!(receive(&paths, &retry, &rows, Page::Complete)?);
     assert_eq!(pending(&paths)?.0, 4);
     assert_eq!(fs::read(history::attachment(&paths, id, file)?)?, b"a");
     Ok(())
