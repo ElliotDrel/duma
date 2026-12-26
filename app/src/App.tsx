@@ -1,5 +1,4 @@
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status } from "./api";
@@ -117,9 +116,9 @@ export function App() {
     writes.current = pending;
   }
 
-  async function revealFolder(path: string) {
+  async function revealFolder(folder: "logs" | "data") {
     try {
-      await revealItemInDir(path);
+      await api.revealFolder(folder);
       setFolderError("");
     } catch (error) {
       setFolderError(`Couldn’t show folder. ${error}`);
@@ -280,7 +279,7 @@ export function App() {
             Keep the audio of every dictation
           </label>
           <label>
-            Never read text in these apps (one per line)
+            Never read text or save audio in these apps (one per line)
             <textarea rows={2} key={capture.excluded_apps.join("\n")} defaultValue={capture.excluded_apps.join("\n")}
               onBlur={(event) => {
                 const apps = event.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
@@ -292,8 +291,8 @@ export function App() {
         </section>
       </fieldset>
       <footer className="row">
-        <button onClick={() => void revealFolder(status.logs_dir)}>Show logs folder</button>
-        <button onClick={() => void revealFolder(status.data_dir)}>Show data folder</button>
+        <button onClick={() => void revealFolder("logs")}>Show logs folder</button>
+        <button onClick={() => void revealFolder("data")}>Show data folder</button>
         <small>Duma v{status.version}</small>
       </footer>
       {folderError && <small className="error" role="alert">{folderError}</small>}
@@ -360,7 +359,7 @@ function Account({ status, refresh }: { status: Status; refresh: () => Promise<v
   return (
     <div className="row">
       {email && <span>{email}</span>}
-      <button disabled={busy || (signed_in && pending)} onClick={changeAccount}>
+      <button disabled={signed_in ? pending : busy} onClick={changeAccount}>
         {signed_in ? "Sign out" : pending ? "Try again" : "Sign in with Google"}
       </button>
       {pending && <small role="status">{signed_in ? "Signing out…" : "Finish signing in in your browser."}</small>}

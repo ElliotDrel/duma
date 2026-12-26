@@ -6,7 +6,7 @@ Open-source voice typing for Mac and Windows. Hold a key, speak, release: polish
 
 Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. It saves recordings on this computer by default, including cancelled dictations. Turn off **Keep the audio of every dictation** under **Settings → Preferences** to stop. Duma’s backend receives the transcript or spell-check selection and calls OpenAI. Both send the app name. Dictation can also send the window title and text before the cursor when available. Duma omits both for excluded apps and known secure fields. The backend saves each request and result, and OpenAI stores the response. See [text storage](../supabase/README.md#text-storage).
 
-**Paste last** recovers the latest result. After a restart or on another computer this can include text saved before you cancelled or before a paste failed. Offline it uses the last result in memory. See the [architecture](architecture.md) for failure cases.
+**Paste last** recovers the latest result. Duma checks local History to block cancelled and interrupted dictations. Another computer can still receive a server result before it learns about a cancellation. Offline it uses the last result in memory. See the [architecture](architecture.md) for failure cases.
 
 ## Install
 
@@ -33,7 +33,7 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
-Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## History and recovery
 
@@ -43,13 +43,21 @@ Use **Show more** to expand a long entry. Click the clock for timing details whe
 
 Click a result to copy it. In **Side by side**, click either version to copy that version. The copy button copies the full final text unless you chose **Original** or removed AI polish. Failed entries can show captured input without copy controls.
 
-**Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** transcribes and cleans up a saved recording again. On a completed dictation, **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry. Both can link to the original recording if available. Only **Retry from audio** sends it for transcription. Copy the new result when ready. Duma never pastes a retry into the current window.
+With **Keep the audio of every dictation** enabled, Duma saves original recordings indefinitely on this computer, including failed and cancelled attempts when the microphone captured audio. An attempt that captured no samples has no recording. Turning it off stops future saves. Dictations started in excluded apps or known secure fields are not recorded to disk. Recordings never sync. Live transcription and **Retry from audio** send audio to the transcription service. At 24 kHz mono, an hour takes about 173 MB. Watch free disk space.
+
+After a crash, open **History** and filter by **Interrupted** to find partial recordings. **Cancelled** shows attempts you stopped. Play a recording, copy available text or explicitly retry. Recovery does not send audio or paste. Playback and audio retry require the original computer.
+
+**Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** transcribes and cleans up a saved recording again. When a usable transcript is available, **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry. Both can link to the original recording if available. Only **Retry from audio** sends it for transcription. Copy the new result when ready. Duma never pastes a retry into the current window.
 
 On a changed dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 
-History and recordings stay on the computer when you sign out, and anyone who signs in to Duma under the same computer account can see them ([#62](https://github.com/ElliotDrel/duma/issues/62)). For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
+Signing out stops pending actions and hides your History, recordings, saved feedback and attachments in Duma. Sign back in with the same account on this computer to recover them. Your microphone, shortcuts, recording preference and excluded apps stay with the device. Duma removes the local credential first. It also requests server logout when it has an access token. Closing Duma or losing the connection may leave that server session active. Anyone with access to your computer account can still read local files directly.
+
+Duma keeps older records without a verified owner separate. They stay on disk and do not appear in your account. Math solved while signed out also stays separate.
+
+For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
 
 If automatic insertion fails outside a password field, look for **Not pasted** in History. Duma blocks insertion into known password fields and omits the prepared text from that History entry. For a **Not pasted** result, click the text to copy it, or focus the right field and press **⌃⌘V** to retry the latest result. Duma never retries a paste on its own.
 

@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::Ports;
+use super::recording::{self, Capture, Chunks};
 use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
@@ -72,12 +73,15 @@ fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
 fn read_selection(
     desktop: &impl Ports,
     settings: &Settings,
+    session: &backend::Session,
     steps: &mut duma_platform::ClipboardTimings,
 ) -> (Focus, Instant, Option<&'static str>, Result<String>) {
     let focus = capture(desktop, settings);
     let focused = Instant::now();
     let private = settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
-    let (source, text) = if private {
+    let (source, text) = if session.account().revoked {
+        (None, Err(anyhow!(backend::SIGN_IN)))
+    } else if private {
         (
             None,
             Err(anyhow!(
@@ -141,6 +145,7 @@ pub(super) struct Job<P> {
     timings: BTreeMap<&'static str, u128>,
     stage: Stage,
     audio: Audio,
+    capture: Option<Capture>,
     evidence: serde_json::Map<String, Value>,
 }
 
@@ -155,6 +160,7 @@ impl<P: Ports> Job<P> {
             timings: BTreeMap::from([("job_started", at.elapsed().as_millis())]),
             stage: Stage::SignIn,
             audio: Audio::Skipped,
+            capture: None,
             evidence: serde_json::Map::new(),
         }
     }
@@ -176,6 +182,35 @@ impl<P: Ports> Job<P> {
         (self.snapshot.ui)(UiEvent::Working { label });
     }
 
+    fn finish_capture(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            self.mark("audio_save_started");
+            self.audio = match capture.finish() {
+                Ok(Some(path)) => Audio::Saved(path),
+                Ok(None) => Audio::Skipped,
+                Err(error) => {
+                    let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
+                    if recording::marker(&self.snapshot.paths, self.id).is_file()
+                        && let Ok(ms) = recording::repair(&path)
+                    {
+                        self.evidence.insert("partial_audio_ms".into(), json!(ms));
+                    }
+                    Audio::Failed(error.to_string())
+                }
+            };
+            self.mark("audio_save_done");
+        }
+    }
+
+    pub(super) fn stop_if_revoked(&mut self, action: Action) -> bool {
+        if self.current() {
+            return false;
+        }
+        self.finish_capture();
+        self.log(action, &Outcome::Cancelled);
+        true
+    }
+
     /// Delivers and logs the run, and returns what the UI should show once the engine is idle.
     pub(super) fn finish(
         mut self,
@@ -183,6 +218,9 @@ impl<P: Ports> Job<P> {
         result: Option<Result<Ready>>,
         last: &mut Last,
     ) -> UiEvent {
+        if self.stop_if_revoked(action) {
+            return UiEvent::Idle;
+        }
         self.mark("delivery_started");
         let result = match result {
             Some(Ok(Ready::Paste(mut text))) => {
@@ -240,6 +278,7 @@ impl<P: Ports> Job<P> {
                 error: error.to_string(),
             }
         });
+        self.finish_capture();
         self.log(action, &outcome);
         match (outcome, &self.audio) {
             (Outcome::Unchanged, _) if action == Action::SolveMath => {
@@ -285,7 +324,11 @@ impl<P: Ports> Job<P> {
             // An unchanged spell check has no output or delivery details.
             data["run"]["outcome"] = json!("unchanged");
         }
-        self.snapshot.log.event("run_completed", data);
+        let checkpoint = matches!(self.audio, Audio::Saved(_) | Audio::Failed(_))
+            .then(|| recording::marker(&self.snapshot.paths, self.id));
+        self.snapshot
+            .log
+            .event_with_checkpoint("run_completed", data, checkpoint);
     }
 
     async fn previous(
@@ -324,25 +367,30 @@ impl<P: Ports> Job<P> {
             Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
                 let mut text = run.text;
                 // The server saves polish before local math and cursor spacing.
-                let local = history::recent(&self.snapshot.paths)
-                    .ok()
-                    .and_then(|items| {
-                        items
-                            .into_iter()
-                            .find(|i| i.id == run.id && !i.text.is_empty())
-                    });
-                if let Some(item) = &local {
-                    text.clone_from(&item.text);
-                }
-                if let Some(mut transcript) = run.transcript {
-                    if let Some(item) = local {
-                        transcript = item.original.unwrap_or(transcript);
+                // The just-cancelled run may still be queued on the log writer.
+                self.snapshot.log.flush().recv()?;
+                let local = history::find(&self.snapshot.paths, run.id)?;
+                let ineligible = local.as_ref().is_some_and(|item| {
+                    matches!(
+                        item.outcome.as_str(),
+                        "cancelled" | "interrupted" | "retried"
+                    )
+                });
+                // An abandoned or unselected server result cannot displace the previous paste.
+                if !ineligible {
+                    if let Some(item) = local.as_ref().filter(|item| !item.text.is_empty()) {
+                        text.clone_from(&item.text);
                     }
-                    last.dictation = Some((run.id, transcript));
-                }
-                if !raw {
-                    last.started = Some(run.id);
-                    last.result = Some((run.id, text));
+                    if let Some(mut transcript) = run.transcript {
+                        if let Some(item) = local {
+                            transcript = item.original.unwrap_or(transcript);
+                        }
+                        last.dictation = Some((run.id, transcript));
+                    }
+                    if !raw {
+                        last.started = Some(run.id);
+                        last.result = Some((run.id, text));
+                    }
                 }
             }
             Err(error) if raw || last.result.is_none() => bail!(error.message(empty)),
@@ -365,8 +413,13 @@ impl<P: Ports> Job<P> {
         Ok(text.clone())
     }
 
+    fn current(&self) -> bool {
+        let account = self.snapshot.session.account();
+        !account.revoked && self.snapshot.owner == account.owner
+    }
+
     fn require_sign_in(&self) -> Result<()> {
-        if !self.snapshot.session.account().signed_in {
+        if self.snapshot.owner.is_none() || !self.current() {
             (self.snapshot.ui)(UiEvent::ShowSettings);
             bail!(backend::SIGN_IN);
         }
@@ -409,9 +462,10 @@ impl<P: Ports> Job<P> {
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
+        let session = std::sync::Arc::clone(&self.snapshot.session);
         let ((focus, focused, from, source), steps) = tokio::task::spawn_blocking(move || {
             let mut steps = duma_platform::ClipboardTimings::new();
-            let selection = read_selection(&desktop, &settings, &mut steps);
+            let selection = read_selection(&desktop, &settings, &session, &mut steps);
             (selection, steps)
         })
         .await?;
@@ -485,9 +539,33 @@ impl<P: Ports> Job<P> {
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
-        let focus =
-            tokio::task::spawn_blocking(move || (capture(&desktop, &settings), Instant::now()));
+        // Buffer audio off the microphone thread until key-down focus confirms
+        // that saving is permitted, independently of the slower field read.
+        let (allow, permission) = std::sync::mpsc::channel();
+        let focus = tokio::task::spawn_blocking(move || {
+            let mut focus = desktop.focus();
+            let permitted = !redact_if_excluded(&mut focus, &settings) && !focus.info.is_secure;
+            let _ = allow.send(permitted);
+            if permitted {
+                desktop.read(&mut focus);
+            }
+            (focus, Instant::now())
+        });
         let (tx, rx) = mpsc::unbounded_channel();
+        let mut chunks = Chunks::live(tx);
+        if self.snapshot.settings.capture.save_audio {
+            match Capture::start(
+                self.snapshot.paths.clone(),
+                self.id,
+                self.started_at.clone(),
+                std::sync::Arc::clone(&self.snapshot.ui),
+                permission,
+                &mut chunks,
+            ) {
+                Ok(capture) => self.capture = Some(capture),
+                Err(error) => self.audio = Audio::Failed(error.to_string()),
+            }
+        }
         self.evidence.insert(
             "configured_microphone".into(),
             json!(self.snapshot.settings.microphone.is_some()),
@@ -495,7 +573,7 @@ impl<P: Ports> Job<P> {
         self.mark("mic_opening");
         let stop = self
             .ports
-            .record(self.snapshot.settings.microphone.take(), tx)
+            .record(self.snapshot.settings.microphone.take(), chunks)
             .inspect_err(|_| self.mark("mic_open_failed"))
             .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
@@ -510,15 +588,6 @@ impl<P: Ports> Job<P> {
         let (samples, stats) = stop().inspect_err(|_| self.mark("mic_stop_failed"))?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
-        if self.snapshot.settings.capture.save_audio && !samples.is_empty() {
-            self.mark("audio_save_started");
-            let path = self.snapshot.paths.audio().join(format!("{}.wav", self.id));
-            self.audio = match wav_bytes(&samples).and_then(|wav| Ok(std::fs::write(&path, wav)?)) {
-                Ok(()) => Audio::Saved(path),
-                Err(error) => Audio::Failed(error.to_string()),
-            };
-            self.mark("audio_save_done");
-        }
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;
         ensure!(at >= ready, "shortcut released before microphone ready");
         ensure!(!samples.is_empty(), "no input received");
@@ -558,7 +627,11 @@ impl<P: Ports> Job<P> {
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
             let socket_started = at.elapsed().as_millis();
-            let mut record = speech.live(&secret, rx, source).await;
+            let mut record = tokio::select! {
+                biased;
+                () = session.revoked() => return Err(backend::Error::SignedOut),
+                record = speech.live(&secret, rx, source) => record,
+            };
             if let Some(error) = &mut record.error {
                 // A server message or socket close reason can echo the bearer credential.
                 if let Some(start) = error.to_ascii_lowercase().find("authorization:") {
@@ -585,6 +658,9 @@ impl<P: Ports> Job<P> {
             .map_err(|_| anyhow!(failure))?
             .map_err(|error| anyhow!(error.message(failure)))?;
         self.timings.insert("socket_started", socket_started);
+        if let Some(capture) = &self.capture {
+            capture.transcript(&record.text);
+        }
         self.evidence.insert("transcript".into(), json!(record));
         ensure!(record.error.is_none(), failure);
         let spoken = record.text.trim();
@@ -666,9 +742,15 @@ impl<P: Ports> Job<P> {
 
     /// A retry has no live destination. Never capture the current field or paste.
     pub(super) async fn retry(mut self, id: Uuid, mode: super::RetryMode) -> Result<Uuid> {
-        ensure!(self.snapshot.session.account().signed_in, backend::SIGN_IN);
+        ensure!(
+            self.snapshot.owner.is_some() && self.current(),
+            backend::SIGN_IN
+        );
         let paths = self.snapshot.paths.clone();
+        // A retry can follow Done before the worker has persisted the source row.
+        let flushed = self.snapshot.log.flush();
         let (item, samples) = tokio::task::spawn_blocking(move || {
+            flushed.recv()?;
             if mode == super::RetryMode::Polish {
                 // A failed transcription can carry partial text. Never treat it as final.
                 let item = history::find(&paths, id)?
@@ -739,6 +821,7 @@ impl<P: Ports> Job<P> {
             },
             other => other,
         };
+        ensure!(self.current(), backend::SIGN_IN);
         self.log(Action::Dictate, &outcome);
         Ok(self.id)
     }
@@ -855,6 +938,8 @@ impl<P: Ports> Job<P> {
             !target.info.is_secure,
             "Duma won’t paste into a password field."
         );
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
             self.mark("clipboard_recovery_started");
             let recovered = self.ports.clipboard(text);
@@ -902,21 +987,11 @@ impl<P: Ports> Job<P> {
     }
 }
 
-fn wav_spec() -> hound::WavSpec {
+pub(super) fn wav_spec() -> hound::WavSpec {
     hound::WavSpec {
         channels: 1,
         sample_rate: transcribe::SAMPLE_RATE,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     }
-}
-
-fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(&mut cursor, wav_spec())?;
-    for sample in transcribe::pcm16(samples) {
-        writer.write_sample(sample)?;
-    }
-    writer.finalize()?;
-    Ok(cursor.into_inner())
 }

@@ -16,13 +16,14 @@ use crate::paths::Channel;
 pub const SCHEMA_VERSION: u32 = 4;
 
 enum WriteRequest {
-    Line(Value),
+    Line(PathBuf, Value, Option<PathBuf>),
     Flush(Sender<()>),
 }
 
 #[derive(Clone, Debug)]
 pub struct EventLog {
     tx: Sender<WriteRequest>,
+    dir: PathBuf,
 }
 
 pub fn now_rfc3339() -> String {
@@ -70,24 +71,40 @@ impl EventLog {
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
-                        WriteRequest::Line(line) => {
+                        WriteRequest::Line(dir, line, pending) => {
                             let date = line["ts"]
                                 .as_str()
                                 .and_then(|t| t.get(..10))
                                 .unwrap_or("unknown");
                             let path = dir.join(format!("duma-{date}.jsonl"));
-                            let written = append(&path, &line);
+                            let written = append(&path, &line).and_then(|file| {
+                                if pending.is_some() {
+                                    file.sync_data()?;
+                                }
+                                Ok(())
+                            });
                             if let Err(error) = written {
                                 // Not log::error!: the logger writes through this thread.
                                 eprintln!("writing {}: {error}", path.display());
+                            } else if let Some(marker) = pending {
+                                // Only retire the checkpoint after the terminal event is visible.
+                                let _ = std::fs::remove_file(marker);
                             }
                         }
                     }
                 }
             })?;
-        let log = Self { tx };
+        let log = Self { tx, dir };
         log.event("log_opened", json!({ "channel_name": channel }));
         Ok(log)
+    }
+
+    #[must_use]
+    pub(crate) fn scoped(&self, dir: PathBuf) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            dir,
+        }
     }
 
     /// The worker acknowledges after all earlier write attempts, including failed ones.
@@ -99,6 +116,18 @@ impl EventLog {
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
     pub fn event(&self, event: &str, data: Value) {
+        self.event_with_checkpoint(event, data, None);
+    }
+
+    pub(crate) fn event_with_checkpoint(&self, event: &str, data: Value, pending: Option<PathBuf>) {
+        let _ = self.tx.send(WriteRequest::Line(
+            self.dir.clone(),
+            Self::line(event, data),
+            pending,
+        ));
+    }
+
+    pub(crate) fn line(event: &str, data: Value) -> Value {
         let mut line = Map::new();
         line.insert("ts".into(), json!(now_rfc3339()));
         line.insert("event".into(), json!(event));
@@ -111,7 +140,7 @@ impl EventLog {
         } else if !data.is_null() {
             line.insert("data".into(), data);
         }
-        let _ = self.tx.send(WriteRequest::Line(Value::Object(line)));
+        Value::Object(line)
     }
 }
 
@@ -138,6 +167,33 @@ impl log::Log for EventLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_event_after_a_torn_record_survives_marker_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().to_owned(), Channel::Dev).unwrap();
+        log.flush().recv().unwrap();
+        let line = EventLog::line("run_completed", json!({"run_id":"synthetic"}));
+        let date = &line["ts"].as_str().unwrap()[..10];
+        let path = dir.path().join(format!("duma-{date}.jsonl"));
+        std::fs::write(&path, b"{\"partial\":").unwrap();
+        let marker = dir.path().join("checkpoint");
+        std::fs::write(&marker, b"pending").unwrap();
+        log.tx
+            .send(WriteRequest::Line(
+                dir.path().to_owned(),
+                line.clone(),
+                Some(marker.clone()),
+            ))
+            .unwrap();
+        log.flush().recv().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text.lines().last().unwrap()).unwrap(),
+            line
+        );
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn writes_one_line_per_event() {

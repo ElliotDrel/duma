@@ -206,7 +206,7 @@ impl Pending {
 }
 
 #[test]
-fn cancel_drops_the_response_and_leaves_no_result() {
+fn cancel_keeps_the_recording_without_a_result_or_paste() {
     let rig = editor();
     let pending = hold(&rig, "hello world");
     cancel(&rig);
@@ -214,7 +214,11 @@ fn cancel_drops_the_response_and_leaves_no_result() {
         pending.answer.send("Late answer".into()).is_err(),
         "cancelled polish still listening"
     );
-    assert_eq!(history_of(&rig).len(), 0, "cancelled History entries");
+    let history = history_of(&rig);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, "cancelled");
+    assert!(history[0].has_audio);
+    assert_eq!(history[0].text, "");
     check_editor(&rig, "Notes:\n", 0, CLIPBOARD);
 }
 
