@@ -58,7 +58,7 @@ function Overlay() {
       if (editing && !document.activeElement?.matches("textarea"))
         document.querySelector("textarea")?.focus();
     });
-  }, [editing, rows, visibleResults, notice]);
+  }, [editing, rows, visibleResults, notice, stack.open]);
 
   useEffect(() => {
     // Standalone messages already have a native timeout. During review the

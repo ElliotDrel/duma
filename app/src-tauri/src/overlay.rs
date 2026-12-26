@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use duma_core::engine::UiEvent;
 use duma_core::paths::Channel;
+#[cfg(target_os = "macos")]
+use duma_core::platform::FeedbackEvent;
 use tauri::{AppHandle, Manager, WebviewUrl};
 
 const LABEL: &str = "overlay";
@@ -129,6 +131,15 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
         )
         .build()?;
     panel.hide();
+    // Tao forwards windowDidBecomeKey and windowDidResignKey as focus
+    // events. Keep its delegate so window close and focus still work.
+    if let Some(window) = app.get_webview_window(LABEL) {
+        window.on_window_event(|event| {
+            if let tauri::WindowEvent::Focused(key) = event {
+                FeedbackEvent::Focused(*key).notify();
+            }
+        });
+    }
     Ok(())
 }
 
@@ -150,6 +161,9 @@ pub(super) fn feedback_editor(
     if window.label() == LABEL {
         let _ = engine.scoped(epoch).with_profile(|_| {
             if editing {
+                // Switching notes can reuse a panel that already has the key.
+                #[cfg(target_os = "macos")]
+                FeedbackEvent::Opened.notify();
                 show_editor(window.app_handle());
             } else if rows > 0 {
                 // At most two rated results and a live status. Keep the native
@@ -285,13 +299,17 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
             use tauri_nspanel::ManagerExt;
             if let Ok(panel) = handle.get_webview_panel(LABEL) {
                 if interactive == Some(EDITOR) {
+                    // Fence pending deliveries before AppKit changes the target,
+                    // then reconcile a failed activation or a successful resign.
+                    FeedbackEvent::Focused(true).notify();
                     panel.make_key_and_order_front();
                 } else {
-                    if window.is_focused().unwrap_or(false) {
+                    if panel.as_panel().isKeyWindow() {
                         panel.resign_key_window();
                     }
                     panel.show();
                 }
+                FeedbackEvent::Focused(panel.as_panel().isKeyWindow()).notify();
                 return;
             }
         }
@@ -317,6 +335,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
                 use tauri_nspanel::ManagerExt;
                 if let Ok(panel) = inner.get_webview_panel(LABEL) {
                     panel.hide();
+                    FeedbackEvent::Focused(false).notify();
                     return;
                 }
             }
