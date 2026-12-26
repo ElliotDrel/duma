@@ -629,11 +629,43 @@ impl Session {
         paths: &crate::paths::Paths,
     ) -> Result<Option<SavedRun>, Error> {
         let owner = self.account().owner.ok_or(Error::SignedOut)?;
-        let body = json!({"scope":crate::paths::Channel::current(),"dictation": latest==Latest::Dictation});
+        let root = paths.clone();
+        let local_timeout =
+            tokio::task::spawn_blocking(move || crate::history::local_model_failure(&root, latest))
+                .await
+                .map_err(|_| Error::Other)?
+                .map_err(|_| Error::Other)?;
+        let body = json!({"scope":crate::paths::Channel::current(),"dictation": latest==Latest::Dictation,"local_timeout":local_timeout});
         let rows = self
             .request(backend, "/rest/v1/rpc/latest_writing", Some(body), || {})
             .await?;
-        if let Some(records) = rows[0]["records"].as_array() {
+        let Some(output) = rows[0]["output"].as_str() else {
+            return Ok(None);
+        };
+        let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
+            .map_err(|_| Error::Other)?;
+        let exact = rows[0]["exact"] == true;
+        let records = rows[0]["records"].as_array().ok_or(Error::Other)?;
+        let Some(source) = records
+            .iter()
+            .find(|r| r["kind"] == "run" && r["id"] == rows[0]["id"])
+            .map(|r| &r["data"])
+        else {
+            return Ok(None);
+        };
+        let outcome = &source["run"]["outcome"];
+        if source["event"] != "run_completed"
+            || source["run_id"] != rows[0]["id"]
+            || source["evidence"]["target"]["secure"] == true
+            || source["evidence"]["target_at_paste"]["secure"] == true
+            || !source["evidence"]["source_run_id"].is_null()
+        {
+            return Ok(None);
+        }
+        if exact {
+            if outcome["status"] != "completed" || outcome["output_text"] != output {
+                return Ok(None);
+            }
             let active = Arc::clone(self);
             let records = records.clone();
             let paths = paths.clone();
@@ -644,13 +676,12 @@ impl Session {
             .await
             .map_err(|_| Error::Other)?
             .map_err(|_| Error::Other)?;
-        }
-        let Some(output) = rows[0]["output"].as_str() else {
+        } else if local_timeout != Some(id)
+            || outcome["status"] != "failed"
+            || !matches!(outcome["stage"].as_str(), Some("polish" | "spell_check"))
+        {
             return Ok(None);
-        };
-        let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
-            .map_err(|_| Error::Other)?;
-        let exact = rows[0]["exact"] == true;
+        }
         let mut text = if exact {
             output.to_owned()
         } else {

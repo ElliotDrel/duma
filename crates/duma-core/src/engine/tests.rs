@@ -56,6 +56,7 @@ struct World {
     secret_ttl: Option<i64>,
     newest: Option<Result<(Uuid, String), Error>>,
     newest_dictation: Option<Uuid>,
+    missing_terminal: bool,
     reads: usize,
     observed: usize,
     clipboard: String,
@@ -111,6 +112,39 @@ impl Fake {
     }
 }
 
+fn terminal_response(body: &Value, id: Uuid, input: &str, output: &str) -> Value {
+    let exact = body["local_timeout"] != json!(id);
+    let outcome = if exact {
+        json!({"status":"completed","output_text":output,"delivery":{"paste_outcome":"Confirmed"}})
+    } else {
+        json!({"status":"failed","stage":"polish"})
+    };
+    json!([{"id":id,"mode":"dictate","input":input,"output":output,"exact":exact,"records":[{"kind":"run","id":id,"revision":id,"data":{"run_id":id,"event":"run_completed","started_at":"2026-12-25T00:00:00Z","run":{"action":"dictate","outcome":outcome},"evidence":{"transcript":{"text":input}}}}]}])
+}
+
+fn latest_response(w: &mut World, body: &Value) -> Result<Value, Error> {
+    if w.missing_terminal {
+        return Ok(
+            json!([{"id":Uuid::now_v7(),"mode":"dictate","input":"unconfirmed","output":"unconfirmed","exact":true}]),
+        );
+    }
+    if body["dictation"] == true {
+        if let Some(app) = w.switch_to.take() {
+            w.app = app;
+        }
+        return Ok(w.newest_dictation.map_or_else(
+            || json!([]),
+            |id| terminal_response(body, id, "hello world", "Hello, world!"),
+        ));
+    }
+    match w.newest.clone() {
+        Some(result) => {
+            let (id, output) = result?;
+            Ok(terminal_response(body, id, "hello", &output))
+        }
+        None => Ok(json!([])),
+    }
+}
 impl Backend for Fake {
     fn sync_enabled(&self) -> bool {
         self.world().held_sync.is_some()
@@ -206,23 +240,7 @@ impl Backend for Fake {
                 }
                 Ok(response)
             }
-            "/rest/v1/rpc/latest_writing"
-                if body.as_ref().is_some_and(|data| data["dictation"] == true) =>
-            {
-                if let Some(app) = w.switch_to.take() {
-                    w.app = app;
-                }
-                Ok(w.newest_dictation.map_or_else(|| json!([]), |id| {
-                    json!([{"id":id, "mode":"dictate", "input":"hello world", "output":"Hello, world!"}])
-                }))
-            }
-            "/rest/v1/rpc/latest_writing" => match w.newest.clone() {
-                Some(result) => {
-                    let (id, output) = result?;
-                    Ok(json!([{"id":id, "mode":"dictate", "input":"hello", "output":output}]))
-                }
-                None => Ok(json!([])),
-            },
+            "/rest/v1/rpc/latest_writing" => latest_response(&mut w, body.as_ref().unwrap()),
             "/auth/v1/logout?scope=local" => Ok(Value::Null),
             path if path
                 .starts_with("/rest/v1/runs?select=id,input&mode=eq.spellcheck&id=in.(") =>
@@ -1505,11 +1523,18 @@ fn paste_last_uses_cloud_after_restart() {
     rig.assert_pasted(&rig.finish(), "previous session");
 }
 
+fn timed_out_dictation(rig: &Rig) -> Uuid {
+    let id = Uuid::now_v7();
+    let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-12-25T00:00:00Z","run":{"action":"dictate","outcome":{"status":"failed","stage":"polish"}},"evidence":{"transcript":{"text":"hello"}}});
+    crate::log::append(&rig.profile().join("logs/duma-2026-12-25.jsonl"), &data).unwrap();
+    id
+}
+
 #[test]
 fn paste_last_rechecks_dictation_after_restart() {
     let rig = Rig::new();
     rig.fake.world().newest = Some(Ok((
-        Uuid::now_v7(),
+        timed_out_dictation(&rig),
         "an unrelated answer invented by the model".into(),
     )));
     rig.press(Action::PasteLast);
@@ -1519,7 +1544,7 @@ fn paste_last_rechecks_dictation_after_restart() {
 #[test]
 fn paste_last_strips_cloud_wrapper() {
     let rig = Rig::new();
-    rig.fake.world().newest = Some(Ok((Uuid::now_v7(), "<text>clean</text>".into())));
+    rig.fake.world().newest = Some(Ok((timed_out_dictation(&rig), "<text>clean</text>".into())));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "clean");
 }
@@ -3662,3 +3687,17 @@ fn stalled_sync_does_not_gate_release_or_selection_replacement() {
 }
 
 mod dictionary;
+
+#[test]
+fn missing_terminal_response_never_replaces_a_safe_result() {
+    let rig = Rig::new();
+    rig.fake.world().missing_terminal = true;
+    for action in [Action::PasteLast, Action::PasteRaw] {
+        rig.press(action);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    }
+    assert!(rig.fake.world().pastes.is_empty());
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+}

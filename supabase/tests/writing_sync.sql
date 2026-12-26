@@ -41,8 +41,9 @@ begin
         'data',jsonb_build_object('run',jsonb_build_object('action','dictate',
             'outcome',jsonb_build_object('status','failed','stage',case when i=5 then 'delivery' else 'polish' end)),
             'evidence',jsonb_build_object('target',jsonb_build_object('secure',i=4),'transcript',jsonb_build_object('text','original'))))),0);
-    assert public.latest_writing('dev',false)#>>'{0,id}'='00000000-0000-7000-8000-000000000003';
-    assert public.latest_writing('dev',false)#>>'{0,output}'='late';
+    assert public.latest_writing('dev',false)#>>'{0,id}'=target::text;
+    assert public.latest_writing('dev',false,'00000000-0000-7000-8000-000000000003')#>>'{0,id}'='00000000-0000-7000-8000-000000000003';
+    assert public.latest_writing('dev',false,'00000000-0000-7000-8000-000000000003')#>>'{0,output}'='late';
   end loop;
   perform set_config('request.jwt.claim.sub',b::text,true);
   assert public.sync_writing(b,'dev','[]',0)->'rows'='[]'::jsonb;

@@ -1,10 +1,10 @@
 -- Only a terminal client record may make a server result eligible.
-create function public.latest_writing(scope text, dictation boolean)
+create function public.latest_writing(scope text, dictation boolean, local_timeout uuid default null)
 returns jsonb language sql stable security definer set search_path = '' as $$
 with candidate as (
     select w.id,w.data,w.revision,w.kind,w.data#>>'{run,action}' as mode,
         w.data#>>'{evidence,transcript,text}' as input,
-        coalesce(w.data#>>'{run,outcome,output_text}',w.data#>>'{evidence,prepared_text}') as exact,
+        w.data#>>'{run,outcome,output_text}' as exact,
         r.output as model
     from public.writing_state w
     left join public.runs r on r.id=w.id and r.user_id=auth.uid()
@@ -14,9 +14,8 @@ with candidate as (
       and (not dictation or (w.data#>>'{run,action}'='dictate'
           and w.data#>>'{evidence,transcript,text}' is not null))
       and (w.data#>>'{run,outcome,status}'='completed' or (
-         w.data#>>'{run,outcome,status}'='failed' and (
-            (w.data#>>'{run,outcome,stage}'='delivery' and w.data#>>'{evidence,prepared_text}' is not null)
-            or (w.data#>>'{run,outcome,stage}' in ('polish','spell_check') and r.output is not null))))
+         w.id=local_timeout and w.data#>>'{run,outcome,status}'='failed'
+         and w.data#>>'{run,outcome,stage}' in ('polish','spell_check') and r.output is not null))
     order by w.id desc limit 1
 )
 select coalesce(jsonb_agg(jsonb_build_object('id',c.id,'input',c.input,'mode',c.mode,
@@ -29,6 +28,6 @@ select coalesce(jsonb_agg(jsonb_build_object('id',c.id,'input',c.input,'mode',c.
 from candidate c left join public.writing_state pref
     on pref.owner=auth.uid() and pref.channel=scope and pref.kind='choice' and pref.id=c.id
 $$;
-revoke all on function public.latest_writing(text,boolean) from public,anon;
-grant execute on function public.latest_writing(text,boolean) to authenticated;
+revoke all on function public.latest_writing(text,boolean,uuid) from public,anon;
+grant execute on function public.latest_writing(text,boolean,uuid) to authenticated;
 

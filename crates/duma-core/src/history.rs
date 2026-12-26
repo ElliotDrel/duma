@@ -117,6 +117,7 @@ pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result
 
 #[derive(Debug, PartialEq, Eq)]
 enum PasteSource {
+    Synced,
     Local,
     ServerAfterTimeout,
 }
@@ -359,7 +360,7 @@ pub(crate) fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
 }
 
 pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
-    Ok(find(paths, id)?.filter(|item| item.paste_source == PasteSource::Local))
+    Ok(find(paths, id)?.filter(|item| item.paste_source != PasteSource::ServerAfterTimeout))
 }
 
 /// Only a previously eligible, in-memory result can survive a log read failure.
@@ -387,9 +388,21 @@ pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
     })
 }
 
+/// A late provider answer needs evidence from this device, not a replicated failure.
+pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<Option<Uuid>> {
+    Ok(read(paths, 1, None, |item| {
+        item.paste_source != PasteSource::Synced
+            && (latest != Latest::Dictation || item.action == "dictate")
+    })?
+    .pop()
+    .filter(|item| item.paste_source == PasteSource::ServerAfterTimeout)
+    .map(|i| i.id))
+}
+
 pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
     Ok(read(paths, 1, None, |item| {
         item.eligible()
+            && !(item.paste_source == PasteSource::Synced && item.outcome == "not_pasted")
             && (latest != Latest::Dictation
                 || (item.action == "dictate" && item.original.is_some()))
     })?
@@ -440,8 +453,10 @@ fn read(
     }
     let mut remote = 0;
     sync::remote(paths, wanted, |line| {
-        if let Some(mut item) = history_item(paths, line)
-            && wanted.is_none_or(|id| id == item.id)
+        if let Some(mut item) = history_item(paths, line).map(|mut i| {
+            i.paste_source = PasteSource::Synced;
+            i
+        }) && wanted.is_none_or(|id| id == item.id)
             && !history.iter().any(|local| local.id == item.id)
             && include(&item)
         {

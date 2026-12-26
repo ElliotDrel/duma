@@ -325,3 +325,39 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let p = profile(&dir, owner);
+    let mut rows = vec![];
+    for (status, stage) in [
+        ("failed", "polish"),
+        ("failed", "delivery"),
+        ("cancelled", "polish"),
+        ("interrupted", "delivery"),
+    ] {
+        let id = Uuid::now_v7();
+        let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-12-25T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":status,"stage":stage}},
+            "evidence":{"prepared_text":"cannot paste","transcript":{"text":"spoken"}}});
+        rows.push(super::Row {
+            kind: "run".into(),
+            id,
+            revision: id,
+            data,
+            seq: 0,
+        });
+        receive(&p, &[], &rows)?;
+        let reopened = profile(&dir, owner);
+        for latest in [
+            crate::backend::Latest::Dictation,
+            crate::backend::Latest::Result,
+        ] {
+            assert!(history::local_model_failure(&reopened, latest)?.is_none());
+            assert!(history::latest(&reopened, latest)?.is_none());
+        }
+    }
+    Ok(())
+}
