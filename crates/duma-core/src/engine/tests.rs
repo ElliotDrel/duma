@@ -2497,6 +2497,22 @@ fn solve_selection_is_local_and_keeps_misspellings() {
 }
 
 #[test]
+fn a_multiline_answer_is_not_another_equation_or_an_undo_target() {
+    let rig = Rig::new();
+    let source = "2+2=\n5 and 3+4=";
+    rig.fake.world().selection = source.into();
+    rig.press(Action::SolveMath);
+    rig.assert_pasted(&rig.finish(), "2+2=\n5 and 3+4=7");
+    let items = history_of(&rig);
+    assert_eq!(items[0].original.as_deref(), Some(source));
+    assert_eq!(items[0].math_ranges, [(15, 16)]);
+    assert_eq!(
+        rig.runs()[0]["evidence"]["math_undo"],
+        json!([[[15, 16, ""]]])
+    );
+}
+
+#[test]
 fn math_guard_precedes_both_switches_and_only_local_answers_get_undo_edits() {
     for (voice, spell) in [(false, false), (false, true), (true, false), (true, true)] {
         let rig = Rig::new();

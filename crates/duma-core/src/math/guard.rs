@@ -8,11 +8,14 @@ pub(super) fn supplied_answer(after: &str) -> bool {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    // A number on the next line may itself be the answer. Independent
-    // equations separated by newlines still solve one at a time.
-    (tail.starts_with(char::is_numeric)
-        && !tail.lines().next().is_some_and(|line| line.contains('=')))
-        || tail.starts_with(['$', '€', '£'])
+    // Only the expression starting at the number can establish a separate
+    // equation. A later equals sign in “5 and 3+4=” belongs to another span.
+    if tail.starts_with(char::is_numeric) {
+        return !SPAN
+            .find(tail)
+            .is_some_and(|span| span.start() == 0 && span.as_str().contains('='));
+    }
+    tail.starts_with(['$', '€', '£'])
         || (first == "a"
             && tail.split_whitespace().nth(1).is_some_and(|scale| {
                 matches!(
