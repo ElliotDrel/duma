@@ -440,6 +440,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
             void done();
           }
         }} />
+      {!!rating.attachments?.length && <small>Only PNG, TXT and MD files can sync (8 MiB total). Other files stay on this device.</small>}
       {!!rating.attachments?.length && <div className="feedback-files">
         {rating.attachments.map(file => <button key={file.id} title={file.name}
           onClick={() => void api.openAttachment(id, file.id).catch(() => setFileError("Couldn’t open " + file.name))}>

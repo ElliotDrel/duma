@@ -39,13 +39,34 @@ pub fn require_run(paths: &Paths, id: Uuid) -> io::Result<HistoryItem> {
 }
 
 pub fn attachment(paths: &Paths, run: Uuid, id: Uuid) -> io::Result<PathBuf> {
-    let file = fs::read_dir(attachment_dir(paths, run, id))?
+    let dir = attachment_dir(paths, run, id);
+    let mut entries = attachment_files(&dir)?;
+    let file = entries
         .next()
         .ok_or_else(|| io::Error::other("Missing file"))??;
-    if !file.file_type()?.is_file() {
-        return Err(io::Error::other("Invalid file"));
+    if !file.file_type()?.is_file() || entries.next().is_some() {
+        return Err(io::Error::other("Invalid attachment"));
     }
     Ok(file.path())
+}
+
+fn attachment_files(
+    dir: &std::path::Path,
+) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    // Finder and Explorer can add thumbnails after a file has been saved.
+    Ok(fs::read_dir(dir)?.filter(|entry| {
+        !entry
+            .as_ref()
+            .is_ok_and(|e| e.file_name() == ".DS_Store" || e.file_name() == "Thumbs.db")
+    }))
+}
+
+fn named_attachment(paths: &Paths, run: Uuid, file: &Attachment) -> io::Result<PathBuf> {
+    let path = attachment(paths, run, file.id)?;
+    if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
+        return Err(io::Error::other("Invalid attachment"));
+    }
+    Ok(path)
 }
 
 /// Isolate files by run and attachment. The original name is never a path.
@@ -98,10 +119,7 @@ fn feedback_path(paths: &Paths, id: Uuid) -> PathBuf {
 pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
     require_run(paths, id)?;
     for file in &feedback.attachments {
-        let path = attachment(paths, id, file.id)?;
-        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
-            return Err(io::Error::other("Invalid attachment"));
-        }
+        named_attachment(paths, id, file)?;
     }
     let path = feedback_path(paths, id);
     let dir = paths.root.join("feedback");
@@ -515,12 +533,45 @@ pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<O
 }
 
 pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
-    Ok(read(paths, 1, None, |item| {
-        item.eligible()
-            && (latest != Latest::Dictation
-                || (item.action == "dictate" && item.original.is_some()))
-    })?
-    .pop())
+    Ok(read(paths, 1, None, |item| paste_candidate(item, latest))?.pop())
+}
+
+fn paste_candidate(item: &HistoryItem, latest: Latest) -> bool {
+    item.eligible()
+        && (latest != Latest::Dictation || (item.action == "dictate" && item.original.is_some()))
+        && (item.paste_source != PasteSource::Synced
+            || item.source_run_id.is_none()
+                && (item.action != "dictate"
+                    || item.original.as_ref().is_some_and(|s| !s.trim().is_empty())))
+}
+
+/// Sync can commit while a warm shortcut is waiting for the server. Only look
+/// above local work, stopping as soon as the descending replica reaches it.
+pub(crate) fn synced_paste(
+    paths: &Paths,
+    latest: Latest,
+    current: Uuid,
+    started: Uuid,
+) -> io::Result<Option<HistoryItem>> {
+    let mut found = None;
+    sync::remote(paths, None, |line| {
+        let Some(item) = history_item(paths, line, Origin::Synced) else {
+            return true;
+        };
+        if item.id <= started || item.id < current {
+            return false;
+        }
+        if paste_candidate(&item, latest) && !crate::engine::unresolved(paths, item.id) {
+            found = Some(item);
+            return false;
+        }
+        true
+    })
+    .map_err(io::Error::other)?;
+    if let Some(item) = &mut found {
+        item.select(&versions::choices(paths)?);
+    }
+    Ok(found)
 }
 
 fn read_local(
@@ -706,10 +757,7 @@ pub fn submit_feedback(
         feedback
     };
     for file in &submitted.attachments {
-        let path = attachment(paths, id, file.id)?;
-        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
-            return Err(io::Error::other("Invalid attachment"));
-        }
+        named_attachment(paths, id, file)?;
     }
     let draft = if !matches!(purpose, Submission::Rating) {
         None
