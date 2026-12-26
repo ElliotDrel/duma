@@ -522,28 +522,19 @@ pub(crate) fn join_with_before(before_cursor: Option<&str>, output: &str) -> Str
     }
 }
 
-/// Text before the selection, the selection and the text after, each side bounded to `chars` characters.
-pub(crate) fn context_around(
-    text: &str,
-    selection: Option<(usize, usize)>,
-    chars: usize,
-) -> (String, String, String) {
-    use duma_platform::utf16_to_byte;
-
-    let (a, b) = match selection {
-        Some((start, len)) => (
-            utf16_to_byte(text, start),
-            utf16_to_byte(text, start.saturating_add(len)),
-        ),
-        None => (text.len(), text.len()),
-    };
-    let start = text[..a]
+/// Both dictation context and cursor spacing need only the preceding characters.
+/// Skip the selection and following text entirely, regardless of their size.
+pub(crate) fn before_cursor(text: &str, selection: Option<(usize, usize)>, chars: usize) -> &str {
+    let end = selection.map_or(text.len(), |(offset, _)| {
+        duma_platform::utf16_to_byte(text, offset)
+    });
+    let before = &text[..end];
+    let start = before
         .char_indices()
         .rev()
         .nth(chars)
         .map_or(0, |(i, c)| i + c.len_utf8());
-    let after = text[b..].chars().take(chars).collect();
-    (text[start..a].to_owned(), text[a..b].to_owned(), after)
+    &before[start..]
 }
 
 #[cfg(test)]
@@ -880,34 +871,11 @@ mod tests {
     }
 
     #[test]
-    fn selection_end_clamps_even_when_the_reported_length_overflows() {
-        let (before, selected, after) = context_around("a😀b", Some((1, usize::MAX)), 1);
-        assert_eq!(
-            (before.as_str(), selected.as_str(), after.as_str()),
-            ("a", "😀b", "")
-        );
-    }
-
-    #[test]
-    fn context_counts_characters_around_utf16_offsets() {
-        assert_eq!(
-            context_around("x😀b🌿c", Some((3, 1)), 1),
-            ("😀".into(), "b".into(), "🌿".into())
-        );
-        assert_eq!(
-            context_around("x😀", None, 0),
-            (String::new(), String::new(), String::new())
-        );
-    }
-
-    #[test]
-    fn context_is_bounded() {
-        let (before, selected, after) = context_around("abcdefghij", Some((4, 2)), 3);
-        assert_eq!(
-            (before.as_str(), selected.as_str(), after.as_str()),
-            ("bcd", "ef", "ghi")
-        );
-        let (before, selected, _) = context_around("abc", None, 10);
-        assert_eq!((before.as_str(), selected.as_str()), ("abc", ""));
+    fn cursor_context_is_bounded_and_never_needs_the_selection_end() {
+        assert_eq!(before_cursor("a\u{1f600}b", Some((1, usize::MAX)), 1), "a");
+        assert_eq!(before_cursor("x\u{1f600}b", Some((3, 1)), 1), "\u{1f600}");
+        assert_eq!(before_cursor("x\u{1f600}", None, 0), "");
+        assert_eq!(before_cursor("abcdefghij", Some((4, 2)), 3), "bcd");
+        assert_eq!(before_cursor("abc", None, 10), "abc");
     }
 }

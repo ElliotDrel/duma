@@ -62,6 +62,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   retry: (id: string, mode: RetryMode) => void; retrying?: Retrying; retryError?: string;
 }) {
   const [view, setView] = useState("inline");
+  const fallback = item.polish && item.polish !== "completed";
   const [raw, setRaw] = useState(item.raw);
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
@@ -177,7 +178,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           title="Polish the original transcript again without sending audio. Saves a new result here without pasting."
           onClick={() => retry(item.id, "polish")}>{retryMode === "polish" ? "Polishing…" : "Retry polish"}</button>}
         {!spell && changed && original.trim() && <button className="polish" disabled={saving}
-          onClick={togglePolish}>{raw ? "Add AI Polish" : "Remove AI Polish"}</button>}
+          onClick={togglePolish}>{fallback ? (raw ? "Use prepared text" : "Use transcript") : (raw ? "Add AI Polish" : "Remove AI Polish")}</button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
         {!spell && !item.has_audio && <span>No recording here. Playback and audio retry require a saved recording on the original device.</span>}
@@ -185,6 +186,12 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === final ? "No changes" : null}
+        {item.polish && <span>{{
+          completed: "AI polish completed",
+          timeout: "Local cleanup · AI polish timed out",
+          failed: "Local cleanup · AI polish failed",
+          rejected: "Local cleanup · AI edit may have changed the meaning",
+        }[item.polish]}</span>}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>

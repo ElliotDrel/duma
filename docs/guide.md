@@ -27,6 +27,10 @@ In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys 
 
 Start another dictation as soon as you release. Dictations paste in order. You can also press **⌘⌥U** while holding **Fn** or speaking hands-free. Spell check can paste before you stop speaking. Dictation and both paste shortcuts follow the current cursor, even if you switch apps. For spell check and selection math, keep the original selection highlighted and unchanged. If the editor reports a selection but hides its text, Duma may briefly use Copy to prepare the edit. If Duma cannot read the selection, reselect the text and try again. No new result is ready. Only when Duma has prepared an edit and asks you to use **Paste last**, check the destination and use that shortcut to insert the result yourself. Both paste shortcuts leave the text on your clipboard. Automatic pastes restore your previous clipboard unless you copied something newer.
 
+On Mac, Duma tries to keep the styles of selected text during spell check and math. When it cannot verify the formatting, choose **Replace as plain text** to discard styles or **Cancel** to leave the selection alone. The choice expires after 20 seconds. Keep the same text selected. Duma checks the destination again before pasting. An editor can still ignore rich text, so check links and list numbering before sending. Paste last always inserts plain text.
+
+A changed reference or uncertain paragraph layout stops the edit. Try selecting a shorter passage. Duma protects recognized links, code and paths with temporary markers during spelling. The backend restores the original literals before saving the result for Paste last.
+
 If cleanup appears to change your meaning, Duma uses the transcript with basic capitalization or discards the spelling changes. It checks for changes such as a missing “not,” a different amount or a new commitment. These checks can miss changes or reject a useful edit. Review important messages before sending.
 
 The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
@@ -36,6 +40,8 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
 Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+
+**Development builds.** The purple window, icon and recording pill identify Duma (dev). The installed app keeps its usual colors, shortcuts and data. Choose **Quit Duma** from the development tray or menu bar icon before launching another development build or startup test. Closing the window leaves Duma running.
 
 ## History and recovery
 
@@ -51,7 +57,9 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 **Not checked** shows the selected text and the error if spell check failed after receiving a valid selection. **Dictation failed** keeps unsuccessful recordings visible. **Retry from audio** transcribes and cleans up a saved recording again. When a usable transcript is available, **Retry polish** uses the saved raw transcript without sending audio. Both use the usual paid AI services. Each attempt gets a separate History entry. Both can link to the original recording if available. Only **Retry from audio** sends it for transcription. Copy the new result when ready. Duma never pastes a retry into the current window.
 
-On a changed dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
+Duma requests AI polish for every valid, uncancelled dictation, even “Yes.” If the request fails, takes more than three seconds or returns an edit that may change the meaning, Duma uses local cleanup. History shows the reason. On a changed fallback, **Use transcript** and **Use prepared text** switch between the saved versions. A late answer never triggers a second paste.
+
+On a changed AI-polished dictation, **Remove AI Polish** switches to the raw transcript. **Add AI Polish** restores the saved result instantly. The choice stays on this Mac and affects copying and future pastes. Text already pasted elsewhere stays where it is.
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 
