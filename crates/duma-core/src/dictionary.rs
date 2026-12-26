@@ -134,11 +134,25 @@ impl ProfileDictionary {
 
     fn publish(&self, book: &Dictionary) {
         // Correction evidence and deletion history stay out of writing jobs.
-        let next = Arc::new(Dictionary {
-            entries: book.entries.clone(),
-            keywords: book.hints(""),
+        // Validate older files once per snapshot. Malformed terms must not
+        // control local spelling, shortcuts or the vocabulary sent to a model.
+        let mut snapshot = Dictionary {
+            entries: book
+                .entries
+                .iter()
+                .filter(|entry| {
+                    valid_term(&entry.term)
+                        && entry
+                            .alias
+                            .as_deref()
+                            .is_none_or(|alias| valid_term(alias) && valid_alias(alias).is_ok())
+                })
+                .cloned()
+                .collect(),
             ..Dictionary::default()
-        });
+        };
+        snapshot.keywords = snapshot.hints("");
+        let next = Arc::new(snapshot);
         let mut current = self
             .current
             .lock()
@@ -353,12 +367,10 @@ impl Dictionary {
         let words = terms(text);
         // A likely typo raises the hint's rank only. It is never a local replacement.
         let relevant_edges: HashSet<_> = words.iter().filter_map(|w| edges(w)).collect();
-        // Older files can contain unchecked entries. Filter before ranking
-        // so invalid terms never take a keyword slot or reach either model.
         let mut choices: Vec<_> = self
             .entries
             .iter()
-            .filter(|e| e.alias.is_none() && valid_term(&e.term))
+            .filter(|e| e.alias.is_none())
             .map(|e| {
                 let context = if words.is_empty() {
                     0
