@@ -181,8 +181,10 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
 
   function cancelReplacement() {
     setReplacement(undefined);
-    if (draft.current?.note || draft.current?.attachments?.length || local.current) textarea.current?.focus();
-    else close();
+    if (draft.current?.note || draft.current?.attachments?.length || local.current) {
+      // React enables the textarea when it removes the confirmation.
+      requestAnimationFrame(() => textarea.current?.focus());
+    } else close();
   }
 
   async function discard() {
@@ -211,14 +213,18 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     onEditing?.(false);
   }
 
+  const backup = useEffectEvent(() => {
+    // A pending vote or submission can still ask for confirmation. A timer
+    // or blur must not enqueue a newer write that supersedes its reply.
+    if (!replacement && !writes.current) void save();
+  });
   const leave = useEffectEvent(() => {
     if (choosing.current || replacement) return;
     if (pending.has(id)) {
       setPrompt(true);
-      void save();
+      backup();
     } else if (compact) close();
   });
-  const backup = useEffectEvent(() => { if (!replacement) void save(); });
 
   // After unmount no editor can retry or discard, so hand the draft to
   // `orphans` and drop the guard once the last save and upload have settled.
@@ -302,6 +308,17 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       if (pending.has(id)) textarea.current?.scrollIntoView({ block: "center" });
       leave();
     });
+    return () => {
+      clearInterval(timer);
+      input?.removeEventListener("cancel", cancelled);
+      void closing.then(off => off());
+      backup();
+    };
+  }, [editing, id]);
+
+  const dismissible = editing || (compact && !!opening && opening !== "loading");
+  useEffect(() => {
+    if (!dismissible) return;
     const outside = (event: MouseEvent) => {
       if (root.current?.contains(event.target as Node)) return;
       if (compact && event.target instanceof Element && event.target.closest(".pill.formatting")) return;
@@ -310,14 +327,10 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     window.addEventListener("blur", leave);
     document.addEventListener("click", outside, true);
     return () => {
-      clearInterval(timer);
-      input?.removeEventListener("cancel", cancelled);
-      void closing.then(off => off());
       window.removeEventListener("blur", leave);
       document.removeEventListener("click", outside, true);
-      backup();
     };
-  }, [editing, id]);
+  }, [dismissible, compact]);
 
   async function attach(files: File[]) {
     if (!files.length || uploading.current) return;
@@ -342,7 +355,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     textarea.current?.focus();
   }
 
-  if (opening) return <div className={compact ? "feedback-compact" : "feedback-history"}>
+  if (opening) return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback-note" role="status">
       {opening === "loading" ? "Checking draft…" : <>
         <div className="feedback-actions">
