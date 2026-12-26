@@ -81,10 +81,10 @@ Use digits, parentheses, `+`, `-`, `*`, `/` and postfix `%` (divide by 100). End
 
 ## Develop
 
-Install the [pinned Rust toolchain](../rust-toolchain.toml), Node 26, pnpm and [Deno 2](https://docs.deno.com/runtime/getting_started/installation/). Use Git Bash on Windows.
+Install the [pinned Rust toolchain](../rust-toolchain.toml), Node 26, pnpm, Python 3.11+ and [Deno 2](https://docs.deno.com/runtime/getting_started/installation/). Use Git Bash on Windows.
 
 ```sh
-scripts/check                               # frontend, Rust and backend
+scripts/check                               # frontend, Rust, backend and offline tools
 (cd app && pnpm install && pnpm tauri dev)   # run the dev app
 ```
 
