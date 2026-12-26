@@ -4494,6 +4494,48 @@ fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
 }
 
 #[test]
+fn settings_restore_retries_a_bad_snapshot_without_reporting_success() {
+    let rig = Rig::new();
+    let profile = rig.client().profile().unwrap();
+    let original = rig.engine.settings().unwrap();
+    let mut updated = original.clone();
+    updated.math_dictation = !original.math_dictation;
+    updated.math_spell_check = !original.math_spell_check;
+    let save = || {
+        history::sync::settings(&profile.paths, &original, &updated, || Ok(()), || Ok(())).unwrap()
+    };
+    assert!(save());
+    let db = rusqlite::Connection::open(rig.profile().join("history.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE writing SET data='broken' WHERE kind='setting' AND id=?1",
+        [Uuid::from_u128(2).to_string()],
+    )
+    .unwrap();
+    profile.session.sync.changed.notify_one();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !rig.engine.status().unwrap().sync_pending {
+        assert!(Instant::now() < until, "failed restore was not surfaced");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        rig.engine.settings().unwrap().math_dictation,
+        original.math_dictation
+    );
+    assert!(
+        !rig.ui
+            .try_iter()
+            .any(|event| matches!(event, UiEvent::Synced))
+    );
+    assert!(save());
+    // A local retry must pick up the repair without another network event.
+    assert!(matches!(rig.next(), UiEvent::Synced));
+    let actual = rig.engine.settings().unwrap();
+    assert_eq!(actual.math_dictation, updated.math_dictation);
+    assert_eq!(actual.math_spell_check, updated.math_spell_check);
+    assert!(!rig.engine.status().unwrap().sync_pending);
+}
+
+#[test]
 fn stalled_sync_does_not_gate_release_or_selection_replacement() {
     let (entered, started) = mpsc::channel();
     let (finish, wait) = oneshot::channel();
