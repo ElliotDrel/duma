@@ -21,6 +21,10 @@ time = { version = "0.3", features = ["formatting", "local-offset", "serde", "ma
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
+# Keep full debugging for Duma. Dependencies dominate each checkout's build files.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
