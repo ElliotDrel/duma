@@ -450,10 +450,6 @@ for (const action of [token, polish]) {
       500,
       "internal",
     );
-    const warm = await endpoint(action, () => undefined)(
-      new Request("https://function.invalid", { method: "OPTIONS" }),
-    );
-    assert.equal(warm.status, 204);
     expectError(await invoke(action, { method: "GET" }), 400, "bad_request");
   });
 

@@ -35,8 +35,7 @@ History may briefly show an unfinished run. There is no additional analytics req
 
 Both functions [verify the user JWT with Supabase Auth](https://supabase.com/docs/guides/auth/jwts)
 using the default publishable key for both legacy HS256 and asymmetric sessions.
-Only the empty `OPTIONS` warm-up skips authentication. A failed
-check returns Duma's JSON error. Only database writes use the
+A failed check returns Duma's JSON error. Only database writes use the
 [default secret key](https://supabase.com/docs/guides/functions/secrets).
 
 ## Offline checks

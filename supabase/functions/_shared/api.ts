@@ -41,11 +41,6 @@ export function endpoint(
   defer = (work: Promise<unknown>) => EdgeRuntime.waitUntil(work),
 ) {
   return async (request: Request) => {
-    // Duma sends this while the user is still speaking, to start the function and open
-    // the connection before there is any text to polish.
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204 });
-    }
     const started = performance.now();
     try {
       const authorization = request.headers.get("authorization");
