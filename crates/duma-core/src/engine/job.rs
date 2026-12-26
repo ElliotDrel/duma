@@ -1400,7 +1400,7 @@ impl<P: Ports> Job<P> {
                 Err(anyhow!(reason))
             } else {
                 self.ports
-                    .replace(text, &original, &source, &mut steps)
+                    .replace(text, &original, &source, self.at, &mut steps)
                     .inspect_err(|_| {
                         self.evidence
                             .insert("failed_paste_timings".into(), json!(steps));
@@ -1438,7 +1438,7 @@ impl<P: Ports> Job<P> {
         };
         self.mark("paste_started");
         let mut steps = duma_platform::ClipboardTimings::new();
-        let report = self.ports.paste(text, target, after, &mut steps);
+        let report = self.ports.paste(text, target, after, self.at, &mut steps);
         self.mark("paste_finished");
         let report = report.inspect_err(|_| {
             self.evidence

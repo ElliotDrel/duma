@@ -24,6 +24,63 @@ use serde::Serialize;
 use crate::native::{self, clipboard_sequence};
 use crate::{ClipboardSnapshot, FieldState, Focus, save_clipboard};
 
+// A nonactivating Mac panel can take keyboard focus without changing the
+// frontmost app. Record only the latest transition, never the note or its text.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct FeedbackFocus {
+    pub(crate) key: bool,
+    changed_at: Option<Instant>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl FeedbackFocus {
+    fn observe(&mut self, event: FeedbackEvent, at: Instant) {
+        self.key = match event {
+            FeedbackEvent::Opened => true,
+            FeedbackEvent::Focused(key) if key == self.key => return,
+            FeedbackEvent::Focused(key) => key,
+        };
+        self.changed_at = Some(at);
+    }
+
+    pub(crate) fn check(&self, pressed_at: Instant, original_pid: Option<i32>) -> Result<()> {
+        ensure!(
+            !(self.key && original_pid.is_some())
+                && self.changed_at.is_none_or(|at| at < pressed_at),
+            "Feedback focus changed. Use Paste last."
+        );
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn feedback_focus() -> std::sync::MutexGuard<'static, FeedbackFocus> {
+    static FOCUS: Mutex<FeedbackFocus> = Mutex::new(FeedbackFocus {
+        key: false,
+        changed_at: None,
+    });
+    FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+pub enum FeedbackEvent {
+    /// Switching notes can reuse the same window without a focus notification.
+    Opened,
+    /// Repeated key notifications must not interrupt dictation in the same note.
+    Focused(bool),
+}
+
+#[cfg(target_os = "macos")]
+impl FeedbackEvent {
+    pub fn notify(self) {
+        feedback_focus().observe(self, Instant::now());
+    }
+}
+
 /// Time for the clipboard write to become visible to other processes.
 const PUBLISH_SETTLE: Duration = Duration::from_millis(30);
 /// Longest wait for the paste to appear in a readable field before restoring anyway.
@@ -243,9 +300,10 @@ pub fn insert_text(
     text: &str,
     target: &Focus,
     after: ClipboardAfter,
+    pressed_at: Instant,
     steps: &mut ClipboardTimings,
 ) -> Result<InsertReport> {
-    deliver(text, target, after, None, steps)
+    deliver(text, target, after, None, pressed_at, steps)
 }
 
 /// Revalidate the captured handle both before taking the clipboard and
@@ -254,9 +312,17 @@ pub fn replace_selection(
     text: &str,
     target: &Focus,
     source: &str,
+    pressed_at: Instant,
     steps: &mut ClipboardTimings,
 ) -> Result<InsertReport> {
-    deliver(text, target, ClipboardAfter::Restore, Some(source), steps)
+    deliver(
+        text,
+        target,
+        ClipboardAfter::Restore,
+        Some(source),
+        pressed_at,
+        steps,
+    )
 }
 
 fn deliver(
@@ -264,6 +330,7 @@ fn deliver(
     target: &Focus,
     after: ClipboardAfter,
     source: Option<&str>,
+    pressed_at: Instant,
     steps: &mut ClipboardTimings,
 ) -> Result<InsertReport> {
     let started = Instant::now();
@@ -281,6 +348,8 @@ fn deliver(
     if let Some(source) = source {
         target.check_replacement(source)?;
     }
+    #[cfg(target_os = "macos")]
+    feedback_focus().check(pressed_at, source.and(target.app.pid))?;
     let field = target.field.as_ref();
     let backup = measure(steps, "backup_ms", save_clipboard)?;
     report.backup_ms = steps["backup_ms"];
@@ -316,11 +385,12 @@ fn deliver(
         );
         let dispatched_at = Instant::now();
         #[cfg(target_os = "macos")]
-        if source.is_some() {
-            native::send_to_original(Shortcut::Paste, target.app.pid)?;
-            return Ok(dispatched_at);
+        native::send_shortcut(Shortcut::Paste, source.map(|_| target), pressed_at)?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pressed_at;
+            native::send_shortcut(Shortcut::Paste)?;
         }
-        native::send_shortcut(Shortcut::Paste)?;
         Ok(dispatched_at)
     };
     let sent = measure(steps, "send_shortcut_ms", dispatch).map_err(|error: anyhow::Error| {
@@ -388,6 +458,8 @@ pub fn capture_selection_via_clipboard(
     trace: &mut CopyTrace,
     steps: &mut ClipboardTimings,
 ) -> Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    let copying_at = Instant::now();
     let _guard = measure(steps, "clipboard_wait_ms", lock_clipboard);
     measure(steps, "modifier_wait_ms", wait_modifiers)?;
     #[cfg(not(windows))]
@@ -418,7 +490,7 @@ pub fn capture_selection_via_clipboard(
     );
     let sent = measure(steps, "send_shortcut_ms", || {
         #[cfg(target_os = "macos")]
-        let sent = native::send_to_original(Shortcut::Copy, target.app.pid);
+        let sent = native::send_shortcut(Shortcut::Copy, Some(target), copying_at);
         #[cfg(not(target_os = "macos"))]
         let sent = native::send_shortcut(Shortcut::Copy);
         sent
@@ -478,6 +550,37 @@ pub fn capture_selection_via_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_feedback_only_accepts_pastes_started_in_the_same_editor() {
+        use FeedbackEvent::{Focused, Opened};
+        let mut panel = FeedbackFocus::default();
+        let app = Instant::now();
+        let tick = Duration::from_micros(1);
+        let opened = app + tick;
+        let note = opened + tick;
+        let switched = note + tick;
+        let closed = switched + tick + tick;
+        // Ordinary cursor moves never notify the feedback panel.
+        panel.observe(Focused(false), opened);
+        panel.check(app, None).unwrap();
+        panel.check(app, Some(42)).unwrap();
+
+        panel.observe(Opened, opened);
+        assert!(panel.check(app, None).is_err());
+        assert!(panel.check(opened, None).is_err());
+        panel.observe(Focused(true), note);
+        panel.check(note, None).unwrap();
+        assert!(panel.check(note, Some(42)).is_err());
+
+        panel.observe(Opened, switched);
+        assert!(panel.check(note, None).is_err());
+        panel.observe(Focused(false), closed);
+        assert!(panel.check(switched + tick, None).is_err());
+        panel.check(closed + tick, None).unwrap();
+        panel.observe(Focused(true), closed + tick + tick);
+        assert!(panel.check(closed + tick, None).is_err());
+    }
 
     #[test]
     fn mac_copy_must_own_one_stable_generation() {

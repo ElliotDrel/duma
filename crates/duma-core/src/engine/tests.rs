@@ -79,6 +79,7 @@ struct World {
     held_focus: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pasted: Option<mpsc::Sender<()>>,
     held_paste: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    feedback_changed_at: Option<Instant>,
     app: String,
     secure: bool,
     switch_to: Option<String>,
@@ -353,6 +354,7 @@ impl Ports for Fake {
         text: &str,
         original: &Focus,
         source: &str,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let mut current = self.focus();
@@ -365,6 +367,7 @@ impl Ports for Fake {
             text,
             original,
             duma_platform::ClipboardAfter::Restore,
+            pressed_at,
             steps,
         )
     }
@@ -466,6 +469,7 @@ impl Ports for Fake {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let hold = self.world().held_paste.take();
@@ -474,6 +478,9 @@ impl Ports for Fake {
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         let mut w = self.world();
+        if w.feedback_changed_at.is_some_and(|at| at >= pressed_at) {
+            anyhow::bail!("Feedback focus changed. Use Paste last.");
+        }
         if w.backup_failure {
             steps.insert("backup_ms", 7);
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
@@ -1153,6 +1160,32 @@ fn only_dictation_and_explicit_paste_follow_the_cursor_to_another_app() {
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "fixed");
     assert_eq!(rig.fake.world().clipboard, "fixed");
+}
+
+#[test]
+fn feedback_opened_after_key_down_blocks_older_work_but_allows_explicit_recovery() {
+    for shortcut in [DICTATE, SPELL_CHECK] {
+        let rig = Rig::new();
+        let pressed = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        if shortcut == SPELL_CHECK {
+            rig.fake.world().selection = "helo world".into();
+        }
+        // Even a queued key press can predate the editor. AX still sees Editor.
+        rig.fake.world().feedback_changed_at = Some(pressed + Duration::from_millis(1));
+        rig.pulse(shortcut, pressed);
+        if shortcut == DICTATE {
+            assert!(matches!(rig.next(), UiEvent::Listening));
+            rig.release();
+        }
+        assert!(
+            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Paste last"))
+        );
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+        assert_eq!(history_of(&rig)[0].outcome, "not_pasted");
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        assert_eq!(rig.fake.world().requests.len(), 1);
+    }
 }
 
 #[test]
@@ -4176,6 +4209,7 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
             "edit",
             &original,
             "typo",
+            Instant::now(),
             &mut duma_platform::ClipboardTimings::new()
         )
         .is_err()
@@ -4186,6 +4220,7 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
             "edit",
             &original,
             "test",
+            Instant::now(),
             &mut duma_platform::ClipboardTimings::new()
         )
         .is_err()

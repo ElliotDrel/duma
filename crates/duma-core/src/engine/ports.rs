@@ -6,6 +6,7 @@ use duma_openai::transcribe::{self, Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::backend::{Backend, Http};
@@ -92,6 +93,7 @@ pub(super) trait Ports: Clone + Send + 'static {
         text: &str,
         original: &Focus,
         source: &str,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport>;
     fn paste(
@@ -99,6 +101,7 @@ pub(super) trait Ports: Clone + Send + 'static {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport>;
 }
@@ -242,9 +245,10 @@ impl Ports for Native {
         text: &str,
         original: &Focus,
         source: &str,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
-        duma_platform::replace_selection(text, original, source, steps)
+        duma_platform::replace_selection(text, original, source, pressed_at, steps)
     }
     fn clipboard(&self, text: &str) -> Result<()> {
         duma_platform::set_clipboard_text(text)
@@ -254,9 +258,10 @@ impl Ports for Native {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
-        duma_platform::insert_text(text, target, after, steps)
+        duma_platform::insert_text(text, target, after, pressed_at, steps)
     }
 }
 
