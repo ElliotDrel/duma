@@ -26,6 +26,20 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rate card"):
             self.report(blind=True)
 
+    def test_incomplete_pair_is_neither_a_regression_nor_a_blind_choice(self):
+        self.data["saved"][1]["text"] = None
+        pair = self.report()["pairs"][0]
+        self.assertEqual(pair["scores"], ["pass", "missing"])
+        self.assertFalse(pair["regression"])
+        with self.assertRaisesRegex(ValueError, "two saved outputs"):
+            self.report(blind=True)
+
+    def test_invalid_timings_do_not_enter_the_report(self):
+        for value in (-1, True, float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid timing"):
+                self.data["saved"][0]["ms"]["provider"] = value
+                self.report()
+
     def test_review_changes_and_failures(self):
         report = self.report()
         pairs = {p["id"]: p for p in report["pairs"]}

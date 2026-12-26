@@ -44,10 +44,14 @@ def distribution(values, total):
                 p95=values[math.ceil(.95 * len(values)) - 1] if values else None)
 
 
+def nonnegative(value):
+    return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+
+
 def validate_units(source):
     for unit in UNITS:
         value = source.get(unit)
-        if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
+        if not nonnegative(value):
             raise ValueError("invalid usage or price")
 
 
@@ -122,6 +126,8 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
     history = {}
     for row in data["saved"]:
         validate_units(row["usage"])
+        if any(t is not None and not nonnegative(t) for t in row["ms"].values()):
+            raise ValueError("invalid timing")
         age = (today - date.fromisoformat(row["date"])).days
         if age < 0:
             raise ValueError("future observation")
@@ -152,6 +158,8 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
                 plan.append(dict(id=case["id"], model=i, repeat=repeat, key=token,
                                  ages_days=ages, action=reason))
             if blind:
+                if None in texts:
+                    raise ValueError("blind review requires two saved outputs per pair")
                 random.SystemRandom().shuffle(texts)
                 reviews.append(dict(id=case["id"], stage=case["stage"], request=case["request"],
                                     repeat=repeat, choices=texts))
@@ -161,7 +169,7 @@ def compare(data, today, weeks, repeats=1, force=False, blind=False, reveal=Fals
             pairs.append(dict(id=case["id"], stage=case["stage"], cohort=group,
                               previous_scores=old_scores,
                               scenario=case["scenario"], repeat=repeat, scores=scores,
-                              regression=scores[0] == "pass" and scores[1] != "pass"))
+                              regression=scores[0] == "pass" and scores[1] in ("meaning", "format", "fail")))
             if reveal:
                 pairs[-1]["outputs"] = texts
     if blind:

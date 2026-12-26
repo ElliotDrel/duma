@@ -13,7 +13,8 @@ The second shuffles each pair for human review. Record the preferred text by
 case ID and repeat before looking at model identities. After review, replace
 `--blind` with `--reveal` on the same frozen bundle and repetition count.
 Match the chosen text to `pairs[].outputs` in baseline, candidate order.
-Identical outputs tie. Keep the request and ID free of reviewer notes and
+Identical outputs tie. Blind review requires two saved outputs per pair.
+Missing observations count against coverage and cannot establish a regression. Keep the request and ID free of reviewer notes and
 model names. Blind and revealed reports contain text. All commands are dry
 runs. Even `--force` only plans work. The tools have no provider, history reader,
 audio access, credentials, database, schedule or output files.
@@ -67,7 +68,7 @@ or training is authorized by [#11](https://github.com/ElliotDrel/duma/issues/11)
    repetition. These stages have no task linkage, so there is no combined
    task count or end-to-end cost per task.
    Change rates to reprice. Report unknown timings and flags as null or omit
-   them. Timings show median, nearest-rank p95 and coverage. Keep real
+   them. Timings must be finite nonnegative milliseconds. Reports show median, nearest-rank p95 and coverage. Keep real
    [end-to-end measurements](https://github.com/ElliotDrel/duma/issues/39)
    separate from replay. Never sum overlapping stages or double-count usage.
 5. The refresh estimate covers missing, expired and forced combinations only.
