@@ -83,11 +83,7 @@ impl Capture {
                 for update in std::iter::once(Update::Samples(first)).chain(rx) {
                     match update {
                         Update::Samples(samples) => {
-                            for sample in samples {
-                                wav.write_sample(sample)?;
-                            }
-                            // Flush user-space buffers for process crashes. No fsync on the capture path.
-                            wav.flush()?;
+                            append_pcm(&mut wav, &samples)?;
                             if wav.len() >= check_at {
                                 check_at = if low_space(available(&path)) {
                                     ui(UiEvent::message(
@@ -120,6 +116,14 @@ impl Capture {
             .join()
             .map_err(|_| anyhow::anyhow!("Audio writer stopped"))?
     }
+}
+
+fn append_pcm(wav: &mut hound::WavWriter<impl Write + Seek>, samples: &[i16]) -> hound::Result<()> {
+    for sample in samples {
+        wav.write_sample(*sample)?;
+    }
+    // Flush user-space buffers for process crashes. No fsync on the capture path.
+    wav.flush()
 }
 
 fn low_space(bytes: Option<u64>) -> bool {
@@ -179,9 +183,11 @@ pub(super) fn repair(path: &Path) -> Result<u64> {
     let size = bytes
         .checked_add(36)
         .ok_or_else(|| anyhow::anyhow!("Recording too long"))?;
-    for (offset, value) in [(4, size), (40, bytes)] {
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&value.to_le_bytes())?;
+    if header[4..8] != size.to_le_bytes() || header[40..44] != bytes.to_le_bytes() {
+        for (offset, value) in [(4, size), (40, bytes)] {
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&value.to_le_bytes())?;
+        }
     }
     Ok(u64::from(bytes) * 500 / u64::from(SAMPLE_RATE))
 }
@@ -206,9 +212,14 @@ pub(super) fn recover(paths: &Paths) -> Result<()> {
 fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
     let checkpoint = marker(paths, id);
     if history::find(paths, id)?.is_none() {
-        let contents = fs::read_to_string(&checkpoint)?;
-        let (started, text) = contents.split_once('\n').unwrap_or_default();
-        let transcript = serde_json::from_str::<String>(text).ok();
+        // A process can die in the middle of a UTF-8 transcript character.
+        // Keep the WAV and timestamp even if the JSON string is incomplete.
+        let contents = fs::read(&checkpoint)?;
+        let mut fields = contents.splitn(2, |b| *b == b'\n');
+        let started = std::str::from_utf8(fields.next().unwrap_or_default()).unwrap_or_default();
+        let transcript = fields
+            .next()
+            .and_then(|text| serde_json::from_slice::<String>(text).ok());
         let path = paths.audio().join(format!("{id}.wav"));
         let duration = repair(&path);
         let audio = match &duration {
@@ -384,6 +395,43 @@ mod tests {
         assert_eq!(item.original.as_deref(), Some("synthetic\ntext"));
         assert!(!item.has_audio);
         assert!(history::audio(&device, &id.to_string()).is_err());
+    }
+
+    #[test]
+    fn exhausted_storage_and_torn_transcript_preserve_the_complete_audio_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        paths.ensure().unwrap();
+        fs::create_dir_all(pending(&paths)).unwrap();
+        let id = Uuid::now_v7();
+        let mut checkpoint = crate::log::now_rfc3339().into_bytes();
+        checkpoint.extend_from_slice(b"\n\"speech \xf0\x9f");
+        fs::write(marker(&paths, id), checkpoint).unwrap();
+
+        // A fixed-capacity backing store accepts one chunk, then refuses more.
+        let mut bytes = vec![0; 44 + 2400];
+        let mut wav = hound::WavWriter::new(
+            io::Cursor::new(bytes.as_mut_slice()),
+            super::super::job::wav_spec(),
+        )
+        .unwrap();
+        append_pcm(&mut wav, &[123; 1200]).unwrap();
+        assert!(append_pcm(&mut wav, &[456; 1200]).is_err());
+        drop(wav);
+        // Simulate a crash between writing data and updating the two lengths.
+        bytes[4..8].fill(0);
+        bytes[40..44].fill(0);
+        fs::write(paths.audio().join(format!("{id}.wav")), bytes).unwrap();
+        recover(&paths).unwrap();
+        let item = history::require_run(&paths, id).unwrap();
+        assert_eq!(item.duration_ms, 50);
+        assert_eq!(item.original, None);
+        let saved = history::audio(&paths, &id.to_string()).unwrap();
+        let reader = hound::WavReader::new(saved.as_slice()).unwrap();
+        assert_eq!(reader.duration(), 1200);
+        assert!(reader.into_samples::<i16>().all(|s| s.unwrap() == 123));
     }
 
     #[test]
