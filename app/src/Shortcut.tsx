@@ -1,8 +1,11 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api, type Settings } from "./api";
 import { keyboard } from "./keyboard";
 
 type Action = keyof Settings["hotkeys"];
+
+export const core = { dictate: "Dictate", spell_check: "Spell Check" };
+export type CoreAction = keyof typeof core;
 
 export const labels = {
   dictate: "Dictate (hold to talk)",
@@ -35,6 +38,8 @@ export function Shortcut({ action, value, error, save }: {
 }) {
   const [recording, setRecording] = useState(false);
   const [hint, setHint] = useState("");
+  const control = useRef<HTMLButtonElement>(null);
+  const name = action === "dictate" || action === "spell_check" ? core[action] : labels[action];
 
   useEffect(() => {
     if (!recording) return;
@@ -52,12 +57,13 @@ export function Shortcut({ action, value, error, save }: {
 
   return (
     <div>
-      <div className="row">
+      <div className="row binding">
         <span>{labels[action]}</span>
         {mac && action === "dictate" && value !== "Fn" && (
           <button onClick={() => { setHint(""); save("Fn"); }}>Use Fn</button>
         )}
-        <button className="shortcut" aria-label={labels[action]} aria-pressed={recording}
+        <button ref={control} id={`shortcut-${action}`} className="shortcut"
+          aria-label={value ? labels[action] : `Set shortcut for ${name}`} aria-pressed={recording}
           title={describe(value)} aria-description={describe(value)}
           onClick={(event) => {
             event.currentTarget.focus();
@@ -96,6 +102,12 @@ export function Shortcut({ action, value, error, save }: {
           }}>
           {recording ? "Press shortcut…" : display(value) || "Set shortcut"}
         </button>
+        {value && <button className="unbind" aria-label={`Unbind ${name}`} title={`Unbind ${name}`}
+          onClick={() => {
+            setHint("");
+            save("");
+            control.current?.focus();
+          }}>×</button>}
       </div>
       {(hint || error) && <span className="error" role="alert">{hint || error}</span>}
     </div>

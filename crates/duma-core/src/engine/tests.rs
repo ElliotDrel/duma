@@ -2204,6 +2204,89 @@ fn status_keeps_binding_failures_and_checks_listener_liveness_each_time() {
 }
 
 #[test]
+fn startup_with_unbound_core_shortcuts_keeps_other_keys_and_recovers_individually() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.hotkeys.dictate.clear();
+    settings.hotkeys.spell_check.clear();
+    settings.save(&dir.path().join("settings.json")).unwrap();
+    let rig = Rig::start(dir);
+    let status = rig.engine.status().unwrap();
+    assert_eq!(status.missing_shortcuts, [DICTATE, SPELL_CHECK]);
+    assert_eq!(status.shortcut_errors, []);
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+
+    settings.hotkeys.dictate = "Ctrl+K".into();
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        [SPELL_CHECK]
+    );
+    settings.hotkeys.spell_check = "Ctrl+J".into();
+    rig.engine.set_settings(settings).unwrap();
+    assert_eq!(
+        rig.engine.status().unwrap().missing_shortcuts,
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn clearing_shortcuts_releases_keys_and_reset_preserves_preferences() {
+    let rig = Rig::with_fn();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.capture.save_audio = false;
+    settings.hotkeys.dictate.clear();
+    settings.hotkeys.solve_math.clear();
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+    assert!(
+        rig.fake
+            .world()
+            .bindings
+            .iter()
+            .any(|(name, _)| name == SPELL_CHECK)
+    );
+    let status = rig.engine.status().unwrap();
+    assert_eq!(status.shortcut_errors, []);
+    assert_eq!(status.missing_shortcuts, [DICTATE]);
+    assert_eq!(status.default_hotkeys, Channel::current().hotkeys());
+    settings.hotkeys = status.default_hotkeys;
+    rig.engine.set_settings(settings.clone()).unwrap();
+    assert_eq!(rig.engine.settings().unwrap(), settings);
+    assert_eq!(
+        rig.fake.world().bindings,
+        settings.hotkeys.bindings(Mode::Idle)
+    );
+}
+
+#[test]
+fn cancel_from_window_after_unbinding_cancel_during_recording() {
+    let rig = Rig::new();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.next(), UiEvent::Listening));
+    let mut settings = rig.engine.settings().unwrap();
+    settings.hotkeys.cancel.clear();
+    rig.engine.set_settings(settings).unwrap();
+    assert!(
+        !rig.fake
+            .world()
+            .bindings
+            .iter()
+            .any(|(name, _)| name == CANCEL)
+    );
+    rig.engine.cancel_active().unwrap();
+    assert!(matches!(rig.finish(), UiEvent::Idle));
+    assert_eq!(rig.fake.world().pastes, []);
+    assert_eq!(rig.runs()[0]["run"]["outcome"]["status"], "cancelled");
+}
+
+#[test]
 fn recording_a_shortcut_releases_the_hook_but_never_interrupts_a_run() {
     let rig = Rig::new();
     rig.engine.set_shortcut_mode(ShortcutMode::Record).unwrap();

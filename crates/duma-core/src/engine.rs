@@ -155,21 +155,18 @@ impl crate::settings::Hotkeys {
     }
 
     pub(crate) fn bindings(&self, mode: Mode) -> Vec<(String, String)> {
-        let mut bindings = vec![
-            (DICTATE.into(), self.dictate.clone()),
-            (SPELL_CHECK.into(), self.spell_check.clone()),
-            (PASTE_LAST.into(), self.paste_last.clone()),
-        ];
-        if !self.solve_math.is_empty() {
-            bindings.push((SOLVE_MATH.into(), self.solve_math.clone()));
-        }
-        if !self.paste_raw.is_empty() {
-            bindings.push((PASTE_RAW.into(), self.paste_raw.clone()));
-        }
-        if mode == Mode::Active {
-            bindings.push((CANCEL.into(), self.cancel.clone()));
-        }
-        bindings
+        [
+            (DICTATE, &self.dictate),
+            (SPELL_CHECK, &self.spell_check),
+            (PASTE_LAST, &self.paste_last),
+            (SOLVE_MATH, &self.solve_math),
+            (PASTE_RAW, &self.paste_raw),
+            (CANCEL, &self.cancel),
+        ]
+        .into_iter()
+        .filter(|(name, key)| !key.is_empty() && (*name != CANCEL || mode == Mode::Active))
+        .map(|(name, key)| (name.to_owned(), key.clone()))
+        .collect()
     }
 }
 
@@ -330,6 +327,8 @@ pub struct Status {
     pub accessibility_trusted: bool,
     pub listener_running: bool,
     pub shortcut_errors: Vec<(String, String)>,
+    pub missing_shortcuts: Vec<&'static str>,
+    pub default_hotkeys: crate::settings::Hotkeys,
     /// A dictation, spell check or paste is in progress.
     pub busy: bool,
     pub data_dir: String,
@@ -577,6 +576,11 @@ impl Engine {
             .context("Duma is restarting for an update.")
     }
 
+    /// Keep cancellation available even without a registered Cancel shortcut.
+    pub fn cancel_active(&self) -> Result<()> {
+        self.send(Event::Press(Action::Cancel, Instant::now()))
+    }
+
     /// Current saved preferences.
     pub fn settings(&self) -> Result<Settings> {
         self.request(Event::Settings)
@@ -738,20 +742,24 @@ impl State {
         self.shortcut_errors = failed;
     }
 
+    fn current_profile(&self) -> Result<Profile> {
+        let account = self.session.account();
+        let owner = self
+            .owner
+            .filter(|owner| !account.revoked && Some(*owner) == account.owner)
+            .context(backend::SIGN_IN)?;
+        Ok(Profile {
+            owner,
+            session: Arc::clone(&self.session),
+            paths: self.paths.clone(),
+        })
+    }
+
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
             Event::Scoped(..) => unreachable!(),
             Event::Profile(reply) => {
-                let _ = reply.send(
-                    self.owner
-                        .filter(|owner| Some(*owner) == self.session.account().owner)
-                        .map(|owner| Profile {
-                            owner,
-                            session: Arc::clone(&self.session),
-                            paths: self.paths.clone(),
-                        })
-                        .context(backend::SIGN_IN),
-                );
+                let _ = reply.send(self.current_profile());
             }
             Event::RecordShortcut(next, reply) => {
                 if next == ShortcutMode::Record && mode == Mode::Active {
@@ -799,6 +807,14 @@ impl State {
                     accessibility_trusted: ports.trusted(),
                     listener_running: ports.running(),
                     shortcut_errors: self.shortcut_errors.clone(),
+                    missing_shortcuts: [
+                        (DICTATE, &self.settings.hotkeys.dictate),
+                        (SPELL_CHECK, &self.settings.hotkeys.spell_check),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, binding)| binding.is_empty().then_some(name))
+                    .collect(),
+                    default_hotkeys: Channel::current().hotkeys(),
                     busy: mode == Mode::Active,
                     data_dir: self.paths.root.display().to_string(),
                     logs_dir: self.paths.logs().display().to_string(),
