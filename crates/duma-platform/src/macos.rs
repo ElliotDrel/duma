@@ -12,8 +12,9 @@ use accessibility_sys::{
     AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID,
     AXValueGetValue, kAXErrorCannotComplete, kAXErrorSuccess, kAXFocusedUIElementAttribute,
     kAXFocusedWindowAttribute, kAXRoleAttribute, kAXSecureTextFieldSubrole,
-    kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute, kAXSubroleAttribute,
-    kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute, kAXValueTypeCFRange,
+    kAXSelectedTextAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextRangesAttribute,
+    kAXSubroleAttribute, kAXTitleAttribute, kAXTrustedCheckOptionPrompt, kAXValueAttribute,
+    kAXValueTypeCFRange,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::base::{CFEqual, CFGetTypeID, CFRelease, CFTypeRef, TCFType};
@@ -470,6 +471,19 @@ impl Element {
             if self.string(kAXSubroleAttribute)?.as_deref() == Some(kAXSecureTextFieldSubrole) {
                 return Ok(FieldState::default());
             }
+            // Some editors expose only the singular attribute. When both
+            // exist, never authorize a paste against the first of many ranges.
+            // SAFETY: CFArrayGetTypeID takes no arguments.
+            let array_type = unsafe { core_foundation_sys::array::CFArrayGetTypeID() };
+            if let Some(ranges) = self.copy_typed(kAXSelectedTextRangesAttribute, array_type)? {
+                // SAFETY: copy_typed returned an owned CFArray; release it once.
+                let count = unsafe { core_foundation_sys::array::CFArrayGetCount(ranges.cast()) };
+                // SAFETY: The owned CFArray is no longer used.
+                unsafe { CFRelease(ranges) };
+                if count != 1 {
+                    return Ok(FieldState::default());
+                }
+            }
             Ok(FieldState {
                 text: self.string(kAXValueAttribute)?,
                 selection: self.range(kAXSelectedTextRangeAttribute)?,
@@ -766,8 +780,15 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
                 write_objects(&board, &rollback)
             },
         )?;
-        let ours = u64::try_from(cleared.get())?;
-        if clipboard_sequence() != ours {
+        // Publishing can advance changeCount again. Verify our marked
+        // payload before using the published generation for restoration.
+        let ours = clipboard_sequence();
+        if board
+            .dataForType(&NSString::from_str(TRANSIENT_TYPES[0]))
+            .is_none()
+            || clipboard_text().as_deref() != Some(text)
+            || clipboard_sequence() != ours
+        {
             bail!("Clipboard changed during write.");
         }
         Ok(ours)

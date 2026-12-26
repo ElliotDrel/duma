@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 
 const [report, ...files] = process.argv.slice(2);
 // Compare the wall clock recorded on the source machine, regardless of this host's zone.
-const wall = (stamp) => Date.parse(stamp?.slice(0, 19) + "Z");
+const wall = (stamp) => typeof stamp === "string" ? Date.parse(stamp.slice(0, 19) + "Z") : NaN;
 const at = wall(report);
 if (!Number.isFinite(at) || !files.length) {
   throw new Error("Expected YYYY-MM-DDTHH:mm:ss and one or more local JSONL files");
@@ -23,8 +23,10 @@ for (const path of files) {
     const start = wall(row.started_at);
     if (!(start <= at + 5000 && wall(row.ts) >= at - 5000)) continue;
     const { capture, solver, input_equals, target_check } = row.evidence ?? {};
-    const { action, outcome } = row.run;
-    const delivery = outcome.delivery;
+    const { action, outcome } = row.run ?? {};
+    if (typeof action !== "string" || typeof row.run_id !== "string") continue;
+    if (outcome !== "unchanged" && typeof outcome?.status !== "string") continue;
+    const delivery = outcome?.delivery;
     timeline.push({
       start: row.started_at, end: row.ts, id: row.run_id, action,
       stage: outcome.stage, status: outcome.status ?? "unchanged",

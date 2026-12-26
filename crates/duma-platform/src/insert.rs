@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use crate::native::{self, clipboard_sequence, clipboard_text};
+use crate::native::{self, clipboard_sequence};
 use crate::{ClipboardSnapshot, FieldState, Focus, save_clipboard};
 
 /// Time for the clipboard write to become visible to other processes.
@@ -332,6 +332,7 @@ pub struct CopyTrace {
     pub changed_by_other: bool,
 }
 
+#[cfg(any(test, not(windows)))]
 fn stable_copy(before: u64, observed: u64, current: u64) -> bool {
     observed == before.wrapping_add(1) && observed == current
 }
@@ -345,8 +346,12 @@ pub fn capture_selection_via_clipboard(
 ) -> Result<Option<String>> {
     let _guard = lock_clipboard();
     wait_modifiers()?;
+    #[cfg(not(windows))]
     let before = clipboard_sequence();
     let backup = save_clipboard()?;
+    // Rendering delayed formats under OpenClipboard can advance the sequence.
+    #[cfg(windows)]
+    let before = backup.sequence;
     trace.backup_formats = backup.format_count();
     let changed = "The selection changed. Select the text again.";
     ensure!(
@@ -359,26 +364,33 @@ pub fn capture_selection_via_clipboard(
         "Clipboard changed before Copy."
     );
     #[cfg(target_os = "macos")]
-    native::send_to_original(Shortcut::Copy, target.app.pid)?;
+    let sent = native::send_to_original(Shortcut::Copy, target.app.pid);
     #[cfg(not(target_os = "macos"))]
-    native::send_shortcut(Shortcut::Copy)?;
-    trace.sent = true;
+    let sent = native::send_shortcut(Shortcut::Copy);
+    // A partial shortcut can dispatch Copy even when key release fails.
+    // Wait for and restore the owned result before reporting the failure.
+    trace.sent = sent.is_ok();
     let started = Instant::now();
     while started.elapsed() < COPY_TIMEOUT {
         let observed = clipboard_sequence();
         if observed != before {
             sleep(Duration::from_millis(10));
-            // Never adopt the latest generation as ours. Another Copy can land
-            // during rendering, including during the text read itself.
-            let copied = clipboard_text();
-            if !stable_copy(before, observed, clipboard_sequence()) {
+            #[cfg(windows)]
+            let result = native::read_copy(target.app.pid, before)?;
+            #[cfg(not(windows))]
+            let result = {
+                let text = native::clipboard_text();
+                stable_copy(before, observed, clipboard_sequence()).then_some((text, observed))
+            };
+            let Some((copied, generation)) = result else {
                 trace.changed_by_other = true;
                 bail!("Clipboard changed during Copy.");
-            }
+            };
             trace.plain_text = Some(copied.is_some());
-            trace.restored = backup.restore_if_current(observed)?;
+            trace.restored = backup.restore_if_current(generation)?;
             trace.changed_by_other = !trace.restored;
             ensure!(trace.restored, "Clipboard changed before restoration.");
+            sent?;
             target.check_target().context(changed)?;
             if let Some(ref text) = copied {
                 ensure!(
@@ -393,6 +405,7 @@ pub fn capture_selection_via_clipboard(
         }
         sleep(Duration::from_millis(5));
     }
+    sent?;
     bail!("Copy timed out.")
 }
 
@@ -401,7 +414,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copy_must_own_one_stable_generation() {
+    fn mac_copy_must_own_one_stable_generation() {
         assert!(stable_copy(4, 5, 5));
         assert!(!stable_copy(4, 6, 6));
         assert!(!stable_copy(4, 5, 6));

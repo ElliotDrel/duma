@@ -266,17 +266,23 @@ impl Ports for Fake {
     fn trusted(&self) -> bool {
         !self.world().listener.denied
     }
-    fn replace(&self, text: &str, original: &Focus, _source: &str) -> Result<InsertReport> {
-        anyhow::ensure!(
-            self.world().change != TargetChange::DifferentField,
-            "field_changed"
-        );
+    fn replace(&self, text: &str, original: &Focus, source: &str) -> Result<InsertReport> {
+        let mut current = self.focus();
+        self.read(&mut current);
+        if let Some(reason) = original.replacement_block(&current, source) {
+            anyhow::bail!(reason);
+        }
+        anyhow::ensure!(self.world().selection == source, "wrong_source");
         self.paste(text, original, duma_platform::ClipboardAfter::Restore)
     }
     fn focus(&self) -> Focus {
         let w = self.world();
         let mut focus = Focus::default();
         focus.app.pid = Some(1);
+        // Simulate losing the original handle between preflight and dispatch.
+        if w.change == TargetChange::DifferentField && w.reads >= 2 {
+            focus.info.role = Some("other_field".into());
+        }
         focus.app.app_name = Some(w.app.clone());
         focus.app.window_title = Some("sensitive-title".into());
         focus.info.is_secure = w.secure || (w.change == TargetChange::Secure && w.reads > 0);
@@ -2636,6 +2642,18 @@ fn math_trace_distinguishes_disabled_unsupported_and_solved() {
         assert_eq!(run["settings"]["math_dictation"], false);
         assert_eq!(run["evidence"]["solver"]["matched_ranges"], json!(count));
     }
+}
+
+#[test]
+fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
+    let fake = Fake::default();
+    fake.world().selection = "test".into();
+    let mut original = fake.focus();
+    fake.read(&mut original);
+    assert!(fake.replace("edit", &original, "typo").is_err());
+    fake.world().before.push('x');
+    assert!(fake.replace("edit", &original, "test").is_err());
+    assert!(fake.world().pastes.is_empty());
 }
 
 #[test]
