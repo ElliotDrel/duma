@@ -13,7 +13,14 @@ Needs a clean working tree, cargo and an authenticated gh.
 USAGE
 }
 
-case "${1:-}" in "" | -h | --help | help) usage; exit 0 ;; esac
+case "${1:-}" in
+  "" | -h | --help | help) usage; exit 0 ;;
+  patch | minor | major) ;;
+  *)
+    part='(0|[1-9][0-9]*)'
+    [[ "$1" =~ ^$part\.$part\.$part$ ]] || { echo "Not a stable version: $1" >&2; exit 2; }
+    ;;
+esac
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$root"
 [ -z "$(git status --porcelain)" ] || { echo "Commit or set aside your changes first." >&2; exit 1; }
@@ -27,7 +34,6 @@ case "$1" in
   major) next="$((major + 1)).0.0" ;;
   *) next=$1 ;;
 esac
-[[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a stable version: $next" >&2; exit 2; }
 if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
   echo "v$next is already tagged." >&2
   exit 1

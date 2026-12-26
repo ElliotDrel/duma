@@ -39,6 +39,7 @@ class ReleaseTest(unittest.TestCase):
         self.rules = [{"type": "required_reviewers", "reviewers": [
             {"type": "User", "reviewer": {"login": "ElliotDrel"}}
         ]}]
+        self.signing_rules = self.rules.copy()
         self.history = [{"state": "approved", "user": {"login": "ElliotDrel"},
                          "environments": [{"name": "production", "id": 7}]}]
         self.draft = {"id": 5, "draft": True, "tag_name": "v1.2.3", "target_commitish": SHA, "assets": []}
@@ -76,7 +77,8 @@ class ReleaseTest(unittest.TestCase):
         endpoint = args[1].removeprefix("repos/ElliotDrel/duma/")
         if endpoint.startswith("https://uploads.github.com/repos/ElliotDrel/duma/releases/5/assets?name="):
             file = Path(args[-1])
-            self.draft["assets"].append({"name": file.name, "digest": release.digest(file)})
+            digest = "sha256:changed" if self.fail == "upload" else release.digest(file)
+            self.draft["assets"].append({"name": file.name, "digest": digest})
             return "{}"
         if endpoint == "git/refs":
             self.assertIn("sha=" + SHA, args)
@@ -94,6 +96,11 @@ class ReleaseTest(unittest.TestCase):
             return "{}"
         return json.dumps({
             "git/ref/heads/main": {"object": {"sha": self.main}},
+            "environments/signing/deployment-branch-policies": {
+                "total_count": 1, "branch_policies": [{"name": self.branch}]
+            },
+            "environments/signing": {"id": 6, "name": "signing", "protection_rules": self.signing_rules,
+                                     "deployment_branch_policy": {"custom_branch_policies": True}},
             "environments/production/deployment-branch-policies": {
                 "total_count": 1, "branch_policies": [{"name": self.branch}]
             },
@@ -165,6 +172,27 @@ class ReleaseTest(unittest.TestCase):
     def test_wildcard_policy(self):
         self.branch = "*"
         self.blocked()
+
+    def test_preflight_checks_both_environments_and_version_before_building(self):
+        release.preflight()
+        self.signing_rules.clear()
+        with self.assertRaisesRegex(SystemExit, "protected signing"):
+            release.preflight()
+        self.signing_rules = self.rules.copy()
+        self.rules.clear()
+        with self.assertRaisesRegex(SystemExit, "protected production"):
+            release.preflight()
+        self.rules = self.signing_rules.copy()
+        self.tags.append({"name": "v1.2.3"})
+        with self.assertRaisesRegex(SystemExit, "Version already used"):
+            release.preflight()
+        self.assertEqual(self.effects, [])
+
+    def test_upload_digest_mismatch_aborts_before_deployment(self):
+        self.fail = "upload"
+        with self.assertRaisesRegex(SystemExit, "uploaded bytes changed"):
+            release.publish()
+        self.assertEqual(self.effects, ["tag", "draft"])
 
     def test_secret_fallback(self):
         os.environ["HAS_FALLBACK"] = "true"
