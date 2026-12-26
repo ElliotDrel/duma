@@ -31,6 +31,16 @@ use crate::settings::Settings;
 use job::Job;
 use ports::{Native, Ports};
 
+/// An unfinished local run must not be promoted by a later download.
+pub(crate) fn unresolved(paths: &Paths, id: uuid::Uuid) -> bool {
+    !matches!(job::pending_result(paths, id).try_exists(), Ok(false))
+        || !matches!(recording::marker(paths, id).try_exists(), Ok(false))
+}
+
+pub(crate) fn has_placeholders(text: &str) -> bool {
+    text.contains(protected::PREFIX)
+}
+
 /// Logical shortcuts. Only the platform adapter deals with names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,7 +214,7 @@ enum Event {
         Vec<uuid::Uuid>,
         oneshot::Sender<Result<HashMap<String, String>>>,
     ),
-    Configure(Settings, mpsc::Sender<Result<()>>),
+    Configure(Settings, [bool; 2], mpsc::Sender<Result<()>>),
     Account(Option<(String, String)>, oneshot::Sender<Result<()>>),
     SettingsBlurred,
     ReserveRestart(Duration, mpsc::Sender<Option<OwnedRwLockWriteGuard<()>>>),
@@ -237,6 +247,7 @@ impl Event {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
     AccountChanged,
+    Synced,
     Formatting {
         run_id: uuid::Uuid,
         open: bool,
@@ -332,6 +343,7 @@ pub struct Status {
     pub epoch: uuid::Uuid,
     pub signed_in: bool,
     pub email: Option<String>,
+    pub sync_pending: bool,
     pub settings_warning: Option<String>,
     pub accessibility_trusted: bool,
     pub listener_running: bool,
@@ -399,6 +411,7 @@ struct State {
     paths: Paths,
     settings: Settings,
     settings_warning: Option<String>,
+    restore_pending: bool,
     dictionary: Arc<crate::dictionary::ProfileDictionary>,
     session: Arc<Session>,
     shortcut_errors: Vec<(String, String)>,
@@ -502,6 +515,7 @@ impl Engine {
             paths: profile,
             settings: Settings::default(),
             settings_warning: None,
+            restore_pending: false,
             dictionary: Arc::default(),
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
@@ -552,6 +566,22 @@ impl Engine {
     #[cfg(test)]
     fn protected_paths(&self) -> Result<Paths> {
         self.with_profile(|paths| Ok(paths.clone()))
+    }
+
+    pub fn request_history(&self, limit: usize) {
+        if let Ok(profile) = self.profile() {
+            profile
+                .session
+                .sync
+                .demand
+                .fetch_max(limit, std::sync::atomic::Ordering::Relaxed);
+            profile.session.sync.wake.notify_one();
+        }
+    }
+    pub fn request_sync(&self) {
+        if let Ok(profile) = self.profile() {
+            profile.session.sync.wake.notify_one();
+        }
     }
 
     fn profile(&self) -> Result<Profile> {
@@ -644,8 +674,12 @@ impl Engine {
 
     /// Saves and applies preferences.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
+        self.edit_settings(settings, [true, true])
+    }
+    /// Preserve shared preferences the form did not edit, even when a sync just arrived.
+    pub fn edit_settings(&self, settings: Settings, math_changes: [bool; 2]) -> Result<()> {
         let _activity = self.settings_activity()?;
-        self.request(|reply| Event::Configure(settings, reply))?
+        self.request(|reply| Event::Configure(settings, math_changes, reply))?
     }
     /// The verifier and one-time code stay in Rust.
     pub async fn sign_in(
@@ -738,6 +772,31 @@ impl State {
         }
     }
 
+    fn refresh_settings(&mut self) {
+        self.restore_pending =
+            crate::history::sync::restore(&self.paths, &mut self.settings).is_err();
+        if !self.restore_pending {
+            (self.ui)(UiEvent::Synced);
+        }
+    }
+
+    fn start_sync(&mut self, ports: &impl Ports) {
+        self.restore_pending = false;
+        if let Some(owner) = self.owner
+            && ports.backend().sync_enabled()
+        {
+            self.restore_pending =
+                crate::history::sync::restore(&self.paths, &mut self.settings).is_err();
+            crate::history::sync::start(
+                self.paths.clone(),
+                owner,
+                Arc::clone(&self.session),
+                ports.backend().clone(),
+                self.log.clone(),
+            );
+        }
+    }
+
     async fn switch_profile(&mut self, ports: &impl Ports, queue: &mut Queue) {
         self.epoch = uuid::Uuid::now_v7();
         self.owner = self.session.account().owner;
@@ -745,6 +804,7 @@ impl State {
         // Drain the previous recorder before looking for interrupted work.
         queue.reset().await;
         self.load_profile();
+        self.start_sync(ports);
         self.shortcut_mode = ShortcutMode::Global;
         self.bind(ports, Mode::Idle);
         (self.ui)(UiEvent::AccountChanged);
@@ -788,6 +848,29 @@ impl State {
             session: Arc::clone(&self.session),
             paths: self.paths.clone(),
         })
+    }
+
+    fn save_settings(
+        &self,
+        settings: &mut Settings,
+        [dictation, spell_check]: [bool; 2],
+    ) -> Result<()> {
+        if !dictation {
+            settings.math_dictation = self.settings.math_dictation;
+        }
+        if !spell_check {
+            settings.math_spell_check = self.settings.math_spell_check;
+        }
+        let save = || settings.save_profile(&self.device, &self.paths);
+        if self.owner.is_none() {
+            return save();
+        }
+        if crate::history::sync::settings(&self.paths, &self.settings, settings, save, || {
+            self.settings.save_profile(&self.device, &self.paths)
+        })? {
+            self.session.sync.wake.notify_one();
+        }
+        Ok(())
     }
 
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
@@ -835,6 +918,12 @@ impl State {
             Event::Status(reply) => {
                 let account = self.session.account();
                 let _ = reply.send(Status {
+                    sync_pending: self.restore_pending
+                        || self
+                            .session
+                            .sync
+                            .failed
+                            .load(std::sync::atomic::Ordering::Relaxed),
                     settings_warning: self.settings_warning.clone(),
                     epoch: self.epoch,
                     signed_in: account.owner.is_some() && account.owner == self.owner,
@@ -857,8 +946,8 @@ impl State {
                     version: crate::APP_VERSION,
                 });
             }
-            Event::Configure(settings, reply) => {
-                let result = settings.save_profile(&self.device, &self.paths).map(|()| {
+            Event::Configure(mut settings, math_changes, reply) => {
+                let result = self.save_settings(&mut settings, math_changes).map(|()| {
                     #[cfg(target_os = "macos")]
                     if settings.hotkeys != self.settings.hotkeys {
                         self.checked_wispr = None;
@@ -1000,7 +1089,7 @@ impl State {
         }
     }
 
-    fn check_listener(
+    fn maintain(
         &mut self,
         ports: &mut impl Ports,
         mode: Mode,
@@ -1030,6 +1119,9 @@ impl State {
                 Level::Error,
                 "Accessibility is off. Allow Duma in System Settings to use shortcuts.",
             ));
+        }
+        if self.restore_pending && mode == Mode::Idle {
+            self.refresh_settings();
         }
         false
     }
@@ -1228,6 +1320,7 @@ impl State {
         activity: Arc<RwLock<()>>,
     ) {
         self.initialize(&mut ports, startup);
+        self.start_sync(&ports);
         let mut quiet_since = Instant::now();
         let mut idle_since = None;
         let mut queue = Queue::new();
@@ -1235,8 +1328,9 @@ impl State {
         // An overlapped job's failure is held until the queue drains.
         let mut missed = false;
         let period = Duration::from_secs(1);
-        let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut maintenance =
+            tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let mut changes = self.session.subscribe();
             let account = changes.borrow().clone();
@@ -1286,8 +1380,12 @@ impl State {
                     continue;
                 }
                 event = rx.recv() => match event { Some(event) => event, None => return },
-                _ = check_keys.tick(), if startup == Startup::Normal => {
-                    disconnected |= self.check_listener(&mut ports, mode, queue.control.as_ref());
+                () = self.session.sync.changed.notified() => {
+                    self.refresh_settings();
+                    continue;
+                },
+                _ = maintenance.tick(), if startup == Startup::Normal => {
+                    disconnected |= self.maintain(&mut ports, mode, queue.control.as_ref());
                     continue;
                 }
                 () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed && mode == Mode::Idle => {

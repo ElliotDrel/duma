@@ -148,15 +148,15 @@ fn sync_preserves_edits_and_tombstones() {
         data,
         json!({"alias":"aky flow","term":"Akiflow","learned_from":null})
     );
-    Dictionary::apply_sync(b.path(), id, revision, data.clone()).unwrap();
+    Dictionary::apply_sync(b.path(), vec![(id, revision, data.clone())]).unwrap();
     assert_eq!(
         Dictionary::load(b.path()).unwrap().apply("AKY FLOW").0,
         "Akiflow"
     );
     Dictionary::change(a.path(), book.revision, Change::Remove { id }).unwrap();
     let (_, newer, removed) = Dictionary::sync_changes(a.path()).unwrap().pop().unwrap();
-    Dictionary::apply_sync(b.path(), id, newer, removed).unwrap();
-    Dictionary::apply_sync(b.path(), id, revision, data).unwrap();
+    Dictionary::apply_sync(b.path(), vec![(id, newer, removed)]).unwrap();
+    Dictionary::apply_sync(b.path(), vec![(id, revision, data)]).unwrap();
     assert!(Dictionary::load(b.path()).unwrap().entries.is_empty());
 }
 
@@ -177,9 +177,17 @@ fn snapshots_are_immutable_and_readable_during_a_write() {
     let profile = ProfileDictionary::open(root);
     let empty = profile.snapshot();
     let id = Uuid::now_v7();
-    Dictionary::apply_sync(root, id, Uuid::now_v7(), json!({"term":"Akiflow"})).unwrap();
+    Dictionary::apply_sync(root, vec![(id, Uuid::now_v7(), json!({"term":"Akiflow"}))]).unwrap();
     let first = profile.snapshot();
-    Dictionary::apply_sync(root, id, Uuid::now_v7(), Value::Null).unwrap();
+    // A malformed later entry must not publish or persist the preceding removal.
+    let invalid = vec![
+        (id, Uuid::now_v7(), Value::Null),
+        (Uuid::now_v7(), Uuid::now_v7(), json!({"term":false})),
+    ];
+    assert!(Dictionary::apply_sync(root, invalid).is_err());
+    assert!(std::sync::Arc::ptr_eq(&first, &profile.snapshot()));
+    assert_eq!(Dictionary::load(root).unwrap().entries[0].id, id);
+    Dictionary::apply_sync(root, vec![(id, Uuid::now_v7(), Value::Null)]).unwrap();
     let writer = WRITER.lock().unwrap();
     let last = profile.snapshot();
     drop(writer);

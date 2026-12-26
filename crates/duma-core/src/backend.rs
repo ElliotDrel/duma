@@ -23,9 +23,9 @@ const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const LOGOUT: &str = "/auth/v1/logout?scope=local";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
+#[cfg(test)]
 const NEWEST: &str =
     "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
-const NEWEST_DICTATION: &str = "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Latest {
@@ -201,6 +201,9 @@ impl From<reqwest::Error> for Error {
 }
 
 pub(crate) trait Backend: Clone + Send + Sync + 'static {
+    fn sync_enabled(&self) -> bool {
+        true
+    }
     fn load(&self) -> Result<Option<String>, Error>;
     fn save(&self, token: Option<&str>) -> Result<(), Error>;
     fn send(
@@ -264,6 +267,7 @@ impl Backend for Http {
             return Err(match response.status().as_u16() {
                 401 => Error::Unauthorized,
                 status @ (400 | 403 | 422) => Error::Rejected(status),
+                413 if path == crate::history::sync::RPC => Error::Rejected(413),
                 429 => Error::Limited,
                 408 | 504 => Error::Timeout,
                 _ => Error::Other,
@@ -344,6 +348,7 @@ pub(crate) struct Session {
     // Status must stay responsive while a token request is in flight.
     account: watch::Sender<Account>,
     cache: Mutex<Cache>,
+    pub(crate) sync: crate::history::sync::Signal,
     realtime: Mutex<()>,
 }
 impl Session {
@@ -369,6 +374,7 @@ impl Session {
                 revoked: false,
                 email: None,
             }),
+            sync: crate::history::sync::Signal::default(),
             realtime: Mutex::new(()),
             cache: Mutex::new(Cache {
                 refresh,
@@ -594,7 +600,7 @@ impl Session {
         self.cache.lock().await.secret = None;
     }
 
-    async fn request(
+    pub(crate) async fn request(
         self: &Arc<Self>,
         backend: &impl Backend,
         path: &str,
@@ -649,41 +655,134 @@ impl Session {
         self: &Arc<Self>,
         backend: &impl Backend,
         latest: Latest,
+        paths: &crate::paths::Paths,
+        log: &crate::log::EventLog,
         dictionary: &crate::dictionary::Dictionary,
     ) -> Result<Option<SavedRun>, Error> {
-        let path = if latest == Latest::Dictation {
-            NEWEST_DICTATION
-        } else {
-            NEWEST
-        };
-        let rows = self.request(backend, path, None, || {}).await?;
+        let owner = self.account().owner.ok_or(Error::SignedOut)?;
+        let root = paths.clone();
+        let local_timeout =
+            tokio::task::spawn_blocking(move || crate::history::local_model_failure(&root, latest))
+                .await
+                .map_err(|_| Error::Other)?
+                .map_err(|_| Error::Other)?;
+        let body = json!({"scope":crate::paths::Channel::current(),"dictation": latest==Latest::Dictation,"local_timeout":local_timeout});
+        let rows = self
+            .request(backend, "/rest/v1/rpc/latest_writing", Some(body), || {})
+            .await?;
         let Some(output) = rows[0]["output"].as_str() else {
             return Ok(None);
         };
         let id = uuid::Uuid::try_parse(rows[0]["id"].as_str().ok_or(Error::Other)?)
             .map_err(|_| Error::Other)?;
-        let mut text = crate::text::strip_wrapping(output);
-        let mut transcript = None;
-        // The server saves model output before the originating client validates it.
-        let spoken = rows[0]["input"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(Error::Other)?;
-        let preserved = dictionary.preserves(spoken, &text);
-        if rows[0]["mode"] == "dictate" {
-            transcript = Some(spoken.to_owned());
-            if !preserved || crate::text::dictation_guard(spoken, &text).is_err() {
-                text = dictionary.cleanup(spoken);
-            }
-        } else if !preserved || crate::text::spell_guard(spoken, &text).is_err() {
-            spoken.clone_into(&mut text);
+        let exact = rows[0]["exact"] == true;
+        let records = rows[0]["records"].as_array().ok_or(Error::Other)?;
+        let Some(source) = records
+            .iter()
+            .find(|r| r["kind"] == "run" && r["id"] == rows[0]["id"])
+            .map(|r| &r["data"])
+        else {
+            return Ok(None);
+        };
+        let outcome = &source["run"]["outcome"];
+        if source["event"] != "run_completed"
+            || source["run_id"] != rows[0]["id"]
+            || source["run"]["action"] != rows[0]["mode"]
+            || source["evidence"]["target"]["secure"] == true
+            || source["evidence"]["field"]["is_secure"] == true
+            || source["evidence"]["excluded"] == true
+            || source["evidence"]["target_at_paste"]["secure"] == true
+            || !source["evidence"]["source_run_id"].is_null()
+        {
+            return Ok(None);
         }
-        let text = dictionary.apply(&text).0;
+        let (text, transcript) = recovered_text(source, output, dictionary)?;
+        if latest == Latest::Dictation && transcript.is_none() {
+            return Ok(None);
+        }
+        if exact {
+            if outcome["status"] != "completed" || outcome["output_text"] != output {
+                return Ok(None);
+            }
+            let active = Arc::clone(self);
+            let records = records.clone();
+            let log = log.clone();
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lease = active.lease(Some(owner))?;
+                // A cancelled or lost terminal must not become a durable success on restart.
+                if log.flush().recv().is_err()
+                    || crate::engine::unresolved(&paths, id)
+                    || crate::history::find(&paths, id)?.is_some_and(|item| !item.eligible())
+                {
+                    anyhow::bail!("conflicting terminal");
+                }
+                crate::history::sync::cache_latest(&paths, records)
+            })
+            .await
+            .map_err(|_| Error::Other)?
+            .map_err(|_| Error::Other)?;
+        } else if local_timeout != Some(id)
+            || outcome["status"] != "failed"
+            || !matches!(outcome["stage"].as_str(), Some("polish" | "spell_check"))
+        {
+            return Ok(None);
+        }
         Ok((!text.trim().is_empty()).then_some(SavedRun {
             id,
             text,
             transcript,
         }))
+    }
+}
+
+// Completed rows already include approved local edits. Only late provider
+// responses need the same meaning checks as a live model reply.
+fn recovered_text(
+    source: &Value,
+    output: &str,
+    dictionary: &crate::dictionary::Dictionary,
+) -> Result<(String, Option<String>), Error> {
+    let exact = source["run"]["outcome"]["status"] == "completed";
+    let input = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(Error::Other)
+    };
+    let evidence = &source["evidence"];
+    let mut text = if exact {
+        output.to_owned()
+    } else {
+        crate::text::strip_wrapping(output)
+    };
+    match source["run"]["action"].as_str() {
+        Some("dictate") => {
+            let spoken = input(&evidence["transcript"]["text"])?;
+            if !exact {
+                if !dictionary.preserves(&spoken, &text)
+                    || crate::text::dictation_guard(&spoken, &text).is_err()
+                {
+                    text = dictionary.cleanup(&spoken);
+                }
+                text = dictionary.apply(&text).0;
+            }
+            Ok((text, Some(spoken)))
+        }
+        Some("spell_check") => {
+            if !exact {
+                let original = input(&evidence["spell_input"])?;
+                if !dictionary.preserves(&original, &text)
+                    || crate::text::spell_guard(&original, &text).is_err()
+                {
+                    text = original;
+                }
+                text = dictionary.apply(&text).0;
+            }
+            Ok((text, None))
+        }
+        Some("solve_math") if exact => Ok((text, None)),
+        _ => Err(Error::Other),
     }
 }
 

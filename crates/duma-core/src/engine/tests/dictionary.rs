@@ -313,7 +313,7 @@ fn rejected_cloud_output_uses_the_same_saved_spelling() {
     let rig = Rig::new();
     save(&rig, "eBay", None);
     rig.fake.world().newest = Some(Ok(cloud_dictation(
-        Uuid::now_v7(),
+        timed_out_model(&rig, "dictate", "eBay is down"),
         "eBay is down",
         "eBay is working",
     )));
@@ -330,7 +330,27 @@ fn recovered_polish_expands_only_the_writers_shortcuts() {
     ] {
         let rig = Rig::new();
         save(&rig, "Akiflow", Some("aky flow"));
-        rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), spoken, answer)));
+        let id = timed_out_model(&rig, "dictate", spoken);
+        rig.fake.world().newest = Some(Ok(cloud_dictation(id, spoken, answer)));
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+}
+
+#[test]
+fn recovered_spelling_applies_shortcuts_but_completed_text_is_exact() {
+    for (late, expected) in [(true, "Open Akiflow."), (false, "Open aky flow.")] {
+        let rig = Rig::new();
+        save(&rig, "Akiflow", Some("aky flow"));
+        let input = "open aky flow";
+        let id = if late {
+            timed_out_model(&rig, "spell_check", input)
+        } else {
+            Uuid::now_v7()
+        };
+        rig.fake.world().newest = Some(Ok(json!({
+            "id":id,"mode":"spell_check","input":input,"output":"Open aky flow."
+        })));
         rig.press(Action::PasteLast);
         rig.assert_pasted(&rig.finish(), expected);
     }

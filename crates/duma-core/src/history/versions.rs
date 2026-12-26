@@ -1,5 +1,5 @@
 //! Immutable steps belong to the run. Only the writer's choice changes.
-use super::{HashMap, HistoryItem, Paths, Uuid, Value, io, require_run};
+use super::{HashMap, HistoryItem, Paths, Uuid, Value, io, open, require_run};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -14,18 +14,11 @@ pub enum Version {
 // neither hide the rest of History nor silently change what gets pasted.
 type Choices = HashMap<String, (String, Option<usize>)>;
 
-fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
-    let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS choices (root TEXT PRIMARY KEY, run TEXT NOT NULL, edits INTEGER NOT NULL, revision TEXT NOT NULL);")?;
-    Ok(db)
-}
-
 pub(super) fn choices(paths: &Paths) -> io::Result<Choices> {
     if !paths.root.join("history.sqlite3").try_exists()? {
         return Ok(HashMap::new());
     }
-    let db = preferences(paths).map_err(io::Error::other)?;
+    let db = open(paths).map_err(io::Error::other)?;
     // Preserve legacy raw preferences without rewriting or deleting them.
     db.prepare(
         "SELECT root, run, edits FROM choices UNION ALL
@@ -48,7 +41,8 @@ impl HistoryItem {
         matches!(
             self.outcome.as_str(),
             "confirmed" | "unverified" | "not_pasted"
-        ) && !self.text.is_empty()
+        ) && !(self.paste_source == super::PasteSource::Synced && self.outcome == "not_pasted")
+            && !self.text.is_empty()
     }
 
     pub(super) fn select(&mut self, choices: &Choices) {
@@ -100,7 +94,7 @@ fn apply(paths: &Paths, id: Uuid, version: Version, revision: Uuid) -> io::Resul
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(invalid)?;
     let edits = u8::try_from(edits).map_err(io::Error::other)?;
-    preferences(paths).and_then(|db| db.execute(
+    open(paths).and_then(|db| db.execute(
         "INSERT INTO choices(root, run, edits, revision) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(root) DO UPDATE SET run=excluded.run, edits=excluded.edits, revision=excluded.revision
          WHERE excluded.revision > choices.revision",
@@ -282,7 +276,7 @@ mod tests {
             "evidence":{"spell_input":"helo"}});
         std::fs::write(paths.logs().join("duma-2026-12-25.jsonl"), row.to_string()).unwrap();
         set_version(&paths, id, Version::Polished).unwrap();
-        let db = preferences(&paths).unwrap();
+        let db = open(&paths).unwrap();
         for mask in [2, -1, 256] {
             db.execute("UPDATE choices SET edits=?1", [mask]).unwrap();
             let item = require_run(&paths, id).unwrap();
