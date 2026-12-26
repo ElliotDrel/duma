@@ -82,6 +82,7 @@ struct Device {
     microphone: Option<String>,
     show_menu_bar_icon: bool,
     hotkeys: Option<Hotkeys>,
+    capture: Option<Capture>,
 }
 
 impl Settings {
@@ -98,6 +99,9 @@ impl Settings {
         };
         if path.try_exists()? {
             let prefs: Device = serde_json::from_slice(&std::fs::read(path)?)?;
+            if let Some(capture) = prefs.capture {
+                settings.capture = capture;
+            }
             settings.microphone = prefs.microphone;
             settings.show_menu_bar_icon = prefs.show_menu_bar_icon;
             if let Some(mut keys) = prefs.hotkeys {
@@ -119,11 +123,21 @@ impl Settings {
             microphone: self.microphone.clone(),
             show_menu_bar_icon: self.show_menu_bar_icon,
             hotkeys: Some(self.hotkeys.clone()),
+            capture: Some(self.capture.clone()),
         };
         let tmp = device.root.join("device.json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&prefs)?)?;
-        std::fs::rename(tmp, device.root.join("device.json"))?;
-        self.save(&paths.settings())
+        // Stage shared choices first but never publish them on a failed account save.
+        let path = paths.settings();
+        let previous = std::fs::read(&path)?;
+        self.save(&path)?;
+        if let Err(error) = std::fs::rename(tmp, device.root.join("device.json")) {
+            let rollback = path.with_extension("json.tmp");
+            std::fs::write(&rollback, previous)?;
+            std::fs::rename(rollback, path)?;
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Preserve malformed files before offering temporary defaults.
@@ -201,6 +215,41 @@ mod tests {
             .unwrap();
             assert_eq!(Settings::load(&path).unwrap().hotkeys.solve_math, expected);
         }
+    }
+
+    #[test]
+    fn migration_preserves_capture_and_failed_profile_saves_keep_both_files() {
+        use crate::paths::Paths;
+        let dir = tempfile::tempdir().unwrap();
+        let device = Paths {
+            root: dir.path().to_owned(),
+        };
+        let profile = device.scoped(Some(uuid::Uuid::now_v7()));
+        profile.ensure().unwrap();
+        let mut before = Settings::default();
+        before.capture.save_audio = false;
+        before.capture.excluded_apps.push("Private".into());
+        before.save(&device.settings()).unwrap();
+        let mut current = Settings::profile(&device, &profile).unwrap();
+        assert_eq!(current.capture, before.capture);
+        current.save_profile(&device, &profile).unwrap();
+        let saved = std::fs::read(device.root.join("device.json")).unwrap();
+        let original = std::fs::read(profile.settings()).unwrap();
+        current.microphone = Some("changed".into());
+        current.math_spell_check = true;
+        std::fs::create_dir(profile.settings().with_extension("json.tmp")).unwrap();
+        assert!(current.save_profile(&device, &profile).is_err());
+        assert_eq!(
+            std::fs::read(device.root.join("device.json")).unwrap(),
+            saved
+        );
+        assert_eq!(std::fs::read(profile.settings()).unwrap(), original);
+        let other = device.scoped(Some(uuid::Uuid::now_v7()));
+        other.ensure().unwrap();
+        assert_eq!(
+            Settings::profile(&device, &other).unwrap().capture,
+            before.capture
+        );
     }
 
     #[test]

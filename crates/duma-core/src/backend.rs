@@ -366,6 +366,17 @@ impl Session {
         self.account.borrow().clone()
     }
 
+    /// Keep revocation serialized with a single synchronous local effect.
+    /// Never hold this across an await, engine request or another session lookup.
+    pub(crate) fn lease(
+        &self,
+        owner: Option<uuid::Uuid>,
+    ) -> anyhow::Result<watch::Ref<'_, Account>> {
+        let account = self.account.borrow();
+        anyhow::ensure!(!account.revoked && account.owner == owner, SIGN_IN);
+        Ok(account)
+    }
+
     pub(crate) fn subscribe(&self) -> watch::Receiver<Account> {
         self.account.subscribe()
     }

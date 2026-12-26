@@ -869,7 +869,8 @@ impl<P: Ports> Job<P> {
             !target.info.is_secure,
             "Duma won’t paste into a password field."
         );
-        ensure!(self.current(), backend::SIGN_IN);
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
             self.ports.clipboard(text)?;
             bail!(

@@ -81,9 +81,9 @@ async fn recent_history(
 ) -> CommandResult<Vec<history::HistoryItem>> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
-    let rows = history::list(&engine.protected_paths().map_err(err)?, limit).map_err(err)?;
-    engine.protected_paths().map_err(err)?;
-    Ok(rows)
+    engine
+        .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -94,7 +94,9 @@ async fn set_version(
     version: history::Version,
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
-    history::set_version(&engine.protected_paths().map_err(err)?, id, version).map_err(err)?;
+    engine
+        .with_profile(|paths| history::set_version(paths, id, version).map_err(Into::into))
+        .map_err(err)?;
     engine.log_event(
         "history_version",
         serde_json::json!({"source_run_id": id, "version": version}),
@@ -112,7 +114,8 @@ async fn save_feedback(
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
-    history::save_feedback(&engine.protected_paths().map_err(err)?, id, &feedback)
+    engine
+        .with_profile(|paths| history::save_feedback(paths, id, &feedback).map_err(Into::into))
         .inspect_err(|error| {
             engine.log_event(
                 "feedback_save_failed",
@@ -122,7 +125,6 @@ async fn save_feedback(
             );
         })
         .map_err(err)?;
-    engine.protected_paths().map_err(err)?;
     let other = if window.label() == "overlay" {
         "main"
     } else {
@@ -157,10 +159,9 @@ async fn attach_feedback(
     };
     let engine = engine.scoped(uuid::Uuid::parse_str(header("x-epoch")?).map_err(err)?);
     engine.flush_log();
-    let file =
-        history::attach(&engine.protected_paths().map_err(err)?, id, &name, bytes).map_err(err)?;
-    engine.protected_paths().map_err(err)?;
-    Ok(file)
+    engine
+        .with_profile(|paths| history::attach(paths, id, &name, bytes).map_err(Into::into))
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -172,11 +173,13 @@ async fn open_attachment(
     attachment_id: uuid::Uuid,
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
-    let paths = engine.protected_paths().map_err(err)?;
-    history::require_run(&paths, id).map_err(err)?;
-    let file = history::attachment(&paths, id, attachment_id).map_err(err)?;
-    engine.protected_paths().map_err(err)?;
-    app.opener().reveal_item_in_dir(file).map_err(err)
+    engine
+        .with_profile(|paths| {
+            history::require_run(paths, id)?;
+            let file = history::attachment(paths, id, attachment_id)?;
+            app.opener().reveal_item_in_dir(file).map_err(Into::into)
+        })
+        .map_err(err)
 }
 
 static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -203,10 +206,10 @@ fn feedback_pending(
     pending: bool,
 ) {
     let engine = engine.scoped(epoch);
-    if engine.protected_paths().is_err() {
-        return;
-    }
-    pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+    let _ = engine.with_profile(|_| {
+        pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
 }
 
 fn pending_feedback() -> Option<&'static str> {
@@ -252,20 +255,21 @@ fn copy_result(
     text: &str,
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
-    let item = history::require_run(&engine.protected_paths().map_err(err)?, id).map_err(err)?;
-    let valid = match side {
-        "final" => item.text == text,
-        "original" => {
-            item.original.as_deref() == Some(text)
-                || (item.action == "spell_check" && item.original.is_none())
+    let result = engine.with_profile(|paths| {
+        let item = history::require_run(paths, id)?;
+        let valid = match side {
+            "final" => item.text == text,
+            "original" => {
+                item.original.as_deref() == Some(text)
+                    || (item.action == "spell_check" && item.original.is_none())
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(std::io::Error::other("Invalid copy choice").into());
         }
-        _ => false,
-    };
-    if !valid {
-        return Err("Invalid copy choice".into());
-    }
-    engine.protected_paths().map_err(err)?;
-    let result = duma_core::platform::set_clipboard_text(text);
+        duma_core::platform::set_clipboard_text(text)
+    });
     engine.log_event(
         "history_copy",
         serde_json::json!({
@@ -293,9 +297,13 @@ async fn recording_audio(
     id: String,
 ) -> CommandResult<tauri::ipc::Response> {
     let engine = engine.scoped(epoch);
-    let bytes = history::audio(&engine.protected_paths().map_err(err)?, &id).map_err(err)?;
-    engine.protected_paths().map_err(err)?;
-    Ok(tauri::ipc::Response::new(bytes))
+    engine
+        .with_profile(|paths| {
+            history::audio(paths, &id)
+                .map(tauri::ipc::Response::new)
+                .map_err(Into::into)
+        })
+        .map_err(err)
 }
 
 #[tauri::command]

@@ -8,19 +8,24 @@ test("switching accounts unmounts the view and rejects late playback and queued 
   const actions = [];
   globalThis.window = { crypto, location: { reload: () => actions.push("reload") } };
   const playback = Promise.withResolvers();
+  const feedback = Promise.withResolvers();
   mockIPC((command, args) => {
     if (command === "status") return { epoch: "session-a" };
     assert.equal(args.epoch, "session-a");
     actions.push(command);
     if (command === "recording_audio") return playback.promise;
+    if (command === "save_feedback") return feedback.promise;
   }, { shouldMockEvents: true });
 
   await startSession(() => () => actions.push("unmount"));
   const audio = api.audio("run-a");
+  const save = api.feedback("run-a", { helpful: true, note: "private" });
   await emit("duma://account-changed");
   playback.resolve(new ArrayBuffer(4));
   await assert.rejects(audio, /Account changed/);
+  feedback.resolve();
+  await assert.rejects(save, /Account changed/);
   await assert.rejects(api.feedback("run-a", { helpful: true, note: "private" }), /Account changed/);
   assert.equal(currentEpoch(), "");
-  assert.deepEqual(actions, ["recording_audio", "unmount", "reload"]);
+  assert.deepEqual(actions, ["recording_audio", "save_feedback", "unmount", "reload"]);
 });

@@ -108,13 +108,15 @@ pub(super) fn feedback_editor(
     window: tauri::WebviewWindow,
     editing: bool,
 ) {
-    if window.label() != LABEL || engine.scoped(epoch).protected_paths().is_err() {
-        return;
-    }
-    if editing {
-        show_editor(window.app_handle());
-    } else {
-        close(window.app_handle());
+    if window.label() == LABEL {
+        let _ = engine.scoped(epoch).with_profile(|_| {
+            if editing {
+                show_editor(window.app_handle());
+            } else {
+                close(window.app_handle());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -124,6 +126,7 @@ pub(super) fn show_editor(app: &AppHandle) {
 }
 
 pub(super) fn close(app: &AppHandle) {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     EDITING.store(false, Ordering::SeqCst);
     if BUSY.load(Ordering::SeqCst) {
         show(app, None);
@@ -133,9 +136,12 @@ pub(super) fn close(app: &AppHandle) {
 }
 
 fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let Some(window) = handle.get_webview_window(LABEL) else {
             return;
         };
