@@ -33,7 +33,7 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
-Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## History and recovery
 
@@ -49,7 +49,11 @@ On a changed dictation, **Remove AI Polish** switches to the raw transcript. **A
 
 Small edits appear inline. When most of a sentence changes, History shows the old and new sentences on separate lines. Click either thumb in the paste pill or History to save a rating immediately. Add an optional note, paste a screenshot or attach files. **Done** saves the note. Duma also saves a local backup every 15 seconds and on leaving the editor. While you write a note, new recording and paste status appears beside the rating buttons. Your note stays attached to the result you rated. You can edit feedback in History. Duma does not track what you type after it pastes.
 
-History and recordings stay on the computer when you sign out, and anyone who signs in to Duma under the same computer account can see them ([#62](https://github.com/ElliotDrel/duma/issues/62)). For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
+Signing out stops pending actions and hides your History, recordings, saved feedback and attachments in Duma. Sign back in with the same account on this computer to recover them. Your microphone, shortcuts, recording preference and excluded apps stay with the device. Duma removes the local credential first. It also requests server logout when it has an access token. Closing Duma or losing the connection may leave that server session active. Anyone with access to your computer account can still read local files directly.
+
+Duma keeps older records without a verified owner separate. They stay on disk and do not appear in your account. Math solved while signed out also stays separate.
+
+For older spell checks missing their original selection, Duma looks up matching inputs in your signed-in account. **Pasted** means Duma observed the exact replacement. **Paste sent** means Duma sent the shortcut but couldn’t verify the text. Check the field before trying again.
 
 If automatic insertion fails outside a password field, look for **Not pasted** in History. Duma blocks insertion into known password fields and omits the prepared text from that History entry. For a **Not pasted** result, click the text to copy it, or focus the right field and press **⌃⌘V** to retry the latest result. Duma never retries a paste on its own.
 

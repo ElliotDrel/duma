@@ -101,6 +101,17 @@ impl Paths {
         }
     }
 
+    /// No account, including the first login, inherits the legacy channel root.
+    #[must_use]
+    pub fn scoped(&self, owner: Option<uuid::Uuid>) -> Self {
+        Self {
+            root: match owner {
+                Some(id) => self.root.join("accounts").join(id.to_string()),
+                None => self.root.join("unowned"),
+            },
+        }
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.root.join("settings.json")
     }
