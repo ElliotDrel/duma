@@ -27,7 +27,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 pub use insert::{
-    ClipboardAfter, InsertReport, PasteOutcome, capture_selection_via_clipboard, insert_text,
+    ClipboardAfter, ClipboardTimings, InsertReport, PasteOutcome, capture_selection_via_clipboard,
+    insert_text,
 };
 use native::ClipboardSnapshot;
 pub use native::{
