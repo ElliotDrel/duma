@@ -63,26 +63,28 @@ test('partial failure, cancellation and timeout stay separate from successful re
 
 test('Copy waits separate observed changes, expired polls and incomplete legacy records', async () => {
   const rows = [
-    { copy_observed_wait_ms: 12, read_ms: 0 },
-    { copy_observed_wait_ms: 408, read_ms: 2, restore_ms: 6 },
-    { copy_timeout_ms: 403, send_shortcut_ms: 5 },
-    { copy_wait_ms: 19, read_ms: 0 },
-    { copy_wait_ms: 405 },
-    { copy_timeout_ms: null, copy_wait_ms: -1, PRIVATE_ms: 3 },
-    { copy_observed_wait_ms: 'PRIVATE' },
-  ].map((copy_timings, i) => ({
+    [{ copy_observed_wait_ms: 12, read_ms: 0 }],
+    // Error text can describe a later failure or contradict the structured measurement.
+    [{ copy_observed_wait_ms: 408, read_ms: 2, restore_ms: 6 }, 'Copy timed out'],
+    [{ copy_timeout_ms: 403, send_shortcut_ms: 5 }, 'Clipboard changed'],
+    [{ copy_wait_ms: 19, read_ms: 0 }, 'PRIVATE read failure'],
+    [{ copy_wait_ms: 405 }, 'Copy timed out'],
+    [{ copy_timeout_ms: null, copy_wait_ms: -1, PRIVATE_ms: 3 }, 'Unexpected error'],
+    [{ copy_observed_wait_ms: 'PRIVATE' }, 'Clipboard changed'],
+  ].map(([copy_timings, error]) => ({
     event: 'run_completed',
-    run: { action: 'spell_check', outcome: { status: i ? 'failed' : 'completed', error: 'PRIVATE' } },
+    run: { action: 'spell_check', outcome: error ? { status: 'failed', error } : { status: 'completed' } },
     evidence: { copy_timings },
   }));
-  const { spell_check: { stages_ms: s } } = await summarize(rows);
+  const report = await summarize(rows);
+  const s = report.spell_check.stages_ms;
   assert.deepEqual(s.copy_wait, { n: 3, median: 19, p95: 408 });
   assert.deepEqual(s.copy_timeout, { n: 1, median: 403, p95: 403 });
   assert.deepEqual(s.copy_wait_unknown, { n: 1, median: 405, p95: 405 });
   assert.equal(s.copy_restore.median, 6);
   assert.equal(s.copy_send_shortcut.median, 5);
   assert.equal(s.copy_copy_wait, undefined);
-  assert.equal(JSON.stringify(s).includes('PRIVATE'), false);
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|Copy timed out|Clipboard changed|Unexpected error/);
 });
 
 test('partial rows do not obscure separate focus and selection samples', async () => {
