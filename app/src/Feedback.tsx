@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, currentEpoch, invoke, type Rating } from "./api";
 import { keyboard } from "./keyboard";
+import { reviewFeedback } from "./review";
 import "./feedback.css";
 
 // Each webview has one native close guard, even if several History rows are open.
@@ -36,13 +37,17 @@ type Props = {
   backupNote?: Rating | null;
   compact?: boolean;
   onEditing?: (editing: boolean) => void;
+  onViewDraft?: (mask: number) => void;
 };
 
-export function Feedback({ id, version, initial, backupNote, compact = false, onEditing }: Props) {
+type Opening = "loading" | "unavailable" | { mask: number; text: string | null; show?: boolean };
+
+export function Feedback({ id, version, initial, backupNote, compact = false, onEditing, onViewDraft }: Props) {
   const orphanKey = id + ":" + (version ?? "final");
   const orphan = orphans.get(orphanKey);
   const [shortcut, setShortcut] = useState("");
   const [rating, setRating] = useState(orphan ?? initial);
+  const [opening, setOpening] = useState<Opening>();
   const [editing, setEditing] = useState(!!orphan);
   const [prompt, setPrompt] = useState(false);
   const [replacement, setReplacement] = useState<{ prior: Rating; purpose: "rating" | "submit" }>();
@@ -113,17 +118,41 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     return writes.current;
   }
 
-  function edit(helpful: boolean) {
-    if (!editing && local.current) change({ ...local.current, version, helpful: rating?.helpful ?? helpful });
+  async function edit(helpful: boolean) {
+    let mask = draft.current?.version ?? version;
+    if (!editing) {
+      // Pin the row while checking for a backup created in the other window.
+      // Never fetch the result on the delivery path or expose a second editor.
+      setOpening("loading");
+      onEditing?.(true);
+      try {
+        const item = await api.feedbackResult(id);
+        if (!mounted.current) return;
+        if (item.id !== id) throw new Error("Result unavailable");
+        const target = reviewFeedback(item, version);
+        if (target.conflict !== undefined) {
+          setOpening({ mask: target.conflict, text: item.variants[target.conflict] });
+          return;
+        }
+        mask = target.version;
+        local.current = target.draft;
+        draft.current = saved.current = committed.current = target.rated;
+        setRating(target.rated);
+        if (target.draft) change({ ...target.draft, version: mask, helpful: target.rated?.helpful ?? helpful });
+        setOpening(undefined);
+      } catch {
+        if (mounted.current) setOpening("unavailable");
+        return;
+      }
+    }
     if (draft.current?.helpful !== helpful) {
-      change({ note: "", ...draft.current, version, helpful });
+      change({ note: "", ...draft.current, version: mask, helpful });
       void save("rating");
     }
     if (!helpful) void api.settings().then(settings => {
       setShortcut(keyboard.display(settings.hotkeys.dictate));
     }).catch(() => setShortcut(""));
     setEditing(true);
-    onEditing?.(true);
     setPrompt(false);
     textarea.current?.focus();
   }
@@ -151,7 +180,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     if (!current || uploading.current) return;
     await writes.current;
     try {
-      await api.feedback(id, current, "discard", local.current ?? null);
+      await api.discardDraft(id, local.current);
       if (draft.current !== current) return;
       local.current = null;
       saved.current = committed.current;
@@ -167,6 +196,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     orphans.delete(orphanKey);
     guard(id, false);
     setPrompt(false);
+    setOpening(undefined);
     setEditing(false);
     onEditing?.(false);
   }
@@ -206,21 +236,27 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   }, [id]);
 
   useEffect(() => {
-    if (editing || pending.has(id)) return;
+    if (opening || editing || pending.has(id)) return;
     local.current = backupNote;
     draft.current = committed.current = saved.current = initial;
     setRating(initial);
   }, [initial, backupNote]);
 
   useEffect(() => {
-    receive.set(id, (next, discarded) => {
-      if (editing && !discarded) return;
-      if (next && next.version !== version) {
-        if (!editing && !pending.has(id)) {
-          committed.current = draft.current = saved.current = null;
-          setRating(null);
-        }
-        return;
+    let revision = 0;
+    receive.set(id, async (next, discarded) => {
+      if (opening || (editing && !discarded)) return;
+      const request = ++revision;
+      if (compact && !editing && next) {
+        // Native saves resolve the pill's implicit final version to a number.
+        // Refresh only on an actual edit, and ignore out-of-order responses.
+        try {
+          const item = await api.feedbackResult(id);
+          if (request !== revision || item.id !== id) return;
+          next = reviewFeedback(item).rated;
+        } catch { return; }
+      } else if (next && next.version !== (version ?? draft.current?.version)) {
+        next = null;
       }
       if (discarded) {
         const previous = local.current;
@@ -239,8 +275,8 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       draft.current = committed.current = saved.current = next;
       setRating(next);
     });
-    return () => { receive.delete(id); };
-  }, [id, editing, version]);
+    return () => { revision++; receive.delete(id); };
+  }, [id, opening, editing, compact, version]);
 
   useEffect(() => {
     if (!editing) return;
@@ -280,7 +316,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     setFileError("");
     for (const file of files) {
       try {
-        const attachment = await api.attach(id, file);
+        const attachment = await api.attach(id, file, draft.current?.version);
         const current = draft.current!;
         change({ ...current, attachments: [...current.attachments ?? [], attachment] });
         await save();
@@ -294,6 +330,26 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     guard(id, pending.has(id) || draft.current !== saved.current);
     textarea.current?.focus();
   }
+
+  if (opening) return <div className={compact ? "feedback-compact" : "feedback-history"}>
+    <div className="feedback-note" role="status">
+      {opening === "loading" ? "Checking draft…" : <>
+        <div className="feedback-actions">
+          <button autoFocus onClick={close}>Close</button>
+          {typeof opening === "object" && !opening.show && <button onClick={() => {
+            if (!onViewDraft) setOpening({ ...opening, show: true });
+            else { close(); onViewDraft(opening.mask); }
+          }}>View draft version</button>}
+        </div>
+        {opening === "unavailable" ? "Result unavailable. Check History." :
+          <div className="result-comparison">
+            {opening.show ? <><strong>Draft version</strong><p>{opening.text ?? "Version unavailable."}</p></> :
+              "This result has a draft on another version. "}
+            Finish the draft in History first.
+          </div>}
+      </>}
+    </div>
+  </div>;
 
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">

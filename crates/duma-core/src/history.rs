@@ -49,8 +49,15 @@ pub fn attachment(paths: &Paths, run: Uuid, id: Uuid) -> io::Result<PathBuf> {
 }
 
 /// Isolate files by run and attachment. The original name is never a path.
-pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<Uuid> {
-    require_run(paths, run)?;
+pub fn attach(
+    paths: &Paths,
+    run: Uuid,
+    version: Option<usize>,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<Uuid> {
+    let item = require_run(paths, run)?;
+    protect_draft(&item, rated_version(&item, version)?)?;
     if std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())
@@ -771,10 +778,10 @@ mod tests {
         let rating: Feedback = serde_json::from_str(r#"{"helpful":false,"note":"typo"}"#).unwrap();
         assert_eq!(rating.attachments, Vec::new());
         for name in ["../bad", "/", "a/b", ".", "..", ""] {
-            assert!(attach(&paths, run, name, b"").is_err());
+            assert!(attach(&paths, run, None, name, b"").is_err());
         }
         for bytes in [b"first", b"other"] {
-            let id = attach(&paths, run, "é.png", bytes).unwrap();
+            let id = attach(&paths, run, None, "é.png", bytes).unwrap();
             assert_eq!(
                 fs::read(attachment_dir(&paths, run, id).join("é.png")).unwrap(),
                 bytes

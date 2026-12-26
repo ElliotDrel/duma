@@ -4002,7 +4002,7 @@ async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
     a.flush_log();
     let paths = a.protected_paths().unwrap();
     let wav = history::audio(&paths, &id.to_string()).unwrap();
-    let file = history::attach(&paths, id, "note.png", b"synthetic").unwrap();
+    let file = history::attach(&paths, id, None, "note.png", b"synthetic").unwrap();
     let feedback = history::Feedback {
         version: None,
         helpful: true,
@@ -4034,7 +4034,7 @@ async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
     b.flush_log();
     assert!(history::recent(&other).unwrap().is_empty());
     assert!(history::require_run(&other, id).is_err());
-    assert!(history::attach(&other, id, "note.png", b"x").is_err());
+    assert!(history::attach(&other, id, None, "note.png", b"x").is_err());
     assert!(history::save_feedback(&other, id, &feedback).is_err());
     assert!(!other.root.join("pending").exists());
     assert!(history::audio(&other, &id.to_string()).is_err());

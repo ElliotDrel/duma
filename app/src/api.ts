@@ -103,18 +103,26 @@ export const api = {
   revealFolder: (folder: "logs" | "data") => invoke<void>("reveal_folder", { folder }),
   recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
   setVersion: (id: string, version: { edits: number }) => invoke<void>("set_version", { id, version }),
-  attach: async (id: string, file: File): Promise<Attachment> => {
+  attach: async (id: string, file: File, version?: number): Promise<Attachment> => {
     const name = file.name || "Screenshot.png";
     const initial = epoch;
     const attachment = await nativeInvoke<string>("attach_feedback", await file.arrayBuffer(), {
-      headers: { "x-epoch": initial, "x-run-id": id, "x-file-name": encodeURIComponent(name) },
+      headers: {
+        "x-epoch": initial, "x-run-id": id, "x-file-name": encodeURIComponent(name),
+        "x-feedback-version": String(version ?? "final"),
+      },
     });
     if (epoch !== initial) throw new Error("Account changed");
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
   feedbackResult: (id: string) => invoke<HistoryItem>("feedback_result", { id }),
-  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit" | "discard", expected?: Rating | null) => invoke<Rating | null>("save_feedback", { id, feedback, purpose, expected }),
+  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit", expected?: Rating | null) =>
+    invoke<Rating | null>("save_feedback", { id, feedback, purpose, expected }),
+  discardDraft: async (id: string, backup?: Rating | null) => {
+    // Before the first successful backup this editor owns nothing on disk.
+    if (backup) await invoke("save_feedback", { id, feedback: backup, purpose: "discard", expected: backup });
+  },
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
   retry: (id: string, mode: "full" | NonNullable<HistoryItem["text_retry"]>) => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),

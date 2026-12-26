@@ -132,12 +132,12 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     let other = profile(&first, b);
     let id = local(&writer)?;
     let image = png()?;
-    let shot = history::attach(&writer, id, "capture.png", &image)?;
-    let disguised = history::attach(&writer, id, "fake.png", b"RIFFLOCAL_ONLY")?;
+    let shot = history::attach(&writer, id, None, "capture.png", &image)?;
+    let disguised = history::attach(&writer, id, None, "fake.png", b"RIFFLOCAL_ONLY")?;
     let mut trailing = image.clone();
     trailing.extend(b"RIFFLOCAL_ONLY");
     assert!(!super::files::permitted("fake.png", &trailing));
-    let _ = history::attach(&writer, id, "abandoned.png", &image)?;
+    let _ = history::attach(&writer, id, None, "abandoned.png", &image)?;
     let mut note = Feedback {
         version: Some(1),
         helpful: false,
@@ -511,6 +511,8 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
     };
     history::submit_feedback(&p, id, &preview, history::Submission::Rating, None)?;
     assert!(history::backup_feedback(&p, id, &preview).is_err());
+    assert!(history::attach(&p, id, preview.version, "blocked.txt", b"blocked").is_err());
+    assert!(!p.root.join("feedback").join(id.to_string()).exists());
     assert!(history::submit_feedback(&p, id, &preview, history::Submission::Note, None).is_err());
     let item = history::require_run(&p, id)?;
     assert_eq!(item.feedback, Some(preview.clone()));
@@ -520,6 +522,11 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
     assert!(history::submit_feedback(&p, id, &preview, history::Submission::Rating, None).is_err());
     history::discard_draft(&p, id, Some(&vote))?;
     assert!(history::require_run(&p, id)?.draft.is_none());
+    preview.version = Some(0);
+    history::backup_feedback(&p, id, &preview)?;
+    assert!(history::attach(&p, id, None, "blocked.txt", b"blocked").is_err());
+    assert!(history::attach(&p, id, Some(0), "allowed.txt", b"allowed").is_ok());
+    assert_eq!(history::require_run(&p, id)?.draft, Some(preview));
     Ok(())
 }
 
@@ -625,8 +632,8 @@ fn discard_requires_the_same_draft_and_keeps_submitted_attachments() -> Result<(
     let root = tempfile::tempdir()?;
     let p = profile(&root, Uuid::now_v7());
     let id = local(&p)?;
-    let keep = history::attach(&p, id, "saved.txt", b"saved")?;
-    let drop_id = history::attach(&p, id, "draft.txt", b"draft")?;
+    let keep = history::attach(&p, id, None, "saved.txt", b"saved")?;
+    let drop_id = history::attach(&p, id, None, "draft.txt", b"draft")?;
     let saved = Feedback {
         version: Some(1),
         helpful: true,

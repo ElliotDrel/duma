@@ -56,6 +56,13 @@ export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: numbe
   return original ? 0 : chosen;
 }
 
-export function forVersion(value: Rating | null | undefined, version: number | undefined, prepared: number) {
-  return value && (value.version ?? prepared) === (version ?? prepared) ? value : null;
+// The pill and legacy notes have no explicit mask. Both refer to delivery,
+// even after another preview becomes preferred in History.
+export function reviewFeedback(item: Pick<HistoryItem, "variants" | "feedback" | "draft">, preview?: number) {
+  const prepared = item.variants.length ? item.variants.length - 1 : undefined;
+  const version = preview ?? prepared;
+  const matches = (value?: Rating | null) => value && (value.version ?? prepared) === version ? value : null;
+  const draft = matches(item.draft);
+  const conflict = item.draft && !draft ? item.draft.version ?? prepared : undefined;
+  return { version, rated: matches(item.feedback), draft, conflict };
 }

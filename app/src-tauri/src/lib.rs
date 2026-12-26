@@ -149,6 +149,9 @@ async fn set_version(
     Ok(())
 }
 
+// Both windows can back up, discard or attach to the same run.
+static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
 async fn save_feedback(
     window: tauri::WebviewWindow,
@@ -159,8 +162,6 @@ async fn save_feedback(
     purpose: String,
     expected: Option<history::Feedback>,
 ) -> CommandResult<Option<history::Feedback>> {
-    // Serialize attachment checks and discard cleanup across the two webviews.
-    static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let engine = engine.scoped(epoch);
     engine.flush_log();
     let _writer = FEEDBACK_WRITES
@@ -250,6 +251,10 @@ async fn attach_feedback(
             .ok_or_else(|| format!("Missing {name}"))
     };
     let id = uuid::Uuid::parse_str(header("x-run-id")?).map_err(err)?;
+    let version = match header("x-feedback-version")? {
+        "final" => None,
+        mask => Some(mask.parse::<usize>().map_err(err)?),
+    };
     let name = percent_encoding::percent_decode_str(header("x-file-name")?)
         .decode_utf8()
         .map_err(err)?;
@@ -258,8 +263,11 @@ async fn attach_feedback(
     };
     let engine = engine.scoped(uuid::Uuid::parse_str(header("x-epoch")?).map_err(err)?);
     engine.flush_log();
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
     engine
-        .with_profile(|paths| history::attach(paths, id, &name, bytes).map_err(Into::into))
+        .with_profile(|paths| history::attach(paths, id, version, &name, bytes).map_err(Into::into))
         .map_err(err)
 }
 
