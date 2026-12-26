@@ -91,6 +91,14 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// All development worktrees share one OS identity, even with a data override.
+    /// The OS releases the lock on exit, including a crash.
+    pub fn lock_dev_instance() -> std::io::Result<std::fs::File> {
+        let base = dirs::data_local_dir()
+            .ok_or_else(|| std::io::Error::other("Missing user data directory"))?;
+        lock_instance(&base.join(Channel::Dev.data_folder()))
+    }
+
     pub fn for_channel(channel: Channel) -> Self {
         if let Some(root) = std::env::var_os("DUMA_DATA_DIR") {
             return Self { root: root.into() };
@@ -128,9 +136,37 @@ impl Paths {
     }
 }
 
+fn lock_instance(root: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(root)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join("instance.lock"))?;
+    file.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => std::io::Error::other("Duma (dev) is already running. Close it before starting another development build or smoke test."),
+        std::fs::TryLockError::Error(err) => err,
+    })?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_lock_has_one_owner_and_survives_a_stale_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = lock_instance(dir.path()).unwrap();
+        assert!(
+            lock_instance(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("already running")
+        );
+        drop(owner);
+        lock_instance(dir.path()).unwrap();
+    }
     use crate::settings::Settings;
 
     #[test]

@@ -23,6 +23,9 @@
   white-space: nowrap;
 }
 
+[data-channel=dev] .pill { --feedback-bg: #402469; background: #632ab0; color: #fff; border-color: #ffa467; }
+[data-channel=dev] .wave .bar:nth-child(odd) { background: #ffa467; }
+
 .secondary {
   pointer-events: none;
   width: fit-content;
@@ -78,7 +81,7 @@
 .pill:has(.feedback-note) {
   display: block;
   padding: 10px;
-  background: #19191c;
+  background: var(--feedback-bg, #19191c);
   overflow: auto;
 }
 .pill:has(.feedback-note) :is(.dot, .result) { display: none; }

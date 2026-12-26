@@ -309,6 +309,20 @@ impl FieldHandle {
     }
 }
 
+/// Tauri has finished setting the bundle icon when it emits Ready on the main thread.
+pub fn set_dock_icon(png: &[u8]) {
+    use objc2::{AllocAnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(png)) {
+        // SAFETY: The main-thread AppKit application retains the decoded image.
+        unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 pub fn os_version() -> String {
     autoreleasepool(|_| {
         objc2_foundation::NSProcessInfo::processInfo()

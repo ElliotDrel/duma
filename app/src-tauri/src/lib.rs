@@ -451,6 +451,10 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Normal && Channel::current() == Channel::Prod {
         duma_core::platform::globe::restore();
     }
+    #[cfg(target_os = "macos")]
+    if startup == Startup::Smoke {
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
     let handle = app.handle().clone();
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
@@ -561,31 +565,53 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-/// Starts the desktop app or checks its startup path and exits.
-pub fn run() -> tauri::Result<()> {
+fn startup_mode(channel: Channel) -> std::io::Result<(Startup, Option<std::fs::File>)> {
     let startup = if std::env::args_os().any(|arg| arg == "--startup-smoke") {
         Startup::Smoke
     } else {
         Startup::Normal
     };
+    if startup == Startup::Smoke
+        && std::env::var_os("DUMA_DATA_DIR").is_none_or(|dir| dir.is_empty())
+    {
+        return Err(std::io::Error::other(
+            "Set DUMA_DATA_DIR to a disposable folder for smoke tests.",
+        ));
+    }
+    let instance = (channel == Channel::Dev || startup == Startup::Smoke)
+        .then(Paths::lock_dev_instance)
+        .transpose()?;
+    Ok((startup, instance))
+}
+
+/// Starts the desktop app or checks its startup path and exits.
+pub fn run() -> tauri::Result<()> {
+    let channel = Channel::current();
+    let (startup, _instance) = startup_mode(channel)?;
     let mut context = tauri::generate_context!();
+    if channel == Channel::Dev {
+        context.set_default_window_icon(Some(tauri::include_image!("icons/dev.png")));
+    }
     // Set the identity before Tauri creates webview profiles or initializes plugins.
     let config = context.config_mut();
-    config.identifier = Channel::current().identifier(&config.identifier);
+    let identity = if startup == Startup::Smoke {
+        Channel::Dev
+    } else {
+        channel
+    };
+    config.identifier = identity.identifier(&config.identifier);
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
-    if startup == Startup::Normal {
+    if startup == Startup::Normal && channel == Channel::Prod {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|arg| arg == "--background") {
                 show_main(app);
             }
         }));
-        if Channel::current() == Channel::Prod {
-            let login = tauri_plugin_autostart::Builder::new();
-            #[cfg(target_os = "macos")]
-            let login = login.arg("--background");
-            builder = builder.plugin(login.build());
-        }
+        let login = tauri_plugin_autostart::Builder::new();
+        #[cfg(target_os = "macos")]
+        let login = login.arg("--background");
+        builder = builder.plugin(login.build());
     }
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
@@ -642,7 +668,7 @@ pub fn run() -> tauri::Result<()> {
             cancel_active,
         ])
         .build(context)?
-        .run(|app, event| {
+        .run(move |app, event| {
             if let tauri::RunEvent::ExitRequested { ref api, .. } = event
                 && finish_feedback(app)
             {
@@ -650,6 +676,9 @@ pub fn run() -> tauri::Result<()> {
             }
             #[cfg(target_os = "macos")]
             match event {
+                tauri::RunEvent::Ready if channel == Channel::Dev && startup == Startup::Normal => {
+                    duma_core::platform::set_dock_icon(include_bytes!("../icons/dev.png"));
+                }
                 tauri::RunEvent::Reopen { .. } => show_main(app),
                 tauri::RunEvent::Exit => duma_core::platform::globe::release(),
                 _ => {}

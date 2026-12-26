@@ -76,6 +76,7 @@ export async function startSession(mount: () => () => void) {
   await listen("duma://account-changed", reset);
   const initial = await nativeInvoke<Status>("status");
   if (closed) return;
+  document.documentElement.dataset.channel = initial.channel;
   epoch = initial.epoch;
   unmount = mount();
 }
