@@ -61,6 +61,16 @@ export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: numbe
   return original ? 0 : chosen;
 }
 
+export type QueuedFeedback = { next: Rating; localOnly: boolean };
+
+// An editor must see a vote or submission's reply before a local write can
+// take its place. After unmount the latest correction still needs a backup.
+export function draftAction(next: Rating, saved: Rating | null, queued: QueuedFeedback | null, needsDecision: boolean, mounted: boolean) {
+  if (mounted && needsDecision) return "skip";
+  if (mounted && queued && !queued.localOnly) return "wait";
+  return next === saved || next === queued?.next ? "skip" : "write";
+}
+
 // Only an explicit thumb click is a vote. The label that opened a note can
 // be stale by the time the other window's latest submission is read.
 export function feedbackEdit(rated: Rating | null, draft: Rating | null | undefined, version?: number, vote?: boolean) {

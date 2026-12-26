@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changeStack, completed, expiryDelay, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
+import { changeStack, completed, draftAction, expiryDelay, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -90,6 +90,19 @@ test("opening a note prefers the local draft and never votes, even after its del
   });
   assert.deepEqual(feedbackEdit(null, null, 0), { next: null, saveVote: false });
   assert.deepEqual(feedbackEdit(null, draft, 0), { next: draft, saveVote: false });
+});
+
+test("a changed note or file waits for a vote reply and cannot bury a conflict or failure", () => {
+  const vote = { helpful: false, note: "" };
+  const pending = { next: vote, localOnly: false };
+  for (const changed of [{ ...vote, note: "Correction" }, { ...vote, attachments: [{ id: "1", name: "shot.png" }] }]) {
+    assert.equal(draftAction(changed, null, pending, false, true), "wait");
+    assert.equal(draftAction(changed, null, null, true, true), "skip");
+    assert.equal(draftAction(changed, vote, null, false, true), "write");
+    assert.equal(draftAction(changed, null, pending, false, false), "write");
+    assert.equal(draftAction(changed, null, null, true, false), "write");
+    assert.equal(draftAction(changed, changed, null, false, true), "skip");
+  }
 });
 
 test("resuming a local thumb does not vote until clicked, and quick reversals follow the pending vote", () => {

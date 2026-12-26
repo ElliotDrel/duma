@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "re
 import { listen } from "@tauri-apps/api/event";
 import { api, currentEpoch, type Rating } from "./api";
 import { keyboard } from "./keyboard";
-import { feedbackEdit, reviewFeedback } from "./review";
+import { draftAction, feedbackEdit, reviewFeedback, type QueuedFeedback } from "./review";
 import "./feedback.css";
 
 // Each webview has one native close guard, even if several History rows are open.
@@ -62,7 +62,8 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   const saved = useRef(initial);
   const committed = useRef(initial);
   const submitted = useRef(false);
-  const queued = useRef<{ next: Rating; localOnly: boolean } | null>(null);
+  const queued = useRef<QueuedFeedback | null>(null);
+  const needsDecision = useRef(false);
   const writes = useRef<Promise<void> | null>(null);
   const chooser = useRef<HTMLInputElement>(null);
   const choosing = useRef(false);
@@ -80,14 +81,22 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   function change(next: Rating) {
     draft.current = next;
     setRating(next);
-    setStatus("Unsaved");
+    if (!needsDecision.current) setStatus("Unsaved");
     guard(id, true);
   }
 
-  function save(purpose: "draft" | "rating" | "submit" = "draft", confirmed?: Rating) {
+  async function save(purpose: "draft" | "rating" | "submit" = "draft", confirmed?: Rating): Promise<void> {
     const next = draft.current;
-    const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
-    if (!next || (purpose === "draft" && (next === saved.current || next === queued.current?.next))) return writes.current;
+    if (!next || !currentEpoch()) return;
+    if (purpose === "draft") {
+      const action = draftAction(next, saved.current, queued.current, needsDecision.current, mounted.current);
+      if (action === "skip") return writes.current ?? undefined;
+      if (action === "wait") {
+        await writes.current;
+        return save();
+      }
+    } else needsDecision.current = false;
+    const backedUp = purpose === "draft" || (purpose === "rating" && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
     if (purpose === "submit") submitted.current = false;
     queued.current = { next, localOnly: purpose === "draft" };
     setStatus("Saving…");
@@ -110,7 +119,8 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       if (writes.current !== active) return;
       queued.current = null;
       writes.current = null;
-      if (draft.current !== next) return;
+      needsDecision.current = !ok && purpose !== "draft";
+      if (draft.current !== next && !needsDecision.current) return;
       if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
       setStatus(ok ? (backedUp ? "Draft saved locally" : "Saved") : "Save failed");
     };
@@ -119,6 +129,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       if (writes.current !== active) return;
       queued.current = null;
       writes.current = null;
+      needsDecision.current = true;
       setPrompt(false);
       setReplacement({ prior, purpose });
       setStatus("Unsaved");
@@ -180,7 +191,14 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     close();
   }
 
+  async function keepLocal() {
+    if (status === "Save failed") needsDecision.current = false;
+    await save();
+    if (mounted.current && !needsDecision.current && !writes.current && saved.current === draft.current) close();
+  }
+
   function cancelReplacement() {
+    needsDecision.current = false;
     setReplacement(undefined);
     if (draft.current?.note || draft.current?.attachments?.length || local.current) {
       // React enables the textarea when it removes the confirmation.
@@ -202,6 +220,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   }
 
   function close() {
+    needsDecision.current = false;
     draft.current = saved.current;
     setRating(saved.current);
     setStatus("Saved");
@@ -218,7 +237,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
   const backup = useEffectEvent(() => {
     // A pending vote or submission can still ask for confirmation. A timer
     // or blur must not enqueue a newer write that supersedes its reply.
-    if (currentEpoch() && !replacement && !writes.current) void save();
+    if (!replacement && !writes.current) void save();
   });
   const leave = useEffectEvent(() => {
     if (choosing.current || replacement) return;
@@ -245,7 +264,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
       // Sign-out cleared both native guards. Never retain this profile's drafts.
       pending.clear();
       orphans.clear();
-    } else if (pending.has(id)) void Promise.resolve(save()).then(release);
+    } else if (pending.has(id)) void save().then(release);
   });
 
   useEffect(() => {
@@ -453,7 +472,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
         <span>This result already has a {replacement.prior.helpful ? "positive" : "negative"} rating. Replacing it removes the saved note and any attachments.</span>
         <div className="feedback-actions">
           <button autoFocus onClick={cancelReplacement}>Keep saved</button>
-          <button onClick={() => {
+          <button disabled={attaching} onClick={() => {
             setReplacement(undefined);
             if (replacement.purpose === "submit") void done(replacement.prior);
             else void save("rating", replacement.prior);
@@ -465,7 +484,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
         <div className="feedback-actions">
           {status === "Save failed" && <button onClick={discard}>Discard</button>}
           <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
-          <button onClick={async () => { await save(); if (saved.current === draft.current) close(); }}>Keep local</button>
+          <button onClick={keepLocal} disabled={attaching}>Keep local</button>
           <button onClick={() => void done()} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
         </div>
       </div>}
