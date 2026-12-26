@@ -446,11 +446,9 @@ impl<P: Ports> Job<P> {
         // the user cancels the request while it is still running.
         self.evidence
             .insert("input_equals".into(), json!(source.matches('=').count()));
-        let result = self
-            .polish("spellcheck", &protected.text, &focus, None)
-            .await;
+        let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let cleaned = super::protected::layout(&protected.text, &result?)?;
+        let cleaned = protected.corrected(&result?)?;
         let output = if self.snapshot.settings.math_spell_check {
             self.selection_math(&protected, &cleaned)?
         } else {
@@ -892,7 +890,13 @@ impl<P: Ports> Job<P> {
             }
         }
         self.mark("polish_sent");
-        let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        let mut body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        if mode == "spellcheck" {
+            let ranges = super::protected::ranges(text);
+            if !ranges.is_empty() {
+                body["literal_ranges"] = json!(ranges);
+            }
+        }
         self.mark("access_started");
         let result = self
             .snapshot

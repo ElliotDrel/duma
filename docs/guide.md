@@ -27,7 +27,7 @@ Start another dictation as soon as you release. Dictations paste in order. You c
 
 On Mac, Duma tries to keep the styles of selected text during spell check and math. When it cannot verify the formatting, choose **Replace as plain text** to discard styles or **Cancel** to leave the selection alone. The choice expires after 20 seconds. Keep the same text selected. Duma checks the destination again before pasting. An editor can still ignore rich text, so check links and list numbering before sending. Paste last always inserts plain text.
 
-A changed reference or uncertain paragraph layout stops the edit. Try selecting a shorter passage. Duma protects recognized links, code and paths with temporary markers during spelling. A result that still contains markers on another device cannot be pasted from there.
+A changed reference or uncertain paragraph layout stops the edit. Try selecting a shorter passage. Duma protects recognized links, code and paths with temporary markers during spelling. The backend restores the original literals before saving the result for Paste last.
 
 The smaller pill shows the other action. **Esc** cancels the main action. While a check is running, pressing the spell-check shortcut again won’t start a duplicate. Rate a result from the smaller pill in History.
 

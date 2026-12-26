@@ -679,14 +679,18 @@ fn dictate_pastes_polished_text_once_at_cursor_and_keeps_wav() {
 }
 
 #[test]
-fn a_missing_reference_blocks_delivery_and_never_sends_the_destination() {
+fn an_old_server_dropping_a_reference_cannot_authorize_delivery() {
     let rig = Rig::new();
     rig.fake.world().selection = "teh [Assistant quote](t3-citation://v1/a)".into();
     rig.press(Action::SpellCheck);
     assert!(matches!(rig.finish(), UiEvent::Message { .. }));
     let w = rig.fake.world();
     assert_eq!(w.pastes.len(), 0);
-    assert_eq!(w.requests[0]["text"], "teh __DUMA_KEEP_0__");
+    assert_eq!(w.requests[0]["text"], w.selection);
+    assert_eq!(
+        w.requests[0]["literal_ranges"],
+        json!([[4, w.selection.encode_utf16().count()]])
+    );
 }
 
 #[test]

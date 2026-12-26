@@ -15,7 +15,7 @@ static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
     |[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+
     |["'](?:[A-Za-z]:\\|\\\\|~?/|\.\.?/)[^"'\r\n]+["']
     |(?:[A-Za-z]:\\|\\\\|~/|\.\.?/|/[A-Za-z_.]|[A-Za-z_][\w.-]*/)[^\s"<>]*
-    |\b[\w.-]+@[\w.-]+\.\w+\b
+    |\b[\w.+-]+@[\w.-]+\.\w+\b
     |\b[\w-]*[_][\w-]+\b
     |\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b
     |\b[A-Za-z0-9_-]{20,}\b
@@ -27,6 +27,22 @@ static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) struct Protected<'a> {
     pub text: String,
     entries: Vec<&'a str>,
+}
+
+/// Offsets refer to the original plain selection, which existing servers
+/// already accept. Never persist model placeholders as a user's result.
+pub(super) fn ranges(source: &str) -> Vec<(usize, usize)> {
+    let mut byte = 0;
+    let mut offset = 0;
+    LITERAL
+        .find_iter(source)
+        .map(|m| {
+            let start = offset + source[byte..m.start()].encode_utf16().count();
+            offset = start + m.as_str().encode_utf16().count();
+            byte = m.end();
+            (start, offset)
+        })
+        .collect()
 }
 
 impl<'a> Protected<'a> {
@@ -43,6 +59,12 @@ impl<'a> Protected<'a> {
         }
         text.push_str(&source[offset..]);
         Ok(Self { text, entries })
+    }
+
+    pub(super) fn corrected(&self, output: &str) -> Result<String> {
+        let candidate = Protected::new(output)?;
+        ensure!(candidate.entries == self.entries, INVALID);
+        layout(&self.text, &candidate.text)
     }
 
     /// Expand model markers before math. A private-use mask of the same
@@ -188,6 +210,10 @@ mod tests {
         let s = r#"[same](https://a.test/a\(b\)?x=1) [same](https://b.test) "C:\some path\doc" `teh_code` /tmp/report"#;
         let p = Protected::new(s).unwrap();
         assert_eq!(p.entries.len(), 5);
+        assert_eq!(
+            Protected::new("alice+tag@example.com").unwrap().entries,
+            ["alice+tag@example.com"]
+        );
         assert_eq!(p.restore(&p.text).unwrap(), s);
     }
     #[test]

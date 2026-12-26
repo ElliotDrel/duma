@@ -10,7 +10,10 @@ pub(super) struct Edit {
 }
 
 pub(super) fn edits(source: &str, output: &str) -> Option<Vec<Edit>> {
-    if source.len().max(output.len()) > 80_000 || source.contains('\u{fffc}') {
+    if source.len().max(output.len()) > 80_000
+        || source.contains('\u{fffc}')
+        || output.contains('\u{fffc}')
+    {
         return None;
     }
     let before: Vec<_> = source.graphemes(true).collect();
@@ -84,6 +87,13 @@ pub(super) fn edits(source: &str, output: &str) -> Option<Vec<Edit>> {
             let left = &source[..crate::utf16_to_byte(source, start)];
             let right = &source[crate::utf16_to_byte(source, pos)..];
             let chunk = removed.concat();
+            // A matching boundary character permits at least one other
+            // alignment, including repeated words separated by punctuation.
+            if left.chars().next_back() == chunk.chars().next_back()
+                || right.chars().next() == chunk.chars().next()
+            {
+                return None;
+            }
             let key = chunk.trim();
             if !key.is_empty()
                 && (left.trim_end().ends_with(key) || right.trim_start().starts_with(key))
@@ -129,6 +139,8 @@ mod tests {
     fn large_rewrites_and_inline_objects_require_a_choice() {
         assert!(edits(&"a".repeat(1000), &"b".repeat(1000)).is_none());
         assert!(edits("same same", "same").is_none());
+        assert!(edits("abc,abc", "abc").is_none());
+        assert!(edits("ok", "ok\u{fffc}").is_none());
         assert!(edits("chip \u{fffc}", "chip").is_none());
         assert_eq!(edits("teh", "teh").unwrap().len(), 0);
     }
