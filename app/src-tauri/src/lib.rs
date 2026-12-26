@@ -30,13 +30,14 @@ fn status(engine: State<'_, Engine>) -> CommandResult<Status> {
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn cancel_active(engine: State<'_, Engine>) -> CommandResult<()> {
-    engine.cancel_active().map_err(err)
+fn cancel_active(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<()> {
+    engine.scoped(epoch).cancel_active().map_err(err)
 }
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn get_settings(engine: State<'_, Engine>) -> CommandResult<Settings> {
+fn get_settings(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<Settings> {
+    let engine = engine.scoped(epoch);
     engine.settings().map_err(err)
 }
 
@@ -44,9 +45,11 @@ fn get_settings(engine: State<'_, Engine>) -> CommandResult<Settings> {
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
 fn save_settings(
     app: AppHandle,
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     settings: Settings,
 ) -> CommandResult<()> {
+    let engine = engine.scoped(epoch);
     let visible = settings.show_menu_bar_icon;
     engine.set_settings(settings).map_err(err)?;
     if cfg!(target_os = "macos") {
@@ -60,21 +63,46 @@ fn save_settings(
 }
 
 #[tauri::command]
+async fn reveal_folder(
+    app: AppHandle,
+    engine: State<'_, Engine>,
+    epoch: uuid::Uuid,
+    folder: String,
+) -> CommandResult<()> {
+    let status = engine.scoped(epoch).status().map_err(err)?;
+    app.opener()
+        .reveal_item_in_dir(match folder.as_str() {
+            "logs" => status.logs_dir,
+            "data" => status.data_dir,
+            _ => return Err("Unknown folder".into()),
+        })
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn recent_history(
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     limit: usize,
 ) -> CommandResult<Vec<history::HistoryItem>> {
+    let engine = engine.scoped(epoch);
     engine.flush_log();
-    history::list(&Paths::for_channel(Channel::current()), limit).map_err(err)
+    engine
+        .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn set_version(
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     version: history::Version,
 ) -> CommandResult<()> {
-    history::set_version(&Paths::for_channel(Channel::current()), id, version).map_err(err)?;
+    let engine = engine.scoped(epoch);
+    engine
+        .with_profile(|paths| history::set_version(paths, id, version).map_err(Into::into))
+        .map_err(err)?;
     engine.log_event(
         "history_version",
         serde_json::json!({"source_run_id": id, "version": version}),
@@ -85,11 +113,15 @@ async fn set_version(
 #[tauri::command]
 async fn save_feedback(
     window: tauri::WebviewWindow,
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     feedback: history::Feedback,
 ) -> CommandResult<()> {
-    history::save_feedback(&Paths::for_channel(Channel::current()), id, &feedback)
+    let engine = engine.scoped(epoch);
+    engine.flush_log();
+    engine
+        .with_profile(|paths| history::save_feedback(paths, id, &feedback).map_err(Into::into))
         .inspect_err(|error| {
             engine.log_event(
                 "feedback_save_failed",
@@ -107,13 +139,16 @@ async fn save_feedback(
     let _ = window.emit_to(
         other,
         "duma://feedback-saved",
-        serde_json::json!({ "id":id, "feedback":feedback }),
+        serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback }),
     );
     Ok(())
 }
 
 #[tauri::command]
-async fn attach_feedback(request: tauri::ipc::Request<'_>) -> CommandResult<uuid::Uuid> {
+async fn attach_feedback(
+    engine: State<'_, Engine>,
+    request: tauri::ipc::Request<'_>,
+) -> CommandResult<uuid::Uuid> {
     let header = |name: &str| {
         request
             .headers()
@@ -128,22 +163,29 @@ async fn attach_feedback(request: tauri::ipc::Request<'_>) -> CommandResult<uuid
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("Expected file bytes".into());
     };
-    history::attach(&Paths::for_channel(Channel::current()), id, &name, bytes).map_err(err)
+    let engine = engine.scoped(uuid::Uuid::parse_str(header("x-epoch")?).map_err(err)?);
+    engine.flush_log();
+    engine
+        .with_profile(|paths| history::attach(paths, id, &name, bytes).map_err(Into::into))
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn open_attachment(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
     app: AppHandle,
     id: uuid::Uuid,
     attachment_id: uuid::Uuid,
 ) -> CommandResult<()> {
-    let dir = history::attachment_dir(&Paths::for_channel(Channel::current()), id, attachment_id);
-    let file = std::fs::read_dir(dir)
-        .map_err(err)?
-        .next()
-        .ok_or("Missing file")?
-        .map_err(err)?;
-    app.opener().reveal_item_in_dir(file.path()).map_err(err)
+    let engine = engine.scoped(epoch);
+    engine
+        .with_profile(|paths| {
+            history::require_run(paths, id)?;
+            let file = history::attachment(paths, id, attachment_id)?;
+            app.opener().reveal_item_in_dir(file).map_err(Into::into)
+        })
+        .map_err(err)
 }
 
 static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -163,8 +205,17 @@ fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
     clippy::fn_params_excessive_bools,
     reason = "Tauri injects the calling window"
 )]
-fn feedback_pending(window: tauri::WebviewWindow, pending: bool) {
-    pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+fn feedback_pending(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    window: tauri::WebviewWindow,
+    pending: bool,
+) {
+    let engine = engine.scoped(epoch);
+    let _ = engine.with_profile(|_| {
+        pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
 }
 
 fn pending_feedback() -> Option<&'static str> {
@@ -193,26 +244,38 @@ fn finish_feedback(app: &AppHandle) -> bool {
 
 #[tauri::command]
 async fn missing_spell_inputs(
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
 ) -> CommandResult<std::collections::HashMap<String, String>> {
-    engine
-        .missing_spell_inputs(&Paths::for_channel(Channel::current()))
-        .await
-        .map_err(err)
+    let engine = engine.scoped(epoch);
+    engine.missing_spell_inputs().await.map_err(err)
 }
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
 fn copy_result(
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     side: &str,
     text: &str,
 ) -> CommandResult<()> {
-    if !matches!(side, "original" | "final") {
-        return Err("Invalid copy choice".into());
-    }
-    let result = duma_core::platform::set_clipboard_text(text);
+    let engine = engine.scoped(epoch);
+    let result = engine.with_profile(|paths| {
+        let item = history::require_run(paths, id)?;
+        let valid = match side {
+            "final" => item.text == text,
+            "original" => {
+                item.original.as_deref() == Some(text)
+                    || (item.action == "spell_check" && item.original.is_none())
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(std::io::Error::other("Invalid copy choice").into());
+        }
+        duma_core::platform::set_clipboard_text(text)
+    });
     engine.log_event(
         "history_copy",
         serde_json::json!({
@@ -224,22 +287,38 @@ fn copy_result(
 
 #[tauri::command]
 async fn retry_recording(
+    epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     mode: duma_core::engine::RetryMode,
 ) -> CommandResult<uuid::Uuid> {
+    let engine = engine.scoped(epoch);
     engine.retry_recording(id, mode).await.map_err(err)
 }
 
 #[tauri::command]
-async fn recording_audio(id: String) -> CommandResult<tauri::ipc::Response> {
-    history::audio(&Paths::for_channel(Channel::current()), &id)
-        .map(tauri::ipc::Response::new)
+async fn recording_audio(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    id: String,
+) -> CommandResult<tauri::ipc::Response> {
+    let engine = engine.scoped(epoch);
+    engine
+        .with_profile(|paths| {
+            history::audio(paths, &id)
+                .map(tauri::ipc::Response::new)
+                .map_err(Into::into)
+        })
         .map_err(err)
 }
 
 #[tauri::command]
-async fn sign_in(app: AppHandle, engine: State<'_, Engine>) -> CommandResult<()> {
+async fn sign_in(
+    app: AppHandle,
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+) -> CommandResult<()> {
+    let engine = engine.scoped(epoch);
     engine
         .sign_in(
             |url| app.opener().open_url(url, None::<&str>).map_err(Into::into),
@@ -250,13 +329,19 @@ async fn sign_in(app: AppHandle, engine: State<'_, Engine>) -> CommandResult<()>
 }
 
 #[tauri::command]
-async fn sign_out(engine: State<'_, Engine>) -> CommandResult<()> {
+async fn sign_out(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<()> {
+    let engine = engine.scoped(epoch);
     engine.sign_out().await.map_err(err)
 }
 
 #[tauri::command]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri takes State by value")]
-fn set_shortcut_mode(engine: State<'_, Engine>, mode: ShortcutMode) -> CommandResult<()> {
+fn set_shortcut_mode(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    mode: ShortcutMode,
+) -> CommandResult<()> {
+    let engine = engine.scoped(epoch);
     engine.set_shortcut_mode(mode).map_err(err)
 }
 
@@ -367,15 +452,18 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
         duma_core::platform::globe::restore();
     }
     let handle = app.handle().clone();
-    if let Err(error) = overlay::create(&handle) {
-        if startup == Startup::Smoke {
-            return Err(format!("creating overlay: {error}").into());
-        }
-        log::error!("creating the overlay failed: {error}");
-    }
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
+            if matches!(event, UiEvent::AccountChanged) {
+                for label in ["main", "overlay"] {
+                    pending_for(label).store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                overlay::on_event(&ui_handle, &UiEvent::Idle);
+                overlay::close(&ui_handle);
+                let _ = ui_handle.emit("duma://account-changed", ());
+                return;
+            }
             if matches!(event, UiEvent::ShowSettings) {
                 open_page(&ui_handle, "settings");
                 return;
@@ -393,6 +481,8 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Normal
         && Channel::current() == Channel::Prod
         && matches!(paths.settings().try_exists(), Ok(false))
+        && matches!(paths.scoped(None).settings().try_exists(), Ok(false))
+        && matches!(paths.root.join("accounts").try_exists(), Ok(false))
         && let Err(error) = app.autolaunch().enable()
     {
         log::error!("enabling launch at login failed: {error}");
@@ -405,6 +495,13 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let needs_mic = matches!(audio::permission(), "denied" | "prompt");
     let show_tray = !cfg!(target_os = "macos") || engine.settings()?.show_menu_bar_icon;
     app.manage(engine);
+    if let Err(error) = overlay::create(&handle) {
+        if startup == Startup::Smoke {
+            return Err(format!("creating overlay: {error}").into());
+        }
+        log::error!("creating the overlay failed: {error}");
+    }
+
     // The page must not invoke commands until the engine is managed.
     let main_config = app
         .config()
@@ -524,6 +621,7 @@ pub fn run() -> tauri::Result<()> {
             get_settings,
             save_settings,
             recent_history,
+            reveal_folder,
             set_version,
             save_feedback,
             attach_feedback,

@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-import { onUiEvent, type UiEvent } from "./api";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, onUiEvent, startSession, type UiEvent } from "./api";
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import "./overlay.css";
@@ -97,4 +96,8 @@ function Status({ event, levels }: { event: UiEvent; levels: number[] }) {
   </>;
 }
 
-createRoot(document.getElementById("root")!).render(<Overlay />);
+void startSession(() => {
+  const root = createRoot(document.getElementById("root")!);
+  root.render(<Overlay />);
+  return () => root.unmount();
+});

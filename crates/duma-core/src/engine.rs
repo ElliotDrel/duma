@@ -190,6 +190,8 @@ pub enum RetryMode {
 }
 
 enum Event {
+    Scoped(uuid::Uuid, Box<Event>),
+    Profile(mpsc::Sender<Result<Profile>>),
     Press(Action, Instant),
     Release(Action, Instant),
     HandsFree(Instant),
@@ -233,6 +235,7 @@ impl Event {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
+    AccountChanged,
     Formatting {
         run_id: uuid::Uuid,
         open: bool,
@@ -325,6 +328,7 @@ pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
     reason = "independent readiness flags for Settings"
 )]
 pub struct Status {
+    pub epoch: uuid::Uuid,
     pub signed_in: bool,
     pub email: Option<String>,
     pub settings_warning: Option<String>,
@@ -368,9 +372,18 @@ pub fn microphone_message(error: &str) -> &'static str {
     }
 }
 
+/// A verified storage namespace for a single account on this device.
+/// Obtain it from a session-scoped engine again before publishing async results.
+struct Profile {
+    owner: uuid::Uuid,
+    paths: Paths,
+    session: Arc<Session>,
+}
+
 /// Handle to the engine thread.
 #[derive(Clone, Debug)]
 pub struct Engine {
+    epoch: Option<uuid::Uuid>,
     events: UnboundedSender<Event>,
     activity: Arc<RwLock<()>>,
     sign_in: Arc<backend::SignIn>,
@@ -379,6 +392,9 @@ pub struct Engine {
 
 #[derive(Clone)]
 struct State {
+    device: Paths,
+    epoch: uuid::Uuid,
+    owner: Option<uuid::Uuid>,
     paths: Paths,
     settings: Settings,
     settings_warning: Option<String>,
@@ -429,9 +445,10 @@ impl Engine {
         startup: Startup,
         connect: impl FnOnce(&UnboundedSender<Event>, &UiSink) -> Result<P>,
     ) -> Result<Self> {
-        paths.ensure()?;
-        let log = EventLog::open(paths.logs(), Channel::current()).context("starting event log")?;
-        // Warnings and errors from every crate go to the same file as the run records.
+        let diagnostics = paths.root.join("device-logs");
+        std::fs::create_dir_all(&diagnostics)?;
+        let log = EventLog::open(diagnostics, Channel::current()).context("starting event log")?;
+        // Process diagnostics stay separate from private run records.
         if log::set_boxed_logger(Box::new(log.clone())).is_ok() {
             log::set_max_level(log::LevelFilter::Warn);
             // Avoid recording panic payloads, which can contain private input.
@@ -452,13 +469,6 @@ impl Engine {
                 }));
             }
         }
-        let (settings, settings_warning) = match Settings::load(&paths.settings()) {
-            Ok(settings) => (settings, None),
-            Err(error) => (
-                Settings::default(),
-                Some(format!("Using temporary defaults. {error}")),
-            ),
-        };
         let (events, rx) = unbounded_channel();
         let ports = connect(&events, &ui)?;
         let refresh = match startup {
@@ -471,18 +481,26 @@ impl Engine {
             }),
             Startup::Smoke => None,
         };
-        let state = State {
-            paths,
-            settings,
-            settings_warning,
+        let session = Session::new(refresh);
+        let owner = session.account().owner;
+        let profile = paths.scoped(owner);
+        profile.ensure()?;
+        let mut state = State {
+            device: paths,
+            epoch: uuid::Uuid::now_v7(),
+            owner,
+            paths: profile,
+            settings: Settings::default(),
+            settings_warning: None,
             shortcut_errors: Vec::new(),
             shortcut_mode: ShortcutMode::Global,
             #[cfg(target_os = "macos")]
             checked_wispr: None,
-            session: Session::new(refresh),
+            session,
             ui,
             log: log.clone(),
         };
+        state.load_profile();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("duma-net")
@@ -494,6 +512,7 @@ impl Engine {
             .name("duma-engine".into())
             .spawn(move || rt.block_on(state.run(rx, ports, startup, engine_activity)))?;
         Ok(Self {
+            epoch: None,
             events,
             activity,
             log,
@@ -501,11 +520,44 @@ impl Engine {
         })
     }
 
+    /// Pin webview work to the login that rendered it, even across A → B → A.
+    #[must_use]
+    pub fn scoped(&self, epoch: uuid::Uuid) -> Self {
+        Self {
+            epoch: Some(epoch),
+            ..self.clone()
+        }
+    }
+
+    /// Serialize a short synchronous operation with revocation. Do not call back into the engine.
+    pub fn with_profile<T>(&self, work: impl FnOnce(&Paths) -> Result<T>) -> Result<T> {
+        let profile = self.profile()?;
+        let _lease = profile.session.lease(Some(profile.owner))?;
+        work(&profile.paths)
+    }
+
+    #[cfg(test)]
+    fn protected_paths(&self) -> Result<Paths> {
+        self.with_profile(|paths| Ok(paths.clone()))
+    }
+
+    fn profile(&self) -> Result<Profile> {
+        self.request(Event::Profile)?
+    }
+
+    fn send(&self, event: Event) -> Result<()> {
+        let event = match self.epoch {
+            Some(epoch) => Event::Scoped(epoch, Box::new(event)),
+            None => event,
+        };
+        self.events
+            .send(event)
+            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))
+    }
+
     fn request<T>(&self, event: impl FnOnce(mpsc::Sender<T>) -> Event) -> Result<T> {
         let (tx, rx) = mpsc::channel();
-        self.events
-            .send(event(tx))
-            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        self.send(event(tx))?;
         rx.recv().context("Duma engine stopped before replying")
     }
 
@@ -534,9 +586,7 @@ impl Engine {
 
     /// Keep cancellation available even without a registered Cancel shortcut.
     pub fn cancel_active(&self) -> Result<()> {
-        self.events
-            .send(Event::Press(Action::Cancel, Instant::now()))
-            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))
+        self.send(Event::Press(Action::Cancel, Instant::now()))
     }
 
     /// Current saved preferences.
@@ -547,17 +597,17 @@ impl Engine {
     pub async fn retry_recording(&self, id: uuid::Uuid, mode: RetryMode) -> Result<uuid::Uuid> {
         let _activity = self.settings_activity()?;
         let (tx, rx) = oneshot::channel();
-        self.events
-            .send(Event::Retry(id, mode, tx))
-            .context("Duma engine is unavailable")?;
+        self.send(Event::Retry(id, mode, tx))?;
         let retried = rx.await.context("Duma engine stopped before replying")??;
         self.flush_log();
+        self.profile()?;
         Ok(retried)
     }
 
     /// Only query older local spell checks that predate exact selection logging.
-    pub async fn missing_spell_inputs(&self, paths: &Paths) -> Result<HashMap<String, String>> {
-        let ids: Vec<_> = crate::history::recent(paths)?
+    pub async fn missing_spell_inputs(&self) -> Result<HashMap<String, String>> {
+        let ids: Vec<_> = self
+            .with_profile(|paths| crate::history::recent(paths).map_err(Into::into))?
             .into_iter()
             .filter(|item| item.action == "spell_check" && item.original.is_none())
             .map(|item| item.id)
@@ -567,11 +617,10 @@ impl Engine {
         }
         let requested = ids.len();
         let (tx, rx) = oneshot::channel();
-        self.events
-            .send(Event::SpellInputs(ids, tx))
-            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        self.send(Event::SpellInputs(ids, tx))?;
         let inputs = rx.await.context("Duma engine stopped before replying")?;
-        self.log.event(
+        self.profile()?;
+        self.log_event(
             "history_lookup",
             json!({
                 "requested": requested, "found": inputs.as_ref().ok().map(HashMap::len)
@@ -592,6 +641,7 @@ impl Engine {
         on_return: impl FnOnce(),
     ) -> Result<()> {
         let _activity = self.settings_activity()?;
+        anyhow::ensure!(!self.status()?.signed_in, "Sign out first.");
         if let Some((code, verifier, mut stream)) =
             self.sign_in.google("127.0.0.1:53682", open).await?
         {
@@ -621,9 +671,7 @@ impl Engine {
 
     async fn account(&self, credentials: Option<(String, String)>) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        self.events
-            .send(Event::Account(credentials, tx))
-            .map_err(|_| anyhow::anyhow!("Duma engine is unavailable"))?;
+        self.send(Event::Account(credentials, tx))?;
         rx.await.context("Duma engine stopped before replying")?
     }
 
@@ -639,7 +687,14 @@ impl Engine {
     }
     /// Records a shell event alongside runs.
     pub fn log_event(&self, event: &str, data: Value) {
-        self.log.event(event, data);
+        if self.epoch.is_some() {
+            let _ = self.with_profile(|paths| {
+                self.log.scoped(paths.logs()).event(event, data);
+                Ok(())
+            });
+        } else {
+            self.log.event(event, data);
+        }
     }
 
     /// Wait up to one second before installer exit. Log delivery is best effort.
@@ -649,6 +704,33 @@ impl Engine {
 }
 
 impl State {
+    fn load_profile(&mut self) {
+        self.log = self.log.scoped(self.paths.logs());
+        let (settings, warning) = Settings::profile(&self.device, &self.paths);
+        self.settings = settings;
+        self.settings_warning =
+            warning.map(|error| format!("Writing paused. Review and save your settings. {error}"));
+    }
+
+    async fn switch_profile(&mut self, ports: &impl Ports, queue: &mut Queue) {
+        self.epoch = uuid::Uuid::now_v7();
+        self.owner = self.session.account().owner;
+        self.paths = self.device.scoped(self.owner);
+        self.load_profile();
+        queue.reset().await;
+        self.shortcut_mode = ShortcutMode::Global;
+        self.bind(ports, Mode::Idle);
+        (self.ui)(UiEvent::AccountChanged);
+    }
+
+    fn validate(&self, event: Event) -> Option<Event> {
+        if let Event::Scoped(epoch, inner) = event {
+            return (epoch == self.epoch && self.owner == self.session.account().owner)
+                .then_some(*inner);
+        }
+        Some(event)
+    }
+
     fn bind(&mut self, ports: &impl Ports, mode: Mode) {
         let mut valid = Vec::new();
         let mut failed = Vec::new();
@@ -668,8 +750,25 @@ impl State {
         self.shortcut_errors = failed;
     }
 
+    fn current_profile(&self) -> Result<Profile> {
+        let account = self.session.account();
+        let owner = self
+            .owner
+            .filter(|owner| !account.revoked && Some(*owner) == account.owner)
+            .context(backend::SIGN_IN)?;
+        Ok(Profile {
+            owner,
+            session: Arc::clone(&self.session),
+            paths: self.paths.clone(),
+        })
+    }
+
     fn command(&mut self, event: Event, ports: &impl Ports, mode: Mode) {
         match event {
+            Event::Scoped(..) => unreachable!(),
+            Event::Profile(reply) => {
+                let _ = reply.send(self.current_profile());
+            }
             Event::RecordShortcut(next, reply) => {
                 if next == ShortcutMode::Record && mode == Mode::Active {
                     let _ = reply.send(Err(anyhow::anyhow!("Finish the current run first.")));
@@ -687,6 +786,10 @@ impl State {
                 let _ = reply.send(self.settings.clone());
             }
             Event::Retry(id, retry_mode, reply) => {
+                if let Some(warning) = &self.settings_warning {
+                    let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
+                    return;
+                }
                 let job = Job::new(Instant::now(), self, ports.clone());
                 tokio::spawn(async move {
                     let _ = reply.send(job.retry(id, retry_mode).await);
@@ -706,7 +809,8 @@ impl State {
                 let account = self.session.account();
                 let _ = reply.send(Status {
                     settings_warning: self.settings_warning.clone(),
-                    signed_in: account.signed_in,
+                    epoch: self.epoch,
+                    signed_in: account.owner.is_some() && account.owner == self.owner,
                     email: account.email,
                     accessibility_trusted: ports.trusted(),
                     listener_running: ports.running(),
@@ -727,7 +831,7 @@ impl State {
                 });
             }
             Event::Configure(settings, reply) => {
-                let result = settings.save(&self.paths.settings()).map(|()| {
+                let result = settings.save_profile(&self.device, &self.paths).map(|()| {
                     #[cfg(target_os = "macos")]
                     if settings.hotkeys != self.settings.hotkeys {
                         self.checked_wispr = None;
@@ -759,32 +863,44 @@ impl State {
         &mut self,
         ports: &impl Ports,
         rx: &mut UnboundedReceiver<Event>,
+        queue: &mut Queue,
         credentials: Option<(String, String)>,
         reply: oneshot::Sender<Result<()>>,
     ) {
-        let session = Arc::clone(&self.session);
-        let change = async {
-            if let Some((code, verifier)) = credentials {
-                session
-                    .sign_in(ports.backend(), code, verifier)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e.message("Sign-in failed, so try again.")))
-            } else {
-                session
-                    .sign_out(ports.backend())
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e.message("Duma couldn’t finish signing out.")))
-            }
+        let Some((code, verifier)) = credentials else {
+            let old = std::mem::replace(&mut self.session, Session::new(None));
+            old.revoke();
+            let result = old
+                .sign_out(ports.backend())
+                .await
+                .map_err(|e| anyhow::anyhow!(e.message("Duma couldn’t finish signing out.")));
+            self.switch_profile(ports, queue).await;
+            let _ = reply.send(result);
+            return;
         };
+        if self.owner.is_some() {
+            let _ = reply.send(Err(anyhow::anyhow!("Sign out first.")));
+            return;
+        }
+        // A legacy startup refresh must never overwrite the new login.
+        self.session.revoke();
+        self.session = Session::new(None);
+        let session = Session::new(None);
+        let change = session.sign_in(ports.backend(), code, verifier);
         tokio::pin!(change);
         loop {
             tokio::select! {
                 result = &mut change => {
-                    let _ = reply.send(result);
+                    if result.is_ok() {
+                        self.session.revoke();
+                        self.session = Arc::clone(&session);
+                        self.switch_profile(ports,queue).await;
+                    }
+                    let _ = reply.send(result.map_err(|e|anyhow::anyhow!(e.message("Sign-in failed, so try again."))));
                     break;
                 }
                 event = rx.recv() => match event {
-                    Some(event) => self.command(event, ports, Mode::Idle),
+                    Some(event) => if let Some(event) = self.validate(event) {self.command(event, ports, Mode::Idle)},
                     None => return,
                 }
             }
@@ -796,8 +912,8 @@ impl State {
             ports.connect_keys();
         }
         self.bind(ports, Mode::Idle);
-        let signed_in = self.session.account().signed_in;
-        if signed_in {
+        let signed_in = self.owner.is_some();
+        if startup == Startup::Normal {
             self.session.prefetch(ports.backend());
         }
         #[cfg(any(windows, target_os = "macos"))]
@@ -954,6 +1070,7 @@ impl State {
         last: Arc<tokio::sync::Mutex<job::Last>>,
         mut prior: Option<oneshot::Receiver<()>>,
         send: Option<oneshot::Sender<()>>,
+        capture: Option<oneshot::Sender<()>>,
     ) -> UiEvent {
         // Only the paste and its clipboard restore are serialized. Speech and
         // polish for later jobs proceed while an earlier job is still working.
@@ -971,6 +1088,8 @@ impl State {
             // A newer job drops the previous sender. Only an explicit stop cancels.
             Ok(_) = cancel.wait_for(|r| *r == Recording::Stopped(None)) => None,
         };
+        // The microphone and local save have finished, even if an older paste is still pending.
+        drop(capture);
         job.mark("prepared");
         if let Some(wait) = prior {
             job.mark("order_wait_started");
@@ -1016,6 +1135,56 @@ impl State {
         }
     }
 
+    fn dispatch(
+        &mut self,
+        event: Event,
+        ports: &impl Ports,
+        queue: &mut Queue,
+        activity: Option<&Arc<RwLock<()>>>,
+        quiet_since: &mut Instant,
+        idle_since: Option<Instant>,
+    ) {
+        let mode = queue.mode();
+        let current = queue.control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
+        if queue.cancel_check(&event) {
+            self.log
+                .event("shortcut_pressed", json!({"action":Action::Cancel}));
+            return;
+        }
+        if self.control_recording(queue.control.as_ref(), &event) {
+            return;
+        }
+        // A spell check may start while the microphone is live. Nothing else may.
+        let spelling = matches!(event, Event::Press(Action::SpellCheck, _));
+        if (!spelling && current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_))))
+            || (mode == Mode::Active && matches!(event, Event::ReserveRestart(..)))
+        {
+            self.command(event, ports, mode);
+            return;
+        }
+        // Only this loop can reserve a restart, so the check covers the entire job.
+        // Settings writes already hold a read guard from before they were queued.
+        let Some(activity) = activity.filter(|lock| lock.try_read().is_ok()) else {
+            self.command(event, ports, Mode::Idle);
+            return;
+        };
+        if let Event::ReserveRestart(quiet, reply) = event {
+            let reservation = self.reserve_when_idle(activity, *quiet_since, quiet);
+            let _ = reply.send(reservation);
+            return;
+        }
+        let Some((action, at, recording)) =
+            self.shortcut(event, ports, mode, quiet_since, idle_since)
+        else {
+            return;
+        };
+        if let Some(warning) = &self.settings_warning {
+            (self.ui)(UiEvent::message(Level::Error, warning.clone()));
+            return;
+        }
+        queue.launch(self, ports, mode, (action, at, recording));
+    }
+
     async fn run(
         mut self,
         mut rx: UnboundedReceiver<Event>,
@@ -1034,11 +1203,22 @@ impl State {
         let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let mut changes = self.session.subscribe();
+            let account = changes.borrow().clone();
+            if account.revoked || self.owner != account.owner {
+                if account.revoked {
+                    self.session = Session::new(None);
+                }
+                self.switch_profile(&ports, &mut queue).await;
+                missed = false;
+                continue;
+            }
             let mode = queue.mode();
             let current = queue.control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
             let deadline = current.and_then(|(at, state)| state.deadline(at));
             let event = tokio::select! {
                 biased;
+                _ = changes.changed() => continue,
                 // Poll releases before the next press so only one capture owns the mic.
                 Some(done) = queue.jobs.next(), if !queue.jobs.is_empty() => {
                     if queue.jobs.is_empty() {
@@ -1085,47 +1265,27 @@ impl State {
                     continue;
                 }
             };
-            if queue.cancel_check(&event) {
-                self.log
-                    .event("shortcut_pressed", json!({"action":Action::Cancel}));
+            let Some(event) = self.validate(event) else {
                 continue;
-            }
-            if self.control_recording(queue.control.as_ref(), &event) {
-                continue;
-            }
-            // A spell check may start while the microphone is live. Nothing else may.
-            let spelling = matches!(event, Event::Press(Action::SpellCheck, _));
-            if (!spelling && current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_))))
-                || (mode == Mode::Active
-                    && matches!(event, Event::Account(..) | Event::ReserveRestart(..)))
+            };
+            if startup == Startup::Normal
+                && let Event::Account(credentials, reply) = event
             {
-                self.command(event, &ports, mode);
-                continue;
-            }
-            // Only this loop can reserve a restart, so the check covers the entire job.
-            // Settings writes already hold a read guard from before they were queued.
-            if startup == Startup::Smoke || activity.try_read().is_err() {
-                self.command(event, &ports, Mode::Idle);
-                continue;
-            }
-            if let Event::ReserveRestart(quiet, reply) = event {
-                let reservation = self.reserve_when_idle(&activity, quiet_since, quiet);
-                let _ = reply.send(reservation);
-                continue;
-            }
-            if let Event::Account(credentials, reply) = event {
-                queue.reset();
-                self.change_account(&ports, &mut rx, credentials, reply)
+                self.change_account(&ports, &mut rx, &mut queue, credentials, reply)
                     .await;
+                missed = false;
                 quiet_since = Instant::now();
                 continue;
             }
-            let Some((action, at, recording)) =
-                self.shortcut(event, &ports, mode, &mut quiet_since, idle_since)
-            else {
-                continue;
-            };
-            queue.launch(&mut self, &ports, mode, (action, at, recording));
+            let activity = (startup == Startup::Normal).then_some(&activity);
+            self.dispatch(
+                event,
+                &ports,
+                &mut queue,
+                activity,
+                &mut quiet_since,
+                idle_since,
+            );
         }
     }
 }
@@ -1141,6 +1301,7 @@ struct Queue {
     /// Shared so Paste Last follows the order results reached the field.
     last: Arc<tokio::sync::Mutex<job::Last>>,
     control: Option<(Instant, watch::Sender<Recording>)>,
+    capture: Option<oneshot::Receiver<()>>,
     previous: Option<oneshot::Receiver<()>>,
     /// The run that owns the pill.
     visible: watch::Sender<uuid::Uuid>,
@@ -1154,6 +1315,7 @@ impl Queue {
             stop_check: watch::channel(Recording::Stopped(None)).0,
             last: Arc::default(),
             control: None,
+            capture: None,
             previous: None,
             visible: watch::channel(uuid::Uuid::nil()).0,
         }
@@ -1168,9 +1330,19 @@ impl Queue {
     }
 
     /// Another account must not paste or order after this one's results.
-    fn reset(&mut self) {
-        self.previous = None;
-        self.last = Arc::default();
+    async fn reset(&mut self) {
+        if let (Some((_, control)), Some(mut stopped)) = (&self.control, self.capture.take()) {
+            control.send_replace(Recording::Stopped(None));
+            // A completed earlier job can be yielded before the recorder is polled.
+            // Drive the queue only until this recorder has released its samples.
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    next = self.jobs.next() => if next.is_none() { break; },
+                }
+            }
+        }
+        *self = Self::new();
     }
 
     // With the microphone live, Escape belongs to dictation. A second Escape
@@ -1245,7 +1417,7 @@ impl Queue {
         let (tx, release) = watch::channel(recording);
         let last = Arc::clone(&self.last);
         if action == Action::SpellCheck {
-            if state.session.account().signed_in {
+            if state.owner.is_some() {
                 (state.ui)(if self.jobs.is_empty() {
                     UiEvent::CHECKING
                 } else {
@@ -1255,7 +1427,7 @@ impl Queue {
             self.stop_check = tx;
             // No previous/next link: spell check can deliver before Fn is released.
             self.check = Some(Box::pin(State::process(
-                job, action, release, last, None, None,
+                job, action, release, last, None, None, None,
             )));
             return;
         }
@@ -1263,6 +1435,12 @@ impl Queue {
             (state.ui)(UiEvent::CHECKING.secondary("Spelling"));
         }
         self.control = Some((at, tx));
+        self.capture = None;
+        let capture = (action == Action::Dictate).then(|| {
+            let (done, stopped) = oneshot::channel();
+            self.capture = Some(stopped);
+            done
+        });
         self.visible.send_replace(id);
         job.show_while_latest(self.visible.subscribe());
         let (send, receive) = oneshot::channel();
@@ -1274,6 +1452,7 @@ impl Queue {
             last,
             prior,
             Some(send),
+            capture,
         )));
     }
 }

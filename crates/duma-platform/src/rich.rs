@@ -153,9 +153,12 @@ fn project(bytes: &[u8], source: &str, output: &str) -> Option<Vec<u8>> {
         return None;
     }
     let bytes = rtf.to_vec();
-    decode(&bytes)?
-        .isEqualToAttributedString(&result)
-        .then_some(bytes)
+    let decoded = decode(&bytes)?;
+    #[cfg(test)]
+    if !decoded.isEqualToAttributedString(&result) {
+        eprintln!("Synthetic RTF changed during export: {result:?} -> {decoded:?}");
+    }
+    decoded.isEqualToAttributedString(&result).then_some(bytes)
 }
 
 impl Focus {
@@ -203,8 +206,12 @@ mod tests {
         autoreleasepool(|_| {
             let original = br"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\f0\fs24\b teh\b0  \i wrld\i0}";
             let expected = br"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\f0\fs24\b the\b0  \i world\i0}";
-            let mapped =
-                project(original, "teh wrld", "the world").expect("unambiguous native runs");
+            let input = decode(original).expect("decode synthetic RTF");
+            assert_eq!(input.string().to_string(), "teh wrld");
+            let changes = crate::formatting::edits("teh wrld", "the world").unwrap();
+            assert_eq!(changes.len(), 2);
+            let mapped = project(original, "teh wrld", "the world")
+                .unwrap_or_else(|| panic!("cannot project {changes:?} onto {input:?}"));
             assert!(
                 decode(&mapped)
                     .unwrap()

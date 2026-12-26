@@ -105,14 +105,21 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
     clippy::fn_params_excessive_bools,
     reason = "Tauri injects the calling window"
 )]
-pub(super) fn feedback_editor(window: tauri::WebviewWindow, editing: bool) {
-    if window.label() != LABEL {
-        return;
-    }
-    if editing {
-        show_editor(window.app_handle());
-    } else {
-        close(window.app_handle());
+pub(super) fn feedback_editor(
+    epoch: uuid::Uuid,
+    engine: tauri::State<'_, duma_core::engine::Engine>,
+    window: tauri::WebviewWindow,
+    editing: bool,
+) {
+    if window.label() == LABEL {
+        let _ = engine.scoped(epoch).with_profile(|_| {
+            if editing {
+                show_editor(window.app_handle());
+            } else {
+                close(window.app_handle());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -122,6 +129,7 @@ pub(super) fn show_editor(app: &AppHandle) {
 }
 
 pub(super) fn close(app: &AppHandle) {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     EDITING.store(false, Ordering::SeqCst);
     if CHOICES.load(Ordering::SeqCst) > 0 {
         show(app, Some(CHOICE));
@@ -141,9 +149,12 @@ fn resize_editor(app: &AppHandle, (width, height): (f64, f64)) {
 }
 
 fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let Some(window) = handle.get_webview_window(LABEL) else {
             return;
         };
@@ -280,7 +291,8 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         return;
     }
     match event {
-        UiEvent::ShowSettings
+        UiEvent::AccountChanged
+        | UiEvent::ShowSettings
         | UiEvent::Level { .. }
         | UiEvent::Secondary { .. }
         | UiEvent::Formatting { .. } => (),

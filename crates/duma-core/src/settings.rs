@@ -74,6 +74,17 @@ pub struct Settings {
     pub capture: Capture,
 }
 
+// Device overrides are shared across accounts. Never copy legacy writing
+// preferences into a new profile or overwrite the old settings file.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Device {
+    microphone: Option<String>,
+    show_menu_bar_icon: bool,
+    hotkeys: Option<Hotkeys>,
+    capture: Option<Capture>,
+}
+
 // Only files written before shortcuts could be cleared need the empty Math repair.
 #[derive(Deserialize, Serialize)]
 struct SavedSettings<T> {
@@ -84,6 +95,98 @@ struct SavedSettings<T> {
 }
 
 impl Settings {
+    pub(crate) fn profile(
+        device: &crate::paths::Paths,
+        paths: &crate::paths::Paths,
+    ) -> (Self, Option<String>) {
+        // A damaged account file must never erase the device's capture safeguards.
+        let account = paths
+            .ensure()
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Self::load(&paths.settings()));
+        let (mut settings, warning) = match account {
+            Ok(settings) => (settings, None),
+            Err(error) => (Self::default(), Some(error.to_string())),
+        };
+        let warning = match (warning, settings.apply_device(device)) {
+            (warning, Ok(())) => warning,
+            (Some(account), Err(error)) => Some(format!("{account} {error}")),
+            (None, Err(error)) => Some(error.to_string()),
+        };
+        if warning.is_some() {
+            // Repairing another preference must never opt the user into audio retention.
+            settings.capture.save_audio = false;
+        }
+        (settings, warning)
+    }
+
+    fn apply_device(&mut self, device: &crate::paths::Paths) -> Result<()> {
+        let overrides = device.root.join("device.json");
+        let path = if overrides.try_exists()? {
+            overrides
+        } else {
+            device.settings()
+        };
+        if path.try_exists()? {
+            let bytes = std::fs::read(&path)?;
+            let Ok(SavedSettings {
+                shortcuts_version,
+                settings: prefs,
+            }) = serde_json::from_slice::<SavedSettings<Device>>(&bytes)
+            else {
+                let backup = Self::preserve(&path, &bytes)?;
+                anyhow::bail!(
+                    "Invalid device settings. A copy is in {}.",
+                    backup.display()
+                );
+            };
+            if let Some(capture) = prefs.capture {
+                self.capture = capture;
+            }
+            self.microphone = prefs.microphone;
+            self.show_menu_bar_icon = prefs.show_menu_bar_icon;
+            if let Some(mut keys) = prefs.hotkeys {
+                if shortcuts_version == 0 && keys.solve_math.is_empty() {
+                    keys.solve_math = Hotkeys::default().solve_math;
+                }
+                self.hotkeys = keys;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_profile(
+        &self,
+        device: &crate::paths::Paths,
+        paths: &crate::paths::Paths,
+    ) -> Result<()> {
+        let prefs = Device {
+            microphone: self.microphone.clone(),
+            show_menu_bar_icon: self.show_menu_bar_icon,
+            hotkeys: Some(self.hotkeys.clone()),
+            capture: Some(self.capture.clone()),
+        };
+        let tmp = device.root.join("device.json.tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&SavedSettings {
+                shortcuts_version: 1,
+                settings: prefs,
+            })?,
+        )?;
+        // Stage shared choices first but never publish them on a failed account save.
+        let path = paths.settings();
+        let previous = std::fs::read(&path)?;
+        self.save(&path)?;
+        if let Err(error) = std::fs::rename(tmp, device.root.join("device.json")) {
+            let rollback = path.with_extension("json.tmp");
+            std::fs::write(&rollback, previous)?;
+            std::fs::rename(rollback, path)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Preserve malformed files before offering temporary defaults.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let bytes = match std::fs::read(path) {
@@ -167,6 +270,79 @@ mod tests {
             .unwrap();
             assert_eq!(Settings::load(&path).unwrap().hotkeys.solve_math, expected);
         }
+    }
+
+    #[test]
+    fn migration_preserves_capture_and_failed_profile_saves_keep_both_files() {
+        use crate::paths::Paths;
+        let dir = tempfile::tempdir().unwrap();
+        let device = Paths {
+            root: dir.path().to_owned(),
+        };
+        let profile = device.scoped(Some(uuid::Uuid::now_v7()));
+        profile.ensure().unwrap();
+        let mut before = Settings::default();
+        before.capture.save_audio = false;
+        before.capture.excluded_apps.push("Private".into());
+        before.save(&device.settings()).unwrap();
+        let mut current = Settings::profile(&device, &profile).0;
+        assert_eq!(current.capture, before.capture);
+        current.save_profile(&device, &profile).unwrap();
+        let saved = std::fs::read(device.root.join("device.json")).unwrap();
+        let original = std::fs::read(profile.settings()).unwrap();
+        current.microphone = Some("changed".into());
+        current.math_spell_check = true;
+        std::fs::create_dir(profile.settings().with_extension("json.tmp")).unwrap();
+        assert!(current.save_profile(&device, &profile).is_err());
+        assert_eq!(
+            std::fs::read(device.root.join("device.json")).unwrap(),
+            saved
+        );
+        assert_eq!(std::fs::read(profile.settings()).unwrap(), original);
+        let other = device.scoped(Some(uuid::Uuid::now_v7()));
+        other.ensure().unwrap();
+        assert_eq!(Settings::profile(&device, &other).0.capture, before.capture);
+    }
+
+    #[test]
+    fn clearing_math_survives_device_migration_and_account_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = crate::paths::Paths {
+            root: dir.path().to_owned(),
+        };
+        let owner = device.scoped(Some(uuid::Uuid::now_v7()));
+        let other = device.scoped(Some(uuid::Uuid::now_v7()));
+        std::fs::write(device.settings(), br#"{"hotkeys":{"solve_math":""}}"#).unwrap();
+        let (mut prefs, warning) = Settings::profile(&device, &owner);
+        assert!(warning.is_none());
+        assert_eq!(prefs.hotkeys.solve_math, Hotkeys::default().solve_math);
+        prefs.hotkeys.solve_math.clear();
+        prefs.save_profile(&device, &owner).unwrap();
+        for account in [&owner, &other] {
+            let (prefs, warning) = Settings::profile(&device, account);
+            assert!(warning.is_none());
+            assert_eq!(prefs.hotkeys.solve_math, "");
+        }
+    }
+
+    #[test]
+    fn damaged_profile_without_device_overrides_never_opts_into_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = crate::paths::Paths {
+            root: dir.path().to_owned(),
+        };
+        let owner = device.scoped(Some(uuid::Uuid::now_v7()));
+        owner.ensure().unwrap();
+        std::fs::write(owner.settings(), b"{broken").unwrap();
+        let (mut prefs, warning) = Settings::profile(&device, &owner);
+        assert!(warning.is_some());
+        assert!(!prefs.capture.save_audio);
+        prefs.math_spell_check = true;
+        prefs.save_profile(&device, &owner).unwrap();
+        let (repaired, warning) = Settings::profile(&device, &owner);
+        assert!(warning.is_none());
+        assert!(repaired.math_spell_check);
+        assert!(!repaired.capture.save_audio);
     }
 
     #[test]
