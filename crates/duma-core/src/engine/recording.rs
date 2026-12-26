@@ -19,6 +19,7 @@ use crate::{history, log::EventLog, paths::Paths};
 enum Update {
     Samples(Vec<i16>),
     Transcript(String),
+    Finish,
 }
 
 pub(super) struct Chunks {
@@ -43,7 +44,7 @@ impl Chunks {
 
 pub(super) struct Capture {
     tx: Sender<Update>,
-    worker: thread::JoinHandle<Result<Option<PathBuf>>>,
+    worker: Option<thread::JoinHandle<Result<Option<PathBuf>>>>,
 }
 
 fn pending(paths: &Paths) -> PathBuf {
@@ -96,6 +97,7 @@ impl Capture {
                                 };
                             }
                         }
+                        Update::Finish => break,
                         Update::Transcript(text) => serde_json::to_writer(&mut checkpoint, &text)?,
                     }
                 }
@@ -103,18 +105,36 @@ impl Capture {
                 Ok(Some(path))
             })?;
         chunks.local = Some(tx.clone());
-        Ok(Self { tx, worker })
+        Ok(Self {
+            tx,
+            worker: Some(worker),
+        })
     }
 
     pub(super) fn transcript(&self, text: &str) {
         let _ = self.tx.send(Update::Transcript(text.to_owned()));
     }
 
-    pub(super) fn finish(self) -> Result<Option<PathBuf>> {
-        drop(self.tx);
-        self.worker
+    pub(super) fn finish(mut self) -> Result<Option<PathBuf>> {
+        self.close()
+    }
+
+    fn close(&mut self) -> Result<Option<PathBuf>> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(None);
+        };
+        let _ = self.tx.send(Update::Finish);
+        worker
             .join()
             .map_err(|_| anyhow::anyhow!("Audio writer stopped"))?
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // An earlier job can still be awaiting its transcript at sign-out.
+        // Drain queued samples before its owner can return and repair the WAV.
+        let _ = self.close();
     }
 }
 

@@ -2785,6 +2785,47 @@ fn refresh_cannot_reassign_a_profile() {
 }
 
 #[tokio::test]
+async fn reset_drives_the_recorder_past_an_already_completed_delivery() {
+    let mut queue = Queue::new();
+    let (control, mut release) = watch::channel(Recording::Held);
+    queue.control = Some((Instant::now(), control));
+    let (finished, stopped) = oneshot::channel();
+    queue.capture = Some(stopped);
+    let (saved, receipt) = oneshot::channel();
+    queue.jobs.push_back(Box::pin(async { UiEvent::Idle }));
+    queue.jobs.push_back(Box::pin(async move {
+        release
+            .wait_for(|r| *r == Recording::Stopped(None))
+            .await
+            .unwrap();
+        saved.send(()).unwrap();
+        drop(finished);
+        std::future::pending().await
+    }));
+    queue.reset().await;
+    receipt.await.unwrap();
+}
+
+#[tokio::test]
+async fn sign_out_saves_a_second_recording_behind_a_stalled_first_job() {
+    let rig = blocked(Block::Live, Action::Dictate);
+    rig.fake.world().blocked = None;
+    let paths = rig.client().protected_paths().unwrap();
+    rig.press(Action::Dictate);
+    assert!(matches!(rig.finish(), UiEvent::Listening));
+    rig.engine.sign_out().await.unwrap();
+    assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 2);
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+    rig.login(A).await;
+    let rows = history::recent(&paths).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(matches!(row.outcome.as_str(), "cancelled" | "interrupted"));
+        assert!(history::audio(&paths, &row.id.to_string()).is_ok());
+    }
+}
+
+#[tokio::test]
 async fn sign_out_stops_capture_and_preserves_the_original_recording() {
     let rig = Rig::new();
     let paths = rig.client().protected_paths().unwrap();
