@@ -15,16 +15,10 @@ pub(super) fn supplied_answer(after: &str) -> bool {
         .unwrap_or(tail)
         .trim_start();
     if number.trim_start_matches('.').starts_with(char::is_numeric) {
-        return !SPAN.find(number).is_some_and(|span| {
-            let expr = span.as_str().trim_end();
-            // Preserve a fraction as a supplied answer. A separate sum,
-            // difference or product may have no equals sign of its own.
-            span.start() == 0
-                && (expr.contains('=')
-                    || (expr.len() < 256
-                        && expr.contains(['+', '-', '*'])
-                        && super::equation(&format!("{expr}=")).is_some()))
-        });
+        // An unevaluated expression can itself be the writer's answer.
+        return !SPAN
+            .find(number)
+            .is_some_and(|span| span.start() == 0 && span.as_str().contains('='));
     }
     tail.starts_with(['$', '€', '£'])
         || (first == "a"
