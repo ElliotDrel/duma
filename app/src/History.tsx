@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
-import { historyPage } from "./historyPage";
+import { hasTimestamp, historyPage } from "./historyPage";
 import { Feedback } from "./Feedback";
 import { isListening, reviewFeedback, reviewTarget, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
@@ -162,7 +162,7 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
       <strong>{math ? "Solve math" : spell ? "Spell check" : "Dictation"}</strong>
       <time dateTime={item.started_at}>{time.format(new Date(item.started_at))}</time>
       <span>{item.app}</span>
-      {item.has_audio && (recover || open || active) && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
+      {item.has_audio && <button className="play" aria-label={active ? "Stop playback" : "Play recording"}
         aria-pressed={active} onClick={() => play(item.id)}>
         <Icon name={active ? "stop" : "play"} />{duration(item.duration_ms)}
       </button>}
@@ -331,14 +331,15 @@ export function History({ shortcut, warning, openSettings }: {
       const rows = await api.recent(count + 1);
       // Refresh an edited row beyond this page when possible. If unavailable,
       // historyPage keeps the pinned copy alongside the new results.
-      if (updatedId && rows.length > count && !rows.some(row => row.id === updatedId)) {
-        const updated = await api.feedbackResult(updatedId).catch(() => null);
-        if (updated?.id === updatedId) rows.push(updated);
+      let updated: HistoryItem | undefined;
+      if (updatedId && rows.length > count && !rows.some(row => row.id === updatedId && hasTimestamp(row))) {
+        const result = await api.feedbackResult(updatedId).catch(() => null);
+        if (result?.id === updatedId) updated = result;
       }
       if (request !== loadId.current || count !== limit.current) return;
       setHasOlder(rows.length > count);
       const keep = new Set(pinned);
-      setItems(previous => historyPage(rows, count, previous, keep));
+      setItems(previous => historyPage(rows, count, previous, keep, updated));
       setFailed(false);
     } catch {
       if (request === loadId.current) setFailed(true);
