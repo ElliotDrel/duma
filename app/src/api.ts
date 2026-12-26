@@ -10,6 +10,7 @@ export type Rating = { helpful: boolean; note: string; attachments?: Attachment[
 export type HistoryItem = {
   id: string;
   can_choose_retry: boolean;
+  text_retry: "polish" | "spell_check" | null;
   source_run_id: string | null;
   root: string;
   stages: string[];
@@ -109,7 +110,7 @@ export const api = {
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
   feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
-  retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
+  retry: (id: string, mode: "full" | NonNullable<HistoryItem["text_retry"]>) => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
   copy: (id: string, side: "original" | "final" | "version", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),

@@ -134,6 +134,9 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
   }
 
   const retryMode = retrying?.id === item.id ? retrying.mode : undefined;
+  const [showRetry, setShowRetry] = useState(!!item.failure || item.outcome === "interrupted");
+  const textRetry = item.text_retry;
+  const canRetry = !!textRetry || item.has_audio;
   return <article id={item.id} aria-busy={!!retryMode}>
     <div className="meta">
       <strong>{math ? "Solve math" : spell ? "Spell check" : "Dictation"}</strong>
@@ -178,12 +181,8 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show more"}</button>}
     <div className="result-footer">
       <small>
-        {item.has_audio && <button className="retry" disabled={!!retrying}
-          title="Transcribe and polish this recording again. Saves a new result here without pasting."
-          onClick={() => retry(item.id, "full")}>{retryMode === "full" ? "Retrying…" : "Retry from audio"}</button>}
-        {!spell && !item.failure && original?.trim() && <button className="retry" disabled={!!retrying}
-          title="Polish the original transcript again without sending audio. Saves a new result here without pasting."
-          onClick={() => retry(item.id, "polish")}>{retryMode === "polish" ? "Polishing…" : "Retry polish"}</button>}
+        {canRetry && <button className="versions-toggle" aria-expanded={showRetry}
+          onClick={() => setShowRetry(!showRetry)}>{retryMode ? "Retrying…" : showRetry ? "Close retry" : "Retry…"}</button>}
         {(item.outcome === "retried" ? item.can_choose_retry :
           (!!item.stages.length || item.selected == null) && !item.failure && !stopped && item.outcome !== "unchanged") &&
           <button className="versions-toggle" aria-expanded={open} disabled={saving}
@@ -198,7 +197,7 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
         </button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
-        {!spell && !item.has_audio && <span>No recording here. Playback and audio retry require a saved recording on the original device.</span>}
+        {!spell && !canRetry && <span>No usable transcript or recording on this device.</span>}
         {item.failure || stopped ? null :
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
@@ -208,6 +207,19 @@ function HistoryRow({ item, original, loading, active, copied, play, copy, retry
       </small>
       <Feedback id={item.id} initial={item.feedback} />
     </div>
+    {canRetry && showRetry && <div className="versions">
+      <fieldset disabled={!!retrying}>
+        <legend>Retry with current settings</legend>
+        {textRetry && <button className="retry" onClick={() => retry(item.id, textRetry)}>
+          {textRetry === "spell_check" ? "Retry spell check" : "Retry polish"}
+        </button>}
+        {item.has_audio && <button className="retry" onClick={() => retry(item.id, "full")}>Retry from audio</button>}
+      </fieldset>
+      <small>Uses paid AI. Saves a separate result here without pasting.</small>
+      {spell && !original && <small>Checks your account for the saved selection first. No AI call if unavailable.</small>}
+      {!spell && <small>{!item.has_audio ? "Audio retry needs the recording on the original device." :
+        textRetry ? "Only Retry from audio sends the recording." : "No complete transcript. This sends the saved recording."}</small>}
+    </div>}
     {open && <div className="versions">
       {!!item.stages.length && <fieldset disabled={saving}>
         <legend>Include changes</legend>
@@ -325,10 +337,11 @@ export function History({ shortcut, warning, openSettings }: {
     setRetrying({ id, mode });
     try {
       const result = await api.retry(id, mode);
+      setFilter("all");
       await load();
       requestAnimationFrame(() => document.getElementById(result)?.scrollIntoView({ block: "center" }));
     } catch (cause) {
-      setRetryError({ id, text: typeof cause === "string" ? cause : "Couldn’t retry this dictation." });
+      setRetryError({ id, text: typeof cause === "string" ? cause : "Couldn’t retry this result." });
     } finally {
       setRetrying(undefined);
     }

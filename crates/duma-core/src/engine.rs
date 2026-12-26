@@ -185,6 +185,7 @@ pub enum ShortcutMode {
 pub enum RetryMode {
     Full,
     Polish,
+    SpellCheck,
 }
 
 enum Event {
@@ -393,6 +394,7 @@ struct State {
     settings: Settings,
     settings_warning: Option<String>,
     session: Arc<Session>,
+    retrying: Arc<tokio::sync::Mutex<()>>,
     shortcut_errors: Vec<(String, String)>,
     shortcut_mode: ShortcutMode,
     #[cfg(target_os = "macos")]
@@ -491,6 +493,7 @@ impl Engine {
             #[cfg(target_os = "macos")]
             checked_wispr: None,
             session,
+            retrying: Arc::default(),
             ui,
             log: log.clone(),
         };
@@ -794,9 +797,16 @@ impl State {
                     let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
                     return;
                 }
+                // A second webview or reopened History must not queue a second paid request.
+                let Ok(retrying) = Arc::clone(&self.retrying).try_lock_owned() else {
+                    let _ = reply.send(Err(anyhow::anyhow!("A History retry is already running.")));
+                    return;
+                };
                 let job = Job::new(Instant::now(), self, ports.clone());
                 tokio::spawn(async move {
-                    let _ = reply.send(job.retry(id, retry_mode).await);
+                    let result = job.retry(id, retry_mode).await;
+                    drop(retrying);
+                    let _ = reply.send(result);
                 });
             }
             Event::SpellInputs(ids, reply) => {

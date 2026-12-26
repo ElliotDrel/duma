@@ -23,9 +23,8 @@ const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const LOGOUT: &str = "/auth/v1/logout?scope=local";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
-const NEWEST: &str =
-    "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
-const NEWEST_DICTATION: &str = "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&order=id.desc&limit=1";
+const NEWEST: &str = "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&timings->>history_retry=is.null&order=id.desc&limit=1";
+const NEWEST_DICTATION: &str = "/rest/v1/runs?select=id,mode,input,output&mode=eq.dictate&output=not.is.null&timings->>history_retry=is.null&order=id.desc&limit=1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Latest {
