@@ -240,7 +240,7 @@ async fn save_feedback(
     let _ = window.emit_to(
         other,
         "duma://feedback-saved",
-        serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback }),
+        serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback, "purpose":purpose }),
     );
     Ok(None)
 }

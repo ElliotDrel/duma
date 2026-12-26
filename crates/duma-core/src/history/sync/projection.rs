@@ -90,9 +90,11 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
         }
         if let Some(text) = evidence["transcript"]["text"].as_str() {
             data["evidence"]["transcript"]["text"] = json!(text);
-            if evidence["transcript"]["complete"] == true
-                && evidence["transcript"]["error"].is_null()
-            {
+            // A cancellation can hide the failed stage. Keep the failure marker
+            // for retry eligibility without copying the provider's error message.
+            if !evidence["transcript"]["error"].is_null() {
+                data["evidence"]["transcript"]["error"] = json!(true);
+            } else if evidence["transcript"]["complete"] == true {
                 data["evidence"]["transcript"]["complete"] = json!(true);
             }
         }

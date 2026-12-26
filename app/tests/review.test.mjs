@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canExpire, changeStack, completed, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
+import { canExpire, changeStack, completed, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -67,6 +67,30 @@ test("the active preview, original, and delivered version have separate identiti
   assert.equal(reviewFeedback(item, viewedVersion(item, 1, true)).rated, null);
   assert.equal(reviewFeedback(item, 3).rated, null);
   assert.equal(viewedVersion({ variants: [] }, -1, false), undefined);
+});
+
+test("opening a note respects the fresh vote and never votes for a deleted draft", () => {
+  const fresh = { version: 0, helpful: false, note: "Updated elsewhere" };
+  const draft = { version: 0, helpful: true, note: "My draft" };
+  const edit = feedbackEdit(fresh, null, 0);
+  assert.equal(edit.next, fresh);
+  assert.equal(edit.saveVote, false);
+  assert.deepEqual(feedbackEdit(fresh, draft, 0), {
+    next: { ...draft, helpful: false }, saveVote: false,
+  });
+  assert.deepEqual(feedbackEdit(null, null, 0), { next: null, saveVote: false });
+  assert.deepEqual(feedbackEdit(null, draft, 0), { next: draft, saveVote: false });
+});
+
+test("an explicit thumb click changes the vote without losing an active correction", () => {
+  const draft = { helpful: true, note: "Correction", attachments: [{ id: "shot", name: "file.png" }] };
+  assert.deepEqual(feedbackEdit(null, draft, 0, true), {
+    next: { ...draft, version: 0 }, saveVote: true,
+  });
+  assert.deepEqual(feedbackEdit(draft, null, 3, false), {
+    next: { ...draft, version: 3, helpful: false }, saveVote: true,
+  });
+  assert.equal(feedbackEdit(draft, null, 3, true).saveVote, false);
 });
 
 test("a draft on the original blocks the pill and other previews without hiding its own editor", () => {

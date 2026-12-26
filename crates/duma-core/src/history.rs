@@ -630,6 +630,7 @@ pub enum Submission {
     Note,
 }
 
+#[derive(Debug)]
 pub enum FeedbackSave {
     Saved(Feedback),
     ConfirmReplacement(Feedback),

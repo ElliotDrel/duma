@@ -60,6 +60,17 @@ export function viewedVersion(item: Pick<HistoryItem, "variants">, chosen: numbe
   return original ? 0 : chosen;
 }
 
+// Only an explicit thumb click is a vote. The label that opened a note can
+// be stale by the time the other window's latest submission is read.
+export function feedbackEdit(rated: Rating | null, draft: Rating | null | undefined, version?: number, vote?: boolean) {
+  const saveVote = vote !== undefined && vote !== rated?.helpful;
+  const helpful = vote ?? rated?.helpful ?? draft?.helpful;
+  const next = helpful !== undefined && (saveVote || draft)
+    ? { note: "", ...(draft ?? rated), version, helpful }
+    : rated;
+  return { next, saveVote };
+}
+
 // The pill and legacy notes have no explicit mask. Both refer to delivery,
 // even after another preview becomes preferred in History.
 export function reviewFeedback(item: Pick<HistoryItem, "variants" | "feedback" | "draft">, preview?: number) {

@@ -219,12 +219,12 @@ pub(crate) fn settings(
 }
 
 pub(crate) fn restore(paths: &Paths, current: &mut Settings) -> Result<()> {
-    let db = open(paths)?;
-    for (id, field) in [
-        (1, &mut current.math_dictation),
-        (2, &mut current.math_spell_check),
-    ] {
-        if let Some(value) = db
+    let mut db = open(paths)?;
+    let tx = db.transaction()?;
+    // Publish both values from a single snapshot, or leave both unchanged.
+    let mut settings = [current.math_dictation, current.math_spell_check];
+    for (id, field) in [1, 2].into_iter().zip(&mut settings) {
+        if let Some(value) = tx
             .query_row(
                 "SELECT json_extract(data,'$.enabled') FROM writing WHERE kind='setting' AND id=?1",
                 [Uuid::from_u128(id).to_string()],
@@ -235,6 +235,7 @@ pub(crate) fn restore(paths: &Paths, current: &mut Settings) -> Result<()> {
             *field = value;
         }
     }
+    [current.math_dictation, current.math_spell_check] = settings;
     Ok(())
 }
 

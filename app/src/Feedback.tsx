@@ -1,8 +1,8 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, currentEpoch, invoke, type Rating } from "./api";
 import { keyboard } from "./keyboard";
-import { reviewFeedback } from "./review";
+import { feedbackEdit, reviewFeedback } from "./review";
 import "./feedback.css";
 
 // Each webview has one native close guard, even if several History rows are open.
@@ -24,12 +24,13 @@ const orphans = new Map<string, Rating>();
 
 // One listener for the whole History list. A save in the other window can
 // update a displayed rating, but must never replace a note being written.
-const receive = new Map<string, (feedback: Rating | null, discarded?: boolean) => void>();
+type Saved = { epoch: string; id: string; feedback: Rating; purpose: "rating" | "submit" };
+const receive = new Map<string, (feedback: Rating | null, purpose: Saved["purpose"] | "discard") => void>();
 void listen<{ epoch: string; id: string; feedback: Rating | null }>("duma://draft-discarded", ({ payload }) => {
-  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback, true);
+  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback, "discard");
 });
-void listen<{ epoch: string; id: string; feedback: Rating }>("duma://feedback-saved", ({ payload }) => {
-  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback);
+void listen<Saved>("duma://feedback-saved", ({ payload }) => {
+  if (payload.epoch === currentEpoch()) receive.get(payload.id)?.(payload.feedback, payload.purpose);
 });
 
 type Props = {
@@ -60,6 +61,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
   const [attaching, setAttaching] = useState(false);
   const draft = useRef(orphan ?? initial);
   const local = useRef(backupNote);
+  const [resumable, setResumable] = useState(backupNote);
   const mounted = useRef(false);
   const saved = useRef(initial);
   const committed = useRef(initial);
@@ -71,6 +73,13 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
   const uploading = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
+
+  // Pending writes need the latest backup immediately. The Resume button
+  // needs a render even when a refresh changes only the backup.
+  function rememberBackup(next?: Rating | null) {
+    local.current = next;
+    setResumable(next);
+  }
 
   function change(next: Rating) {
     draft.current = next;
@@ -93,12 +102,12 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     const finish = (ok: boolean) => {
       if (ok) {
         if (purpose === "submit") {
-          local.current = null;
+          rememberBackup(null);
           committed.current = next;
           submitted.current = true;
         }
         if (purpose === "rating") committed.current = { note: "", ...committed.current, version: next.version, helpful: next.helpful };
-        if (backedUp) local.current = next;
+        if (backedUp) rememberBackup(next);
         saved.current = next;
         orphans.delete(orphanKey);
       }
@@ -122,7 +131,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     return writes.current;
   }
 
-  async function edit(helpful: boolean) {
+  async function edit(vote?: boolean) {
     let mask = draft.current?.version ?? version;
     if (!editing) {
       // Pin the row while checking for a backup created in the other window.
@@ -139,21 +148,20 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
           return;
         }
         mask = target.version;
-        local.current = target.draft;
+        rememberBackup(target.draft);
         draft.current = saved.current = committed.current = target.rated;
         setRating(target.rated);
-        if (target.draft) change({ ...target.draft, version: mask, helpful: target.rated?.helpful ?? helpful });
         setOpening(undefined);
       } catch {
         if (mounted.current) setOpening("unavailable");
         return;
       }
     }
-    if (draft.current?.helpful !== helpful) {
-      change({ note: "", ...draft.current, version: mask, helpful });
-      void save("rating");
-    }
-    if (!helpful && compact) void api.settings().then(settings => {
+    const { next, saveVote } = feedbackEdit(draft.current, editing ? null : local.current, mask, vote);
+    if (!next) { close(); return; }
+    if (next !== draft.current) change(next);
+    if (saveVote) void save("rating");
+    if (!next.helpful && compact) void api.settings().then(settings => {
       setPillShortcut(keyboard.display(settings.hotkeys.dictate));
     }).catch(() => setPillShortcut(""));
     setEditing(true);
@@ -175,8 +183,10 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
 
   function cancelReplacement() {
     setReplacement(undefined);
-    if (draft.current?.note || draft.current?.attachments?.length || local.current) textarea.current?.focus();
-    else close();
+    if (draft.current?.note || draft.current?.attachments?.length || local.current) {
+      // React enables the textarea when it removes the confirmation.
+      requestAnimationFrame(() => textarea.current?.focus());
+    } else close();
   }
 
   async function discard() {
@@ -186,7 +196,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     try {
       await api.discardDraft(id, local.current);
       if (draft.current !== current) return;
-      local.current = null;
+      rememberBackup(null);
       saved.current = committed.current;
       close();
     } catch { setStatus("Save failed"); }
@@ -205,14 +215,18 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     onEditing?.(false);
   }
 
+  const backup = useEffectEvent(() => {
+    // A pending vote or submission can still ask for confirmation. A timer
+    // or blur must not enqueue a newer write that supersedes its reply.
+    if (!replacement && !writes.current) void save();
+  });
   const leave = useEffectEvent(() => {
     if (choosing.current || replacement) return;
     if (pending.has(id)) {
       setPrompt(true);
-      void save();
+      backup();
     } else if (compact) close();
   });
-  const backup = useEffectEvent(() => { if (!replacement) void save(); });
 
   // After unmount no editor can retry or discard, so hand the draft to
   // `orphans` and drop the guard once the last save and upload have settled.
@@ -239,17 +253,17 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     };
   }, [id]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (opening || editing || pending.has(id)) return;
-    local.current = backupNote;
+    rememberBackup(backupNote);
     draft.current = committed.current = saved.current = initial;
     setRating(initial);
   }, [initial, backupNote]);
 
   useEffect(() => {
     let revision = 0;
-    receive.set(id, async (next, discarded) => {
-      if (opening || (editing && !discarded)) return;
+    receive.set(id, async (next, purpose) => {
+      if (opening || (editing && purpose !== "discard")) return;
       const request = ++revision;
       if (compact && !editing && next) {
         // Native saves resolve the pill's implicit final version to a number.
@@ -262,12 +276,12 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
       } else if (next && next.version !== (version ?? draft.current?.version)) {
         next = null;
       }
-      if (discarded) {
+      if (purpose === "discard") {
         const previous = local.current;
         const matchesBackup = previous && draft.current && previous.helpful === draft.current.helpful &&
           previous.note === draft.current.note && previous.attachments === draft.current.attachments;
         const untouched = !writes.current && !uploading.current && (draft.current === saved.current || matchesBackup);
-        local.current = null;
+        rememberBackup(null);
         committed.current = next;
         if (untouched) {
           saved.current = next;
@@ -276,6 +290,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
         }
       }
       if (pending.has(id)) return;
+      if (purpose === "submit") rememberBackup(null);
       draft.current = committed.current = saved.current = next;
       setRating(next);
     });
@@ -295,6 +310,17 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
       if (pending.has(id)) textarea.current?.scrollIntoView({ block: "center" });
       leave();
     });
+    return () => {
+      clearInterval(timer);
+      input?.removeEventListener("cancel", cancelled);
+      void closing.then(off => off());
+      backup();
+    };
+  }, [editing, id]);
+
+  const dismissible = editing || (compact && !!opening && opening !== "loading");
+  useEffect(() => {
+    if (!dismissible) return;
     const outside = (event: MouseEvent) => {
       if (root.current?.contains(event.target as Node)) return;
       if (compact && event.target instanceof Element && event.target.closest(".pill.formatting")) return;
@@ -303,14 +329,10 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     window.addEventListener("blur", leave);
     document.addEventListener("click", outside, true);
     return () => {
-      clearInterval(timer);
-      input?.removeEventListener("cancel", cancelled);
-      void closing.then(off => off());
       window.removeEventListener("blur", leave);
       document.removeEventListener("click", outside, true);
-      backup();
     };
-  }, [editing, id]);
+  }, [dismissible, compact]);
 
   async function attach(files: File[]) {
     if (!files.length || uploading.current) return;
@@ -335,7 +357,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
     textarea.current?.focus();
   }
 
-  if (opening) return <div className={compact ? "feedback-compact" : "feedback-history"}>
+  if (opening) return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback-note" role="status">
       {opening === "loading" ? "Checking draft…" : <>
         <div className="feedback-actions">
@@ -357,8 +379,8 @@ export function Feedback({ id, version, initial, backupNote, compact = false, sh
 
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">
-      {(rating || local.current) && !editing && !compact && <button onClick={() => edit((rating ?? local.current)!.helpful)}>
-        {local.current ? "Resume draft" : rating?.note || rating?.attachments?.length ? "Edit note" : "Add note"}
+      {(rating || resumable) && !editing && !compact && <button onClick={() => edit()}>
+        {resumable ? "Resume draft" : rating?.note || rating?.attachments?.length ? "Edit note" : "Add note"}
       </button>}
       {[true, false].map(helpful => {
         const label = helpful ? "Helpful" : "Needs work";
