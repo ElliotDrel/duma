@@ -233,7 +233,10 @@ fn cancel_drops_the_response_and_leaves_no_result() {
 #[test]
 fn timeout_keeps_fallback_despite_late_answer() {
     let rig = editor();
-    let pending = hold(&rig, "This is complete.");
+    // Distinguish three valid versions, including the server's late punctuation.
+    let original = "this is complete.";
+    let late = "This is complete!";
+    let pending = hold(&rig, original);
     // Wait for the model receiver to close before starting the UI event watchdog.
     assert_eq!(
         pending.received.recv_timeout(Duration::from_secs(6)),
@@ -241,7 +244,7 @@ fn timeout_keeps_fallback_despite_late_answer() {
     );
     completed(&rig);
     assert!(
-        pending.answer.send("Late answer".into()).is_err(),
+        pending.answer.send(late.into()).is_err(),
         "timed out polish still listening"
     );
     assert!(
@@ -253,14 +256,29 @@ fn timeout_keeps_fallback_despite_late_answer() {
     assert_eq!(items[0].text, "This is complete.");
     assert_eq!(items[0].polish, Some("timeout"));
     check_editor(&rig, "Notes:\nThis is complete.", 1, CLIPBOARD);
-    rig.fake.world().newest = Some(Ok(cloud_dictation(
-        items[0].id,
-        "This is complete.",
-        "Late answer",
-    )));
+    let id = items[0].id;
+    assert_eq!(items[0].original.as_deref(), Some(original));
+    rig.fake.world().newest = Some(Ok(cloud_dictation(id, original, late)));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "This is complete.");
-    assert_eq!(rig.fake.world().pastes.len(), 2);
+    let paths = Paths {
+        root: rig.profile(),
+    };
+    for (version, expected) in [
+        (Version::Raw, original),
+        (Version::Polished, "This is complete."),
+    ] {
+        history::set_version(&paths, id, version).unwrap();
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), original);
+    assert_eq!(rig.fake.world().pastes.len(), 5);
+    let items = history_of(&rig);
+    assert_eq!(items[0].polish, Some("timeout"));
+    assert_eq!(items[0].text, "This is complete.");
+    assert_eq!(rig.runs().len(), 5);
 }
 
 #[test]
