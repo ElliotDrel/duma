@@ -5,7 +5,7 @@ import { api, invoke, onUiEvent, startSession, type HistoryItem, type UiEvent } 
 import { Feedback } from "./Feedback";
 import { keyboard } from "./keyboard";
 import { proseDiff } from "./proseDiff";
-import { changeStack, completed, isListening, type Result } from "./review";
+import { canExpire, changeStack, completed, isListening, type Result } from "./review";
 import "./overlay.css";
 
 const quiet = Array<number>(7).fill(0);
@@ -31,6 +31,7 @@ function Comparison({ id, label, close }: Result & { close: () => void }) {
 }
 
 function Overlay() {
+  const [choices, setChoices] = useState<string[]>([]);
   const [levels, setLevels] = useState(quiet);
   const [event, setEvent] = useState<UiEvent>({ type: "idle" });
   const [secondary, setSecondary] = useState<Extract<UiEvent, { type: "secondary" }> | null>(null);
@@ -51,14 +52,18 @@ function Overlay() {
   }, [editing, rows]);
 
   useEffect(() => {
-    if (!stack.results.length || stack.open || stack.hover) return;
+    if (!canExpire(stack, choices.length > 0)) return;
     const timer = window.setTimeout(() => dispatch({ type: "expire" }), 4000);
     return () => window.clearTimeout(timer);
-  }, [stack]);
+  }, [stack, choices.length]);
 
   useEffect(() => {
     let dismiss: number | undefined;
     const unlisten = onUiEvent(next => {
+      if (next.type === "formatting") {
+        setChoices(old => next.open ? [...old, next.run_id] : old.filter(id => id !== next.run_id));
+        return;
+      }
       const result = completed(next);
       if (result) dispatch({ type: "result", result });
       if (next.type === "secondary") {
@@ -76,15 +81,26 @@ function Overlay() {
   }, []);
 
   const tone = (shown: UiEvent) => shown.type === "message" || shown.type === "secondary" ? shown.level : shown.type;
-  if (!stack.results.length) return event.type === "idle" ? null : (
+  const pending = choices[0];
+  const choose = (choice: "plain" | "cancel") =>
+    void invoke("formatting_choice", { runId: pending, choice });
+  const prompt = pending && <div className="pill formatting" key={pending} role="group" aria-label="Replacement formatting"
+    onMouseDown={e => e.preventDefault()}>
+    <span>Formatting may be lost.</span>
+    <button onClick={() => choose("cancel")}>Cancel</button>
+    <button onClick={() => choose("plain")}>Replace as plain text</button>
+  </div>;
+  if (!stack.results.length) return !pending && event.type === "idle" ? null : (
     <div className="stage">
-      {secondary && <div className={`pill secondary ${tone(secondary)}`} role="status">
+      {prompt}
+      {!pending && secondary && <div className={`pill secondary ${tone(secondary)}`} role="status">
         <Status event={secondary} levels={levels} />
       </div>}
-      <div className={`pill ${tone(event)}`} role="status"><Status event={event} levels={levels} /></div>
+      {!pending && <div className={`pill ${tone(event)}`} role="status"><Status event={event} levels={levels} /></div>}
     </div>
   );
   return <div className="stage reviewing">
+    {prompt}
     {!editing && status && <div className={`pill live-status ${tone(status)}`} role="status">
       <Status event={status} levels={levels} />
     </div>}

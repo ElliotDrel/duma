@@ -16,9 +16,11 @@ use crate::paths::Channel;
 pub const SCHEMA_VERSION: u32 = 4;
 
 enum WriteRequest {
-    Line(PathBuf, Value, Option<PathBuf>),
+    Line(PathBuf, Value, Vec<PathBuf>),
     Flush(Sender<()>),
-    CheckTerminal(PathBuf, uuid::Uuid, Sender<bool>),
+    #[cfg(test)]
+    Pause(mpsc::Receiver<()>),
+    Reserve(PathBuf, tokio::sync::oneshot::Sender<std::io::Result<()>>),
 }
 
 #[derive(Clone, Debug)]
@@ -67,11 +69,18 @@ impl EventLog {
         std::thread::Builder::new()
             .name("duma-log".into())
             .spawn(move || {
-                let mut failed = std::collections::HashSet::new();
                 for request in rx {
                     match request {
-                        WriteRequest::CheckTerminal(dir, id, done) => {
-                            let _ = done.send(!failed.contains(&(dir, id)));
+                        WriteRequest::Reserve(path, done) => {
+                            // Never upload before the profile can identify an unfinished run.
+                            let result = std::fs::File::create_new(&path).map(drop);
+                            if let Err(Ok(())) = done.send(result) {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
+                        #[cfg(test)]
+                        WriteRequest::Pause(resume) => {
+                            let _ = resume.recv();
                         }
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
@@ -83,24 +92,18 @@ impl EventLog {
                                 .unwrap_or("unknown");
                             let path = dir.join(format!("duma-{date}.jsonl"));
                             let written = append(&path, &line).and_then(|file| {
-                                if pending.is_some() {
+                                if !pending.is_empty() {
                                     file.sync_data()?;
                                 }
                                 Ok(())
                             });
                             if let Err(error) = written {
-                                if line["event"] == "run_completed"
-                                    && let Some(id) = line["run_id"]
-                                        .as_str()
-                                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                                {
-                                    failed.insert((dir, id));
-                                }
                                 // Not log::error!: the logger writes through this thread.
                                 eprintln!("writing {}: {error}", path.display());
-                            } else if let Some(marker) = pending {
-                                // Only retire the checkpoint after the terminal event is visible.
-                                let _ = std::fs::remove_file(marker);
+                            } else {
+                                for marker in pending {
+                                    let _ = std::fs::remove_file(marker);
+                                }
                             }
                         }
                     }
@@ -119,6 +122,13 @@ impl EventLog {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause(&self) -> Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(WriteRequest::Pause(rx)).unwrap();
+        tx
+    }
+
     /// The worker acknowledges after all earlier write attempts, including failed ones.
     pub(crate) fn flush(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
@@ -126,22 +136,22 @@ impl EventLog {
         rx
     }
 
-    /// Fence earlier writes and reject a missing outcome if this worker lost it.
-    /// Ordinary log failures and other profiles cannot disqualify this run.
-    pub(crate) fn terminal_readable(&self, id: uuid::Uuid) -> bool {
-        let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(WriteRequest::CheckTerminal(self.dir.clone(), id, tx))
-            .is_ok()
-            && rx.recv().unwrap_or(false)
+    /// Queue marker creation and cleanup on the same worker as terminal writes.
+    pub(crate) fn reserve(
+        &self,
+        path: PathBuf,
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.tx.send(WriteRequest::Reserve(path, tx));
+        rx
     }
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
     pub fn event(&self, event: &str, data: Value) {
-        self.event_with_checkpoint(event, data, None);
+        self.event_with_checkpoints(event, data, Vec::new());
     }
 
-    pub(crate) fn event_with_checkpoint(&self, event: &str, data: Value, pending: Option<PathBuf>) {
+    pub(crate) fn event_with_checkpoints(&self, event: &str, data: Value, pending: Vec<PathBuf>) {
         let _ = self.tx.send(WriteRequest::Line(
             self.dir.clone(),
             Self::line(event, data),
@@ -173,6 +183,11 @@ impl log::Log for EventLog {
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        // The updater's raw transport errors may include signed redirect URLs.
+        // The shell records a bounded failure reason and stage separately.
+        if record.target().starts_with("tauri_plugin_updater::") {
+            return;
+        }
         self.event(
             "diagnostic",
             json!({
@@ -205,7 +220,7 @@ mod tests {
             .send(WriteRequest::Line(
                 dir.path().to_owned(),
                 line.clone(),
-                Some(marker.clone()),
+                vec![marker.clone()],
             ))
             .unwrap();
         log.flush().recv().unwrap();

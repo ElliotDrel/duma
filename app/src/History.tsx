@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
 import { historyPage } from "./historyPage";
 import { Feedback } from "./Feedback";
-import { forVersion, isListening, reviewTarget, viewedVersion } from "./review";
+import { isListening, reviewFeedback, reviewTarget, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
 import { api, onUiEvent, type HistoryItem } from "./api";
@@ -85,11 +85,13 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
   const changed = !stopped && !item.failure && original != null && original !== final;
   const source = (transcriptOnly || raw || view === "original") && original != null;
   const finalSide = alternative ? "version" : "final";
-  const version = viewedVersion(item, chosen, source);
-  const rated = forVersion(item.feedback, version, prepared);
-  const draft = forVersion(item.draft, version, prepared);
-  const other = (!draft && item.draft) || (rated ? null : item.feedback);
-  const otherVersion = other?.version ?? prepared;
+  const { version, rated, draft, conflict } = reviewFeedback(item, viewedVersion(item, chosen, source));
+  const otherVersion = conflict ?? (!rated && item.feedback ? item.feedback.version ?? prepared : undefined);
+  function viewVersion(mask: number) {
+    const target = reviewTarget(item, mask);
+    setPreview(target.preview);
+    setView(target.view);
+  }
   const copyLabel = source ? "Copy original text" : "Copy final text";
 
   const parts = useMemo(() => {
@@ -210,12 +212,10 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
           onClick={() => document.getElementById(item.source_run_id!)?.scrollIntoView({ block: "center" })}>
           Source result
         </button>}
-        {other && item.variants[otherVersion] != null &&
-          <button className="versions-toggle" disabled={saving || editing} onClick={() => {
-            const target = reviewTarget(item, otherVersion);
-            setPreview(target.preview);
-            setView(target.view);
-          }}>{other === item.draft ? "View draft version" : "View rated version"}</button>}
+        {otherVersion !== undefined && item.variants[otherVersion] != null &&
+          <button className="versions-toggle" disabled={saving || editing} onClick={() => viewVersion(otherVersion)}>
+            {conflict !== undefined ? "View draft version" : "View rated version"}
+          </button>}
         {retryError && <span className="error" role="alert">{retryError}</span>}
         {saveFailed && <span className="error" role="alert">Couldn’t save this change. Try again.</span>}
         {!canRetry && (recover || stopped || open) && (!spell || (!original && !loading)) && <span>
@@ -225,14 +225,21 @@ function HistoryRow({ item, pinned, shortcut, original, loading, active, copied,
           item.outcome === "retried" ? "Retry · Ready to copy" :
           original == null ? (loading ? "Loading selection…" : "Original unavailable") :
           original === item.text && !alternative ? "No changes" : null}
+        {item.polish && <span>{{
+          completed: "AI polish completed",
+          timeout: "Local cleanup · AI polish timed out",
+          failed: "Local cleanup · AI polish failed",
+          rejected: "Local cleanup · AI edit may have changed the meaning",
+        }[item.polish]}</span>}
         {item.outcome === "unverified" && <span>Paste sent · unverified</span>}
         {item.outcome === "not_pasted" && <span className="error">Not pasted · Click the text to copy</span>}
       </small>
-      <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft} shortcut={shortcut}
-        onEditing={open => {
-          setReviewing(open ? chosen : undefined);
-          if (!open) void refresh();
-        }} />
+      {conflict !== undefined && reviewing === undefined ? <small>Finish the draft on its version first.</small> :
+        <Feedback key={version ?? "attempt"} id={item.id} version={version} initial={rated} backupNote={draft} shortcut={shortcut}
+          onViewDraft={viewVersion} onEditing={open => {
+            setReviewing(open ? chosen : undefined);
+            if (!open) void refresh();
+          }} />}
     </div>
     {open && versions && <div className="versions">
       {!!item.stages.length && <fieldset disabled={saving || editing}>

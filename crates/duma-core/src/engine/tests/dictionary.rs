@@ -91,6 +91,7 @@ fn shortcuts_survive_provider_failure_and_model_changes_with_original_saved() {
         rows.iter()
             .all(|r| r.original.as_deref() == Some("aky flow"))
     );
+    assert_eq!(rows[0].polish, Some("rejected"));
     assert_eq!(rows.last().unwrap().stages, ["Dictionary"]);
     assert!(rows.iter().all(|r| r.variant(0) == Some("aky flow")));
     assert!(rig.runs().iter().all(|run| {
@@ -101,6 +102,26 @@ fn shortcuts_survive_provider_failure_and_model_changes_with_original_saved() {
             == 1
     }));
     assert_eq!(rig.fake.world().requests.len(), 3);
+}
+
+#[test]
+fn fallback_shortcuts_never_bypass_the_original_selection_checks() {
+    for change in [TargetChange::Range, TargetChange::Secure] {
+        let rig = Rig::new();
+        save(&rig, "Akiflow", Some("aky flow"));
+        {
+            let mut w = rig.fake.world();
+            w.selection = "aky flow".into();
+            w.change = change;
+            w.model_error = Some(Error::Offline);
+        }
+        rig.press(Action::SpellCheck);
+        assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        let w = rig.fake.world();
+        assert_eq!(w.selection, "aky flow");
+        assert_eq!(w.requests.len(), 1);
+        assert_eq!(w.pastes.len(), 0);
+    }
 }
 
 #[test]
@@ -123,6 +144,181 @@ fn spelling_alias_and_math_can_be_undone_without_touching_each_other() {
     assert_eq!(item.variant(6), Some("teh writer@example.org total 2+2=4"));
     assert_eq!(item.variant(3), Some("The writer@example.org total 2+2="));
     assert_eq!(rig.fake.world().requests.len(), 1);
+}
+
+#[test]
+fn a_model_cannot_change_intent_or_supply_an_answer_around_a_shortcut() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    save(&rig, "writer@example.org", Some("myemail"));
+    for (input, response, expected) in [
+        (
+            "do not send to myemail",
+            "send to myemail",
+            "do not send to writer@example.org",
+        ),
+        (
+            "do not send to myemail total 2+2=",
+            "send to myemail total 2+2=9",
+            "do not send to writer@example.org total 2+2=4",
+        ),
+    ] {
+        rig.fake.world().selection = input.into();
+        rig.fake.world().answer = response.into();
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    let rows = history_of(&rig);
+    assert_eq!(rows[0].stages, ["Dictionary", "Math"]);
+    assert_eq!(rows[1].stages, ["Dictionary"]);
+    let runs = rig.runs();
+    assert!(
+        runs.iter()
+            .all(|row| row["evidence"]["guard_rejected"].is_string())
+    );
+    assert_eq!(rig.fake.world().requests.len(), 2);
+}
+
+#[test]
+fn four_named_steps_retain_every_choice_and_the_final_answer_offsets() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    save(&rig, "writer42@example.org", Some("myemail"));
+    rig.fake.world().before = "Intro".into();
+    rig.fake.world().live.text = "hello myemail total 2+2=".into();
+    rig.fake.world().answer = "Hello myemail total 2+2=".into();
+    let final_text = " Hello writer42@example.org total 2+2=4";
+    rig.assert_pasted(&rig.dictate(), final_text);
+    let rows = history_of(&rig);
+    let item = &rows[0];
+    assert_eq!(
+        item.stages,
+        ["AI polish", "Dictionary", "Cursor spacing", "Math"]
+    );
+    for mask in 0..16 {
+        let space = if mask & 4 == 0 { "" } else { " " };
+        let hello = if mask & 1 == 0 { "hello" } else { "Hello" };
+        let email = if mask & 2 == 0 {
+            "myemail"
+        } else {
+            "writer42@example.org"
+        };
+        let answer = if mask & 8 == 0 { "" } else { "4" };
+        let expected = format!("{space}{hello} {email} total 2+2={answer}");
+        assert_eq!(item.variant(mask), Some(expected.as_str()), "mask {mask}");
+    }
+    let end = final_text.encode_utf16().count();
+    let runs = rig.runs();
+    let evidence = &runs[0]["evidence"];
+    assert_eq!(evidence["math_ranges"], json!([[end - 1, end]]));
+    assert_eq!(evidence["math_undo"], json!([[[end - 1, end, ""]]]));
+    assert_eq!(rig.fake.world().requests.len(), 1);
+}
+
+#[test]
+fn literal_shortcuts_and_equations_survive_both_writing_paths_and_versions() {
+    let reference = "[myemail 💬](https://example.org/2+2=)";
+    let replacement = "[contact](https://example.org/8+9=)";
+    let source = format!("hello myemail {reference} total 3+4=");
+    let cleaned = source.replacen("hello", "Hello", 1);
+    for action in [Action::SpellCheck, Action::Dictate] {
+        let rig = Rig::new();
+        let mut settings = rig.engine.settings().unwrap();
+        settings.math_spell_check = true;
+        settings.math_dictation = true;
+        rig.engine.set_settings(settings).unwrap();
+        save(&rig, replacement, Some("myemail"));
+        rig.fake.world().answer.clone_from(&cleaned);
+        let event = if action == Action::SpellCheck {
+            rig.fake.world().selection.clone_from(&source);
+            rig.press(action);
+            rig.finish()
+        } else {
+            rig.fake.world().live.text.clone_from(&source);
+            rig.dictate()
+        };
+        let expected = format!("Hello {replacement} {reference} total 3+4=7");
+        rig.assert_pasted(&event, &expected);
+        let rows = history_of(&rig);
+        assert_eq!(rows[0].variant(4), Some(format!("{source}7").as_str()));
+        assert_eq!(rows[0].variant(5), Some(format!("{cleaned}7").as_str()));
+        assert_eq!(rows[0].variant(7), Some(expected.as_str()));
+        let runs = rig.runs();
+        let evidence = &runs[0]["evidence"];
+        let end = expected.encode_utf16().count();
+        assert_eq!(evidence["math_ranges"], json!([[end - 1, end]]));
+        assert_eq!(evidence["math_undo"], json!([[[end - 1, end, ""]]]));
+        assert_eq!(evidence["dictionary_rules"].as_array().unwrap().len(), 1);
+        assert!(!evidence["steps"].to_string().contains("__DUMA_KEEP_"));
+        let start = "hello myemail ".encode_utf16().count();
+        let world = rig.fake.world();
+        assert_eq!(world.requests.len(), 1);
+        assert_eq!(
+            world.requests[0]["literal_ranges"],
+            json!([[start, start + reference.encode_utf16().count()]])
+        );
+    }
+}
+
+#[test]
+fn an_old_server_cannot_change_the_case_of_a_dictated_address() {
+    let rig = Rig::new();
+    save(&rig, "Akiflow", Some("aky"));
+    rig.fake.world().live.text = "writer@example.org uses aky".into();
+    rig.fake.world().answer = "Writer@example.org uses aky.".into();
+    rig.assert_pasted(&rig.dictate(), "writer@example.org uses Akiflow");
+    assert_eq!(history_of(&rig)[0].polish, Some("rejected"));
+}
+
+#[tokio::test]
+async fn fallback_preserves_exact_saved_terms_on_delivery_and_audio_retry() {
+    let rig = Rig::new();
+    for term in ["iPhone", "eBay", "macOS", "npm"] {
+        save(&rig, term, None);
+    }
+    for (spoken, expected) in [
+        ("iPhone repair", "iPhone repair"),
+        ("eBay", "eBay"),
+        ("macOS, please", "macOS, please"),
+        ("npm install", "npm install"),
+        ("npmjs works", "Npmjs works"),
+        ("use npm", "Use npm"),
+    ] {
+        rig.fake.world().before.clear();
+        rig.fake.world().samples = Some(vec![0.25; 12_500]);
+        rig.fake.world().live.text = spoken.into();
+        rig.fake.world().model_error = Some(Error::Timeout);
+        rig.assert_pasted(&rig.dictate(), expected);
+        let id = history_of(&rig)[0].id;
+        rig.fake.world().model_error = None;
+        rig.fake.world().answer = "Change the intent.".into();
+        rig.engine
+            .retry_recording(id, RetryMode::Full)
+            .await
+            .unwrap();
+        let rows = history_of(&rig);
+        assert_eq!(rows[0].text, expected);
+        assert_eq!(rows[0].original.as_deref(), Some(spoken));
+        assert_eq!(rows[0].polish, Some("rejected"));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 6);
+}
+
+#[test]
+fn rejected_cloud_output_uses_the_same_saved_spelling() {
+    let rig = Rig::new();
+    save(&rig, "eBay", None);
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        timed_out_model(&rig, "dictate", "eBay is down"),
+        "eBay is down",
+        "eBay is working",
+    )));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "eBay is down");
 }
 
 #[test]
@@ -179,7 +375,7 @@ async fn sign_out_revokes_dictionary_access_without_sharing_or_erasing_terms() {
     assert!(hints(&rig.client()).is_err());
     rig.login(B).await;
     rig.dictate();
-    assert!(rig.fake.world().keywords[0].is_empty());
+    assert_eq!(rig.fake.world().keywords[0].len(), 0);
     assert_eq!(hints(&rig.client()).unwrap(), Vec::<String>::new());
     assert!(hints(&a).is_err());
     rig.client().sign_out().await.unwrap();

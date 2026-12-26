@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changeStack, completed, forVersion, reviewTarget, viewedVersion } from "../src/review.ts";
+import { canExpire, changeStack, completed, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -28,6 +28,17 @@ test("hover pauses expiry and the pointer stays over the same result", () => {
   assert.deepEqual(changeStack(stack, { type: "expire" }), { results: [] });
 });
 
+test("formatting choices pause expiry without replacing a result or its editor", () => {
+  const result = add({ results: [] }, dictation);
+  assert.equal(canExpire(result, false), true);
+  assert.equal(canExpire(result, true), false);
+  assert.equal(completed({ type: "formatting", run_id: "choice", open: true }), undefined);
+  const note = changeStack(result, { type: "open", id: "d" });
+  assert.equal(canExpire(note, true), false);
+  assert.equal(canExpire(note, false), false);
+  assert.equal(add(note, spelling).open, "d");
+});
+
 test("later completions cannot retarget a draft or diff", () => {
   let stack = add({ results: [] }, spelling);
   stack = changeStack(stack, { type: "open", id: "s" });
@@ -51,8 +62,42 @@ test("the active preview, original, and delivered version have separate identiti
   const vote = { version: viewedVersion(item, 1, false), helpful: false, note: "typo" };
   assert.equal(vote.version, 1);
   item.selected = 0;
-  assert.equal(forVersion(vote, 1, 3), vote);
-  assert.equal(forVersion(vote, viewedVersion(item, 1, true), 3), null);
-  assert.equal(forVersion(vote, 3, 3), null);
+  item.feedback = vote;
+  assert.equal(reviewFeedback(item, 1).rated, vote);
+  assert.equal(reviewFeedback(item, viewedVersion(item, 1, true)).rated, null);
+  assert.equal(reviewFeedback(item, 3).rated, null);
   assert.equal(viewedVersion({ variants: [] }, -1, false), undefined);
+});
+
+test("a draft on the original blocks the pill and other previews without hiding its own editor", () => {
+  const draft = { version: 0, helpful: false, note: "unfinished", attachments: [{ id: "x", name: "draft.txt" }] };
+  const item = { variants: ["raw", "edited", null, "final"], selected: 1, feedback: null, draft };
+  for (const preview of [undefined, 1, 3]) {
+    const target = reviewFeedback(item, preview);
+    assert.equal(target.conflict, 0);
+    assert.equal(target.draft, null);
+  }
+  assert.equal(reviewFeedback(item, 0).draft, draft);
+  assert.equal(reviewFeedback(item, 0).conflict, undefined);
+  item.draft = null;
+  assert.equal(reviewFeedback(item).conflict, undefined);
+});
+
+test("a numeric final save stays visible on the pill even when History prefers the original", () => {
+  const rating = { version: 3, helpful: true, note: "final" };
+  const item = { variants: ["original", "edited", null, "final"], selected: 0, feedback: rating };
+  assert.equal(reviewFeedback(item).version, 3);
+  assert.equal(reviewFeedback(item).rated, rating);
+  assert.equal(reviewFeedback(item, 0).rated, null);
+  item.feedback = { ...rating, version: 0 };
+  assert.equal(reviewFeedback(item).rated, null);
+});
+
+test("legacy backups belong to delivery and attempts without output have no version", () => {
+  const draft = { helpful: true, note: "unfinished" };
+  const item = { variants: ["raw", "final"], draft, feedback: null };
+  assert.equal(reviewFeedback(item, 0).conflict, 1);
+  assert.equal(reviewFeedback(item).draft, draft);
+  assert.equal(reviewFeedback({ ...item, variants: [] }).version, undefined);
+  assert.equal(reviewFeedback({ ...item, variants: [] }).draft, draft);
 });

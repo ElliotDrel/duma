@@ -3,7 +3,7 @@
     reason = "fixture setup propagates I/O failures and test conditions use assertions"
 )]
 use super::{
-    Backend, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, pending,
+    Backend, Page, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, pending,
     receive, restore, settings,
 };
 use crate::{
@@ -132,12 +132,12 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
     let other = profile(&first, b);
     let id = local(&writer)?;
     let image = png()?;
-    let shot = history::attach(&writer, id, "capture.png", &image)?;
-    let disguised = history::attach(&writer, id, "fake.png", b"RIFFLOCAL_ONLY")?;
+    let shot = history::attach(&writer, id, None, "capture.png", &image)?;
+    let disguised = history::attach(&writer, id, None, "fake.png", b"RIFFLOCAL_ONLY")?;
     let mut trailing = image.clone();
     trailing.extend(b"RIFFLOCAL_ONLY");
     assert!(!super::files::permitted("fake.png", &trailing));
-    let _ = history::attach(&writer, id, "abandoned.png", &image)?;
+    let _ = history::attach(&writer, id, None, "abandoned.png", &image)?;
     let mut note = Feedback {
         version: Some(1),
         helpful: false,
@@ -241,14 +241,14 @@ fn concurrent_edits_survive_old_ack_and_out_of_order_delivery() -> Result<()> {
     settings(&p, &original, &enabled, || Ok(()), || Ok(()))?;
     let older = pending(&p)?.1;
     settings(&p, &enabled, &original, || Ok(()), || Ok(()))?;
-    receive(&p, &older, &older, true)?;
+    receive(&p, &older, &older, Page::Complete)?;
     let newer = pending(&p)?.1;
     assert_eq!(newer.len(), 1);
     let other = tempfile::tempdir()?;
     let q = profile(&other, owner);
-    receive(&q, &[], &newer, true)?;
-    assert!(!receive(&q, &[], &older, true)?);
-    assert!(!receive(&q, &[], &newer, true)?);
+    receive(&q, &[], &newer, Page::Complete)?;
+    assert!(!receive(&q, &[], &older, Page::Complete)?);
+    assert!(!receive(&q, &[], &newer, Page::Complete)?);
     let mut actual = enabled;
     restore(&q, &mut actual)?;
     assert!(!actual.math_spell_check);
@@ -275,8 +275,28 @@ fn cancelled_and_private_fields_leave_no_available_text() -> Result<()> {
         row["evidence"]["prepared_text"] = json!("LOCAL_ONLY");
         crate::log::append(&log, &row)?;
     }
+    let retry = Uuid::now_v7();
+    crate::log::append(
+        &log,
+        &json!({
+            "event":"run_completed","run_id":retry,"started_at":"date",
+            "run":{"action":"spell_check","outcome":{"status":"retried","output_text":"LOCAL_ONLY"}},
+            "evidence":{"excluded":true,"source_run_id":Uuid::now_v7(),"spell_input":"teh"}
+        }),
+    )?;
+    let correction = Feedback {
+        version: Some(1),
+        helpful: false,
+        note: "LOCAL_ONLY".into(),
+        attachments: vec![],
+    };
+    history::submit_feedback(&paths, retry, &correction, history::Submission::Note, None)?;
+    assert_eq!(
+        history::require_run(&paths, retry)?.feedback,
+        Some(correction)
+    );
     let batch = pending(&paths)?.1;
-    assert_eq!(batch.len(), 4);
+    assert_eq!(batch.len(), 5);
     assert!(
         batch
             .iter()
@@ -294,6 +314,7 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
     let owner = Uuid::now_v7();
     let first = profile(&a, owner);
     let second = profile(&b, owner);
+    let profile = crate::dictionary::ProfileDictionary::open(&second.root);
     for (device, term) in [(&first, "Alpha"), (&second, "Bravo")] {
         Dictionary::change(
             &device.root,
@@ -314,6 +335,8 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
         );
         assert_eq!(Dictionary::sync_changes(&device.root)?.len(), 2);
     }
+    let before_removal = profile.snapshot();
+    assert_eq!(before_removal.apply("localkey").0, "localkey");
     let (id, _, _) = Dictionary::sync_changes(&first.root)?
         .into_iter()
         .find(|r| r.2["term"] == "Alpha")
@@ -325,10 +348,39 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
     )?;
     exchange(&first, owner, &login(owner), &service).await?;
     exchange(&second, owner, &login(owner), &service).await?;
+    assert_eq!(profile.snapshot().apply("localkey").0, "Bravo");
+    assert_eq!(before_removal.apply("localkey").0, "localkey");
     for device in [&first, &second] {
         assert_eq!(Dictionary::load(&device.root)?.apply("localkey").0, "Bravo");
         assert!(pending(device)?.1.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn sync_cannot_promote_a_run_with_unresolved_local_markers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let p = profile(&dir, owner);
+    let id = Uuid::now_v7();
+    let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-12-25T00:00:00Z",
+        "run":{"action":"dictate","outcome":{"status":"completed","output_text":"cloud"}},
+        "evidence":{"transcript":{"text":"spoken"}}});
+    let row = super::Row {
+        kind: "run".into(),
+        id,
+        revision: id,
+        data,
+        seq: 1,
+    };
+    let marker = p.root.join(format!("{id}.pending"));
+    fs::write(&marker, [])?;
+    receive(&p, &[], &[row], Page::Complete)?;
+    let reopened = profile(&dir, owner);
+    assert!(history::find(&reopened, id)?.is_none());
+    assert!(history::latest(&reopened, crate::backend::Latest::Result)?.is_none());
+    fs::remove_file(marker)?;
+    assert_eq!(history::require_run(&reopened, id)?.text, "cloud");
     Ok(())
 }
 
@@ -355,7 +407,7 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             data,
             seq: 0,
         });
-        receive(&p, &[], &rows, true)?;
+        receive(&p, &[], &rows, Page::Complete)?;
         let reopened = profile(&dir, owner);
         assert!(!history::require_run(&reopened, id)?.eligible());
         if status == "failed" && stage == "delivery" {
@@ -379,6 +431,38 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn interrupted_polish_requires_a_verified_checkpoint_on_both_devices() -> Result<()> {
+    let owner = Uuid::now_v7();
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let writer = profile(&a, owner);
+    let reader = profile(&b, owner);
+    let service = Service::default();
+    let legacy = Uuid::now_v7();
+    let verified = Uuid::now_v7();
+    for (id, transcript) in [
+        (legacy, json!({"text":"partial"})),
+        (verified, json!({"text":"complete", "complete":true})),
+    ] {
+        let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"interrupted"}},
+            "evidence":{"transcript":transcript}});
+        crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    exchange(&reader, owner, &login(owner), &service).await?;
+    for device in [&writer, &reader] {
+        let item = history::require_run(device, legacy)?;
+        assert_eq!(item.original.as_deref(), Some("partial"));
+        assert_eq!(item.text_retry, None);
+        let item = history::require_run(device, verified)?;
+        assert_eq!(item.text_retry, Some(crate::engine::RetryMode::Polish));
+        assert!(!item.has_audio);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
     let owner = Uuid::now_v7();
     let a = tempfile::tempdir()?;
@@ -396,7 +480,7 @@ async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
     let local = history::require_run(&writer, id)?;
     assert_eq!(local.variants.len(), 16);
     assert!(local.variants.iter().all(Option::is_some));
-    for mask in [2, 5, 6, 9, 10, 15] {
+    for mask in 0..local.variants.len() {
         history::set_version(&writer, id, Version::Edits(mask))?;
         exchange(&writer, owner, &login(owner), &service).await?;
         exchange(&reader, owner, &login(owner), &service).await?;
@@ -424,7 +508,7 @@ fn reject_incomplete_attachment_set_without_leaving_an_orphan() -> Result<()> {
         kind: "feedback".into(),
         data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":id,"name":"a.txt"},{"id":missing,"name":"b.txt"}]},"files":{(id.to_string()):"YQ=="}}),
     };
-    assert!(!receive(&paths, &[], &[row], true)?);
+    assert!(!receive(&paths, &[], &[row], Page::Complete)?);
     assert_eq!(pending(&paths)?.0, 1);
     assert!(history::attachment(&paths, run, id).is_err());
     assert!(super::submitted(&paths, run)?.is_none());
@@ -459,6 +543,8 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
     };
     history::submit_feedback(&p, id, &preview, history::Submission::Rating, None)?;
     assert!(history::backup_feedback(&p, id, &preview).is_err());
+    assert!(history::attach(&p, id, preview.version, "blocked.txt", b"blocked").is_err());
+    assert!(!p.root.join("feedback").join(id.to_string()).exists());
     assert!(history::submit_feedback(&p, id, &preview, history::Submission::Note, None).is_err());
     let item = history::require_run(&p, id)?;
     assert_eq!(item.feedback, Some(preview.clone()));
@@ -468,6 +554,11 @@ fn a_pill_rates_delivery_and_a_preview_cannot_steal_its_draft() -> Result<()> {
     assert!(history::submit_feedback(&p, id, &preview, history::Submission::Rating, None).is_err());
     history::discard_draft(&p, id, Some(&vote))?;
     assert!(history::require_run(&p, id)?.draft.is_none());
+    preview.version = Some(0);
+    history::backup_feedback(&p, id, &preview)?;
+    assert!(history::attach(&p, id, None, "blocked.txt", b"blocked").is_err());
+    assert!(history::attach(&p, id, Some(0), "allowed.txt", b"allowed").is_ok());
+    assert_eq!(history::require_run(&p, id)?.draft, Some(preview));
     Ok(())
 }
 
@@ -552,14 +643,14 @@ fn interrupted_dictionary_pages_never_enable_partial_rules() -> Result<()> {
         seq,
         data: json!({"entry":{"term":term,"alias":"localkey","learned_from":null}}),
     };
-    receive(&paths, &[], &[entry("Alpha", 1)], false)?;
+    receive(&paths, &[], &[entry("Alpha", 1)], Page::Partial)?;
     let reopened = profile(&dir, owner);
     assert_eq!(
         Dictionary::load(&reopened.root)?.apply("localkey").0,
         "localkey"
     );
     assert!(pending(&reopened)?.1.is_empty());
-    receive(&reopened, &[], &[entry("Bravo", 2)], true)?;
+    receive(&reopened, &[], &[entry("Bravo", 2)], Page::Complete)?;
     assert_eq!(
         Dictionary::load(&reopened.root)?.apply("localkey").0,
         "localkey"
@@ -573,8 +664,8 @@ fn discard_requires_the_same_draft_and_keeps_submitted_attachments() -> Result<(
     let root = tempfile::tempdir()?;
     let p = profile(&root, Uuid::now_v7());
     let id = local(&p)?;
-    let keep = history::attach(&p, id, "saved.txt", b"saved")?;
-    let drop_id = history::attach(&p, id, "draft.txt", b"draft")?;
+    let keep = history::attach(&p, id, None, "saved.txt", b"saved")?;
+    let drop_id = history::attach(&p, id, None, "draft.txt", b"draft")?;
     let saved = Feedback {
         version: Some(1),
         helpful: true,
@@ -658,6 +749,78 @@ async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() 
     Ok(())
 }
 
+#[tokio::test]
+async fn damaged_choices_never_block_an_upload_or_force_a_different_paste() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let service = Service::default();
+    let good = local(&paths)?;
+    let broken = local(&paths)?;
+    let db = super::open(&paths)?;
+    history::set_version(&paths, good, Version::Raw)?;
+    history::set_version(&paths, broken, Version::Raw)?;
+    // Old builds could leave an invalid copy pending alongside its source.
+    db.execute(
+        "INSERT INTO writing SELECT 'choice',root,revision,json_object('run',run,'edits',256),1
+        FROM choices WHERE root=?1",
+        [broken.to_string()],
+    )?;
+    for mask in [256, -1] {
+        db.execute(
+            "UPDATE choices SET edits=?1 WHERE root=?2",
+            rusqlite::params![mask, broken.to_string()],
+        )?;
+        let item = history::require_run(&paths, broken)?;
+        assert!(history::preferred(&paths, &item).is_err());
+        let (_, batch) = pending(&paths)?;
+        assert_eq!(batch.iter().filter(|r| r.kind == "choice").count(), 1);
+        assert!(batch.iter().any(|r| r.kind == "choice" && r.id == good));
+    }
+    // More than a page of malformed IDs cannot starve a valid edit.
+    for i in 0..65 {
+        let id = Uuid::now_v7().to_string();
+        let invalid = String::from("not-an-id");
+        let row = match i % 3 {
+            0 => [format!("invalid-{i}"), id.clone(), id],
+            1 => [id.clone(), invalid, id],
+            _ => [id.clone(), id, invalid],
+        };
+        db.execute("INSERT INTO choices VALUES(?1,?2,1,?3)", row)?;
+    }
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM choices", [], |r| r.get::<_, i64>(0))?,
+        67
+    );
+    {
+        let store = service.0.lock().unwrap();
+        assert_eq!(store.rows.len(), 3);
+        assert!(
+            store
+                .rows
+                .iter()
+                .any(|r| r["kind"] == "choice" && r["id"] == good.to_string())
+        );
+    }
+    history::set_version(&paths, broken, Version::Polished)?;
+    let repaired = history::require_run(&paths, broken)?;
+    assert_eq!(history::preferred(&paths, &repaired)?.1, " 2+2=4 ");
+    let (_, edits) = pending(&paths)?;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].id, broken);
+    assert_eq!(edits[0].data["edits"], 1);
+    history::set_version(&paths, broken, Version::Raw)?;
+    receive(&paths, &edits, &[], Page::Complete)?;
+    let (_, latest) = pending(&paths)?;
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].data["edits"], 0);
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    Ok(())
+}
+
 #[test]
 fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -677,7 +840,7 @@ fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<(
         kind: "dictionary".into(),
         data: json!({"entry":{"term":"Bravo"}}),
     };
-    assert!(receive(&paths, &[], &[row], true)?);
+    assert!(receive(&paths, &[], &[row], Page::Complete)?);
     assert_eq!(super::Dictionary::sync_changes(&paths.root)?.len(), 1);
     assert_eq!(
         db.query_row("SELECT count(*) FROM writing WHERE dirty=2", [], |r| r
@@ -704,13 +867,13 @@ fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<
     let (_, batch) = pending(&paths)?;
     assert!(!batch.is_empty());
     db.execute_batch("CREATE TRIGGER fail_store BEFORE INSERT ON writing WHEN NEW.kind='feedback' BEGIN SELECT RAISE(ABORT,'blocked'); END;")?;
-    assert!(receive(&paths, &batch, &rows, true).is_err());
+    assert!(receive(&paths, &batch, &rows, Page::Complete).is_err());
     assert!(history::attachment(&paths, id, file).is_err());
     let (cursor, retry) = pending(&paths)?;
     assert_eq!(cursor, 0);
     assert_eq!(retry.len(), batch.len());
     db.execute_batch("DROP TRIGGER fail_store;")?;
-    assert!(receive(&paths, &retry, &rows, true)?);
+    assert!(receive(&paths, &retry, &rows, Page::Complete)?);
     assert_eq!(pending(&paths)?.0, 4);
     assert_eq!(fs::read(history::attachment(&paths, id, file)?)?, b"a");
     Ok(())

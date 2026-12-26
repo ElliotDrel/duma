@@ -61,7 +61,7 @@ export function App() {
     primary.type === "working" ? primary.label : "";
   const [testing, setTesting] = useState(false);
   const [micError, setMicError] = useState("");
-  const [folderError, setFolderError] = useState("");
+  const [openError, setOpenError] = useState("");
   const [notice, setNotice] = useState("");
   const timeout = useRef<number>(undefined);
   const writes = useRef(Promise.resolve());
@@ -89,7 +89,7 @@ export function App() {
   useEffect(() => {
     const events = onUiEvent(event => {
       setCancelError("");
-      if (event.type !== "secondary") setPrimary(event);
+      if (event.type !== "secondary" && event.type !== "formatting") setPrimary(event);
     });
     return () => { void events.then(stop => stop()); };
   }, []);
@@ -135,12 +135,12 @@ export function App() {
     writes.current = pending;
   }
 
-  async function revealFolder(folder: "logs" | "data") {
+  async function openResource(resource: "logs" | "data" | "notes") {
     try {
-      await api.revealFolder(folder);
-      setFolderError("");
+      await (resource === "notes" ? api.releaseNotes() : api.revealFolder(resource));
+      setOpenError("");
     } catch (error) {
-      setFolderError(`Couldn’t show folder. ${error}`);
+      setOpenError(`Couldn’t open ${resource === "notes" ? "release notes" : "folder"}. ${error}`);
     }
   }
 
@@ -316,11 +316,13 @@ export function App() {
         </section>
       </fieldset>
       <footer className="row">
-        <button onClick={() => void revealFolder("logs")}>Show logs folder</button>
-        <button onClick={() => void revealFolder("data")}>Show data folder</button>
-        <small>Duma v{status.version}</small>
+        <button onClick={() => void openResource("logs")}>Show logs folder</button>
+        <button onClick={() => void openResource("data")}>Show data folder</button>
+        <small>{status.channel === "prod"
+          ? <button onClick={() => void openResource("notes")}>Duma v{status.version} · Release notes</button>
+          : <>Duma v{status.version}</>}</small>
       </footer>
-      {folderError && <small className="error" role="alert">{folderError}</small>}
+      {openError && <small className="error" role="alert">{openError}</small>}
       </>}
       </main>}
       </div>

@@ -12,17 +12,19 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::ports::Ports;
+use super::protected::{self, alternate_math};
 use super::recording::{self, Capture, Chunks};
 use super::selection::{self, capture};
 use super::{Action, Level, Recording, State, UiEvent};
 use crate::backend::Latest;
 use crate::log::now_rfc3339;
+use crate::math;
 use crate::text;
 use crate::{backend, config, history};
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Stage {
+pub(super) enum Stage {
     SignIn,
     Microphone,
     Transcription,
@@ -35,7 +37,7 @@ enum Stage {
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum Outcome {
+pub(super) enum Outcome {
     Completed {
         #[serde(skip_serializing_if = "Option::is_none")]
         output_text: Option<String>,
@@ -64,6 +66,7 @@ enum Audio {
 type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 
 pub(super) enum Ready {
+    Cancelled,
     Paste(String),
     Unchanged,
 }
@@ -76,7 +79,13 @@ pub(super) struct Last {
     pending: bool,
 }
 
+// An empty ID-only file, independent of both the audio preference and logs directory.
+pub(super) fn pending_result(paths: &crate::paths::Paths, id: Uuid) -> std::path::PathBuf {
+    paths.root.join(format!("{id}.pending"))
+}
+
 pub(super) struct Job<P> {
+    reservation: Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
     ports: P,
     snapshot: State,
     pub(super) id: Uuid,
@@ -96,6 +105,7 @@ impl<P: Ports> Job<P> {
     pub(super) fn new(at: Instant, state: &State, ports: P) -> Self {
         Self {
             ports,
+            reservation: None,
             snapshot: state.clone(),
             id: Uuid::now_v7(),
             at,
@@ -118,7 +128,7 @@ impl<P: Ports> Job<P> {
         let ui = std::sync::Arc::clone(&self.snapshot.ui);
         let id = self.id;
         self.snapshot.ui = std::sync::Arc::new(move |event| {
-            if *current.borrow() == id {
+            if *current.borrow() == id || matches!(event, UiEvent::Formatting { .. }) {
                 ui(event);
             }
         });
@@ -128,10 +138,10 @@ impl<P: Ports> Job<P> {
         (self.snapshot.ui)(UiEvent::Working { label });
     }
 
-    fn finish_capture(&mut self) {
+    async fn finish_capture(&mut self) {
         if let Some(capture) = self.capture.take() {
             self.mark("audio_save_started");
-            self.audio = match capture.finish() {
+            self.audio = match capture.finish().await {
                 Ok(Some(path)) => Audio::Saved(path),
                 Ok(None) => Audio::Skipped,
                 Err(error) => {
@@ -148,24 +158,24 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    pub(super) fn stop_if_revoked(&mut self, action: Action) -> bool {
+    pub(super) async fn stop_if_revoked(&mut self, action: Action) -> bool {
         if self.current() {
             return false;
         }
-        self.finish_capture();
+        self.finish_capture().await;
         self.log(action, &Outcome::Cancelled);
         true
     }
 
-    /// Delivers and logs the run, and returns what the UI should show once the engine is idle.
-    pub(super) fn finish(
-        mut self,
+    /// Only this part needs the paste lock and the previous job's delivery slot.
+    pub(super) fn deliver(
+        &mut self,
         action: Action,
         result: Option<Result<Ready>>,
         last: &mut Last,
-    ) -> UiEvent {
-        if self.stop_if_revoked(action) {
-            return UiEvent::Idle;
+    ) -> Outcome {
+        if !self.current() {
+            return Outcome::Cancelled;
         }
         self.mark("delivery_started");
         let result = match result {
@@ -177,12 +187,12 @@ impl<P: Ports> Job<P> {
                         .state
                         .text
                         .as_deref()
-                        .map(|value| text::context_around(value, target.state.selection, 1).0);
+                        .map(|value| text::before_cursor(value, target.state.selection, 1));
                     self.note_cleanup(&text);
                     text = self.replace_shortcuts(text);
-                    let spaced = text::join_with_before(before.as_deref(), &text);
+                    let spaced = text::join_with_before(before, &text);
                     self.step("Cursor spacing", &text, &spaced);
-                    text = self.finish_dictation(spaced);
+                    text = self.finish_inline(spaced, action);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
                 let original = matches!(
@@ -213,9 +223,9 @@ impl<P: Ports> Job<P> {
             }
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
-            None => Ok(Outcome::Cancelled),
+            None | Some(Ok(Ready::Cancelled)) => Ok(Outcome::Cancelled),
         };
-        let outcome = result.unwrap_or_else(|error| {
+        result.unwrap_or_else(|error| {
             if error.chain().len() > 1 {
                 self.evidence
                     .insert("cause".into(), json!(format!("{error:#}")));
@@ -226,8 +236,11 @@ impl<P: Ports> Job<P> {
                 stage: self.stage,
                 error: error.to_string(),
             }
-        });
-        self.finish_capture();
+        })
+    }
+
+    pub(super) async fn finish(mut self, action: Action, outcome: Outcome) -> UiEvent {
+        self.finish_capture().await;
         self.log(action, &outcome);
         if matches!(action, Action::Dictate | Action::SpellCheck) {
             self.record_usage(&outcome);
@@ -295,14 +308,19 @@ impl<P: Ports> Job<P> {
         });
     }
 
-    fn log(&self, action: Action, outcome: &Outcome) {
+    fn math_enabled(&self, action: Action) -> bool {
         let settings = &self.snapshot.settings;
-        let enabled = match action {
+        match action {
             Action::SolveMath => true,
             Action::SpellCheck => settings.math_spell_check,
             Action::Dictate => settings.math_dictation,
             _ => false,
-        };
+        }
+    }
+
+    fn log(&self, action: Action, outcome: &Outcome) {
+        let settings = &self.snapshot.settings;
+        let enabled = self.math_enabled(action);
         let recovery = match outcome {
             Outcome::Failed {
                 stage: Stage::Delivery,
@@ -346,17 +364,16 @@ impl<P: Ports> Job<P> {
                         .first()
                         .filter(|(label, _)| *label != "Dictionary")
                         .map(|(_, text)| text);
-                    data["evidence"]["dictionary_math"] =
-                        json!(history::alternate_math(&raw, before));
+                    data["evidence"]["dictionary_math"] = json!(alternate_math(&raw, before));
                     data["evidence"]["clean_math"] =
-                        json!(clean.and_then(|clean| history::alternate_math(clean, before)));
+                        json!(clean.and_then(|clean| alternate_math(clean, before)));
                 }
             }
             if let [.., (_, before), ("Math", _)] = self.steps.as_slice()
                 && let Some(input) = data["evidence"]["transcript"]["text"]
                     .as_str()
                     .or_else(|| data["evidence"]["spell_input"].as_str())
-                && let Some(solved) = history::alternate_math(input, before)
+                && let Some(solved) = alternate_math(input, before)
             {
                 data["evidence"]["raw_math"] = json!(solved);
             }
@@ -371,11 +388,16 @@ impl<P: Ports> Job<P> {
             // An unchanged spell check has no output or delivery details.
             data["run"]["outcome"] = json!("unchanged");
         }
-        let checkpoint = matches!(self.audio, Audio::Saved(_) | Audio::Failed(_))
-            .then(|| recording::marker(&self.snapshot.paths, self.id));
+        let mut checkpoints = Vec::new();
+        if matches!(self.audio, Audio::Saved(_) | Audio::Failed(_)) {
+            checkpoints.push(recording::marker(&self.snapshot.paths, self.id));
+        }
+        if self.reservation.is_some() {
+            checkpoints.push(pending_result(&self.snapshot.paths, self.id));
+        }
         self.snapshot
             .log
-            .event_with_checkpoint("run_completed", data, checkpoint);
+            .event_with_checkpoints("run_completed", data, checkpoints);
         self.snapshot.session.sync.wake.notify_one();
     }
 
@@ -424,8 +446,6 @@ impl<P: Ports> Job<P> {
         } else {
             "Nothing to paste yet."
         };
-        let paths = &self.snapshot.paths;
-        self.snapshot.log.flush().recv()?;
         let last = shared.lock().await;
         let restore = if raw {
             last.dictation.is_none()
@@ -434,7 +454,15 @@ impl<P: Ports> Job<P> {
         };
         drop(last);
         let saved = if restore {
-            history::latest(paths, latest)?
+            // Only a cold lookup needs earlier terminal writes. A cached result
+            // can be pasted while the logger is saving unrelated work.
+            let paths = self.snapshot.paths.clone();
+            let flushed = self.snapshot.log.flush();
+            tokio::task::spawn_blocking(move || {
+                flushed.recv()?;
+                Ok::<_, anyhow::Error>(history::latest(&paths, latest)?)
+            })
+            .await??
         } else {
             None
         };
@@ -457,6 +485,7 @@ impl<P: Ports> Job<P> {
                     latest,
                     &self.snapshot.paths,
                     &self.snapshot.log,
+                    &self.dictionary,
                 ),
             )
             .await
@@ -472,10 +501,15 @@ impl<P: Ports> Job<P> {
         if let Ok(Some(run)) = remote.as_ref()
             && candidate.is_none_or(|id| run.id > id)
             && (candidate.is_none() || Some(run.id) > last.started)
-            // Reject a late cancellation or unreadable local log, even after a successful fetch.
-            && self.snapshot.log.terminal_readable(run.id)
-            && history::local_paste(paths,run.id).is_ok_and(|item|item.is_none_or(|record|record.eligible()))
+            // Recheck after the network wait, including late cancellation or failed writes.
+            && self.snapshot.log.flush().recv().is_ok()
+            && !super::unresolved(paths, run.id)
+            && history::local_paste(paths, run.id).is_ok_and(|item| item.is_none_or(|record| record.eligible()))
         {
+            ensure!(
+                raw || !run.text.contains(protected::PREFIX),
+                "That result contains protected references. Use History on the original device."
+            );
             // Only use the server for missing rows or a failed model request.
             if let Some(transcript) = &run.transcript {
                 last.dictation = Some((run.id, transcript.clone()));
@@ -590,31 +624,26 @@ impl<P: Ports> Job<P> {
                 "spell check"
             }
         );
+        let protected = protected::Protected::new(&source)?;
         if action == Action::SolveMath {
-            let output = if source.contains('=') {
-                self.solve_math(&source)
-            } else {
-                let output = crate::math::solve_selection(&source);
-                self.step("Math", &source, &output);
-                self.note_math(&source, usize::from(output != source), "whole_selection");
-                output
-            };
+            let output =
+                protected::finish(source.clone(), math::Mode::Selection, &mut self.evidence)?;
+            self.step("Math", &source, &output);
             self.evidence.insert("selection".into(), json!(source));
-            if output == source {
-                return Ok(Ready::Unchanged);
-            }
-            self.original = Some((focus, source));
-            return Ok(Ready::Paste(output));
+            return self.ready_edit(focus, source, output).await;
         }
-        let output = self.check_spelling(&source, &focus).await?;
-        if output == source {
-            return Ok(Ready::Unchanged);
-        }
-        self.original = Some((focus, source));
-        Ok(Ready::Paste(output))
+        let output = self.check_spelling(&source, &focus, &protected).await?;
+        self.ready_edit(focus, source, output).await
     }
 
-    async fn check_spelling(&mut self, source: &str, focus: &Focus) -> Result<String> {
+    // Only the live path prepares a replacement. History supplies its own input
+    // and receives the same guarded text without inspecting the current editor.
+    async fn check_spelling(
+        &mut self,
+        source: &str,
+        focus: &Focus,
+        protected: &protected::Protected<'_>,
+    ) -> Result<String> {
         self.stage = Stage::SpellCheck;
         // Preserve the actual selection on success or error, but not when
         // the user cancels the request while it is still running.
@@ -622,12 +651,29 @@ impl<P: Ports> Job<P> {
             .insert("input_equals".into(), json!(source.matches('=').count()));
         let result = self.polish("spellcheck", source, focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let mut output = match result {
+        let solve = self.math_enabled(Action::SpellCheck);
+        let result = result.and_then(|output| {
+            if let Err(reason) = text::spell_guard(source, &output) {
+                self.evidence.insert("guard_rejected".into(), json!(reason));
+                // Only the local solver may add an answer to the original equation.
+                if solve && source.contains('=') && !math::same_written_equations(source, &output) {
+                    return Ok(source.to_owned());
+                }
+                self.evidence.insert(
+                    "math_status".into(),
+                    json!(if solve { "rejected" } else { "disabled" }),
+                );
+                bail!("Spell check may have changed the meaning. The selection is unchanged.");
+            }
+            protected.corrected(&output)
+        });
+        let output = match result {
             Ok(text) => {
                 self.step("Spelling", source, &text);
                 self.replace_shortcuts(text)
             }
             Err(error) if self.current() => {
+                // Retain explicit user shortcuts even if the model failed or changed intent.
                 let fallback = self.replace_shortcuts(source.to_owned());
                 if fallback == source {
                     return Err(error);
@@ -636,10 +682,53 @@ impl<P: Ports> Job<P> {
             }
             Err(error) => return Err(error),
         };
-        if self.snapshot.settings.math_spell_check {
-            output = self.solve_math(&output);
+        Ok(self.finish_inline(output, Action::SpellCheck))
+    }
+
+    async fn ready_edit(
+        &mut self,
+        mut focus: Focus,
+        source: String,
+        output: String,
+    ) -> Result<Ready> {
+        if output == source {
+            return Ok(Ready::Unchanged);
         }
-        Ok(output)
+        // AX and AppKit can block. The hotkey loop must still accept
+        // cancellation and a concurrent dictation during style projection.
+        let ports = self.ports.clone();
+        let settings = self.snapshot.settings.clone();
+        let (focus, source, output, ask) = tokio::task::spawn_blocking(move || {
+            let ask = if ports.preserves_format(&mut focus, &source, &output) {
+                false
+            } else {
+                let current = capture(&ports, &settings);
+                focus.replacement_block(&current, &source).is_none()
+                    && !settings.is_excluded(
+                        current.app.app_name.as_deref(),
+                        current.app.app_id.as_deref(),
+                    )
+            };
+            (focus, source, output, ask)
+        })
+        .await?;
+        if ask {
+            let allow = super::choice::ask(&self.snapshot.ui, self.id).await;
+            self.evidence.insert("plain_approved".into(), json!(allow));
+            if !allow {
+                return Ok(Ready::Cancelled);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let focus = {
+            let mut focus = focus;
+            if ask {
+                focus.allow_plain_replacement();
+            }
+            focus
+        };
+        self.original = Some((focus, source));
+        Ok(Ready::Paste(output))
     }
 
     async fn wait_for_stop(
@@ -675,7 +764,11 @@ impl<P: Ports> Job<P> {
             let focus = selection::capture_with_permission(&desktop, &settings, |permitted| {
                 let _ = allow.send(Some(permitted));
             });
-            (focus, Instant::now())
+            let before = focus.state.text.as_deref().map(|value| {
+                text::before_cursor(value, focus.state.selection, config::MODEL_CONTEXT_CHARS)
+                    .to_owned()
+            });
+            (focus, before, Instant::now())
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let mut chunks = Chunks::live(tx);
@@ -725,14 +818,10 @@ impl<P: Ports> Job<P> {
         self.stage = Stage::Transcription;
         self.working("Transcribing");
         let spoken = self.transcript(&mut live).await?;
-        let (focus, focused) = focus.await?;
+        let (focus, before_cursor, focused) = focus.await?;
         self.timings
             .insert("focus_ready", focused.duration_since(self.at).as_millis());
         self.note_focus(&focus);
-        let before_cursor =
-            focus.state.text.as_deref().map(|t| {
-                text::context_around(t, focus.state.selection, config::MODEL_CONTEXT_CHARS).0
-            });
         self.stage = Stage::Polish;
         self.working("Cleaning up");
         let output = self.clean(&spoken, &focus, before_cursor.as_deref()).await;
@@ -775,6 +864,8 @@ impl<P: Ports> Job<P> {
     }
 
     async fn transcript(&mut self, live: &mut Live) -> Result<String> {
+        // Overlap marker creation with the final transcription round trip.
+        self.reserve_result();
         let failure = "Transcription failed, so try again.";
         let result = live
             .join_next()
@@ -785,36 +876,14 @@ impl<P: Ports> Job<P> {
             .map_err(|_| anyhow!(failure))?
             .map_err(|error| anyhow!(error.message(failure)))?;
         self.timings.insert("socket_started", socket_started);
-        if let Some(capture) = &self.capture {
-            capture.transcript(&record.text);
-        }
         self.evidence.insert("transcript".into(), json!(record));
         ensure!(record.error.is_none(), failure);
         let spoken = record.text.trim();
         ensure!(!spoken.is_empty(), "Didn't catch anything.");
-        Ok(spoken.to_owned())
-    }
-
-    fn guard(&self, spoken: &str, output: &str) -> Result<(), String> {
-        if self.snapshot.settings.math_dictation && output.contains('=') {
-            // A spoken operator or parenthesis becomes punctuation, which the guard
-            // would otherwise count as dropped speech. Only adjust the guard's copy.
-            let symbols = output.replace(['+', '-', '*', '/', '%', '=', '(', ')'], " 0 ");
-            // Magnitude words fold into digits. Keep each independent number in
-            // a list so a missing sequence still counts as dropped content.
-            let source = spoken
-                .split_whitespace()
-                .filter(|word| {
-                    !matches!(
-                        word.to_ascii_lowercase().as_str(),
-                        "hundred" | "thousand" | "million" | "billion" | "trillion"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            return text::dictation_guard(&source, &symbols);
+        if let Some(capture) = &self.capture {
+            capture.complete_transcript(&record.text);
         }
-        text::dictation_guard(spoken, output)
+        Ok(spoken.to_owned())
     }
 
     fn step(&mut self, label: &'static str, before: &str, after: &str) {
@@ -851,73 +920,37 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn note_math(&mut self, input: &str, count: usize, preprocessing: &str) {
-        self.evidence.insert(
-            "solver".into(),
-            json!({"matched_ranges":count,
-        "equals":input.matches('=').count(),"preprocessing":preprocessing,
-        "reason":if count==0{"no_supported_unanswered_equation"}else{"solved"}}),
-        );
-    }
-
-    fn solve_math(&mut self, text: &str) -> String {
-        let (solved, ranges) = crate::math::solve(text);
-        self.step("Math", text, &solved);
-        self.note_math(
-            text,
-            ranges.len(),
-            if matches!(self.stage, Stage::Selection) {
-                "selection"
-            } else {
-                "after_cleanup"
-            },
-        );
-        if !ranges.is_empty() {
-            self.evidence.insert("math_ranges".into(), json!(ranges));
+    fn finish_inline(&mut self, text: String, action: Action) -> String {
+        let enabled = self.math_enabled(action);
+        let mode = math::Mode::Inline(enabled);
+        if !enabled || !text.contains('=') {
+            return math::finish(text, mode, &mut self.evidence);
         }
-        solved
-    }
-
-    fn finish_dictation(&mut self, text: String) -> String {
-        if self.snapshot.settings.math_dictation {
-            self.solve_math(&text)
-        } else {
-            text
-        }
+        let Ok(output) = protected::finish(text.clone(), mode, &mut self.evidence) else {
+            // A mask collision cannot authorize edits to a document literal.
+            self.evidence
+                .insert("math_status".into(), json!("protected"));
+            return text;
+        };
+        self.step("Math", &text, &output);
+        output
     }
 
     async fn clean(&mut self, spoken: &str, focus: &Focus, before_cursor: Option<&str>) -> String {
-        // Short, punctuated speech is already usable. Don't let optional cleanup
-        // hold it for several seconds. Longer passages keep the full cleanup window.
-        let spoken_equation = self.snapshot.settings.math_dictation
-            && (spoken.contains('=')
-                || spoken.split(|c: char| !c.is_alphabetic()).any(|word| {
-                    word.eq_ignore_ascii_case("equals") || word.eq_ignore_ascii_case("equal")
-                }));
+        // Match the live transcript's three-second completion budget. Waiting
+        // for the full upstream timeout would also stall later ordered pastes.
         let polish = self.polish("dictate", spoken, focus, before_cursor);
-        let polished = if !spoken_equation
-            && spoken.ends_with(['.', '?', '!'])
-            && spoken.split_whitespace().count() <= 20
-        {
-            tokio::time::timeout(Duration::from_millis(1200), polish)
-                .await
-                .inspect_err(|_| self.mark("polish_timeout"))
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            polish.await.ok()
-        };
-        // The user already spoke. A failed or rejected polish still delivers their words.
-        match polished {
-            Some(cleaned) => match self.guard(spoken, &cleaned) {
-                Ok(()) => cleaned,
+        match tokio::time::timeout(Duration::from_secs(3), polish).await {
+            Ok(Ok(cleaned)) => match text::dictation_guard(spoken, &cleaned) {
+                Ok(()) => return cleaned,
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
-                    text::rules_cleanup(spoken)
                 }
             },
-            None => text::rules_cleanup(spoken),
+            Err(_) => self.mark("polish_timeout"),
+            Ok(Err(_)) => {}
         }
+        self.dictionary.cleanup(spoken)
     }
 
     /// A retry has no live destination. Never capture the current field or paste.
@@ -960,6 +993,9 @@ impl<P: Ports> Job<P> {
         if item.has_audio {
             self.audio = Audio::Reused(item.recording_id);
         }
+        if item.excluded_from_sync() {
+            self.evidence.insert("excluded".into(), json!(true));
+        }
         // Track explicit retries separately from fresh writing in timing reports.
         self.mark("history_retry");
         self.evidence.insert("retry_mode".into(), json!(mode));
@@ -993,7 +1029,7 @@ impl<P: Ports> Job<P> {
                     self.note_cleanup(output_text.trim());
                     let output_text = self.replace_shortcuts(output_text.trim().to_owned());
                     Outcome::Retried {
-                        output_text: self.finish_dictation(output_text),
+                        output_text: self.finish_inline(output_text, Action::Dictate),
                     }
                 }
                 other => other,
@@ -1026,13 +1062,16 @@ impl<P: Ports> Job<P> {
             !source.trim().is_empty() && source.chars().count() <= 20_000,
             "The saved selection is empty or too long."
         );
-        Ok(match self.check_spelling(&source, focus).await {
-            Ok(output_text) => Outcome::Retried { output_text },
-            Err(error) => Outcome::Failed {
-                stage: Stage::SpellCheck,
-                error: error.to_string(),
+        let protected = protected::Protected::new(&source)?;
+        Ok(
+            match self.check_spelling(&source, focus, &protected).await {
+                Ok(output_text) => Outcome::Retried { output_text },
+                Err(error) => Outcome::Failed {
+                    stage: Stage::SpellCheck,
+                    error: error.to_string(),
+                },
             },
-        })
+        )
     }
 
     async fn retry_polish(&mut self, focus: &Focus, raw: String) -> Outcome {
@@ -1041,7 +1080,7 @@ impl<P: Ports> Job<P> {
         // A manual retry should report failure rather than silently use local cleanup.
         let spoken = raw.trim();
         match self.polish("dictate", spoken, focus, None).await {
-            Ok(output_text) => match self.guard(spoken, &output_text) {
+            Ok(output_text) => match text::dictation_guard(spoken, &output_text) {
                 Ok(()) => Outcome::Retried { output_text },
                 Err(reason) => {
                     self.evidence.insert("guard_rejected".into(), json!(reason));
@@ -1110,6 +1149,14 @@ impl<P: Ports> Job<P> {
         self.evidence.insert("app".into(), app_metadata(focus));
     }
 
+    fn reserve_result(&mut self) -> &mut tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        self.reservation.get_or_insert_with(|| {
+            self.snapshot
+                .log
+                .reserve(pending_result(&self.snapshot.paths, self.id))
+        })
+    }
+
     async fn polish(
         &mut self,
         mode: &str,
@@ -1117,6 +1164,8 @@ impl<P: Ports> Job<P> {
         focus: &Focus,
         before: Option<&str>,
     ) -> Result<String> {
+        // Start spell-check and text-only retry reservations alongside context setup.
+        self.reserve_result();
         self.mark("context_started");
         // The polish function rejects longer values, and a long tab title is common.
         let clip = |value: &Option<String>, max| {
@@ -1145,8 +1194,13 @@ impl<P: Ports> Job<P> {
         if !hints.is_empty() {
             context["vocabulary"] = json!(hints);
         }
+        let ranges = protected::ranges(text);
+        self.reserve_result().await??;
         self.mark("polish_sent");
-        let body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        let mut body = json!({"run_id": self.id, "mode": mode, "text": text, "context": context, "timings": self.timings});
+        if !ranges.is_empty() {
+            body["literal_ranges"] = json!(ranges);
+        }
         self.mark("access_started");
         let result = self
             .snapshot
@@ -1156,7 +1210,11 @@ impl<P: Ports> Job<P> {
                     .insert("http_started", self.at.elapsed().as_millis());
             })
             .await;
-        self.mark("polish_done");
+        self.mark(if matches!(result, Err(backend::Error::Timeout)) {
+            "polish_timeout"
+        } else {
+            "polish_done"
+        });
         let failure = if mode == "spellcheck" {
             "Spell check failed, so try again."
         } else {
@@ -1175,13 +1233,20 @@ impl<P: Ports> Job<P> {
         }
         self.evidence.insert("model".into(), json!(polished.model));
         let output = text::strip_wrapping(&polished.text);
-        ensure!(!output.trim().is_empty(), failure);
+        if output.trim().is_empty() {
+            self.evidence.insert("polish_error".into(), json!("Empty"));
+            bail!(failure);
+        }
         // Only the writer may trigger or remove an unconditional shortcut.
         // A model that changes the set of matches cannot control local expansion.
         if !self.dictionary.preserves(text, &output) {
             self.evidence
                 .insert("dictionary_fallback".into(), json!(true));
-            return Ok(text.into());
+            self.evidence.insert(
+                "guard_rejected".into(),
+                json!("output changed a dictionary term or shortcut"),
+            );
+            bail!("AI changed a dictionary term or shortcut.");
         }
         Ok(output)
     }
@@ -1204,6 +1269,9 @@ impl<P: Ports> Job<P> {
         );
         self.evidence
             .insert("focus_at_paste".into(), app_metadata(target));
+        // Serialize account revocation with both kinds of clipboard delivery.
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let _lease = session.lease(self.snapshot.owner)?;
         if matches!(action, Action::SpellCheck | Action::SolveMath) {
             self.mark("paste_started");
             let (original, source) = self
@@ -1246,8 +1314,6 @@ impl<P: Ports> Job<P> {
             !target.info.is_secure,
             "Duma won’t paste into a password field."
         );
-        let session = std::sync::Arc::clone(&self.snapshot.session);
-        let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
             self.mark("clipboard_recovery_started");
             let recovered = self.ports.clipboard(text);

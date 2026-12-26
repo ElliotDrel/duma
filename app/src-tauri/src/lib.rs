@@ -4,6 +4,7 @@ mod overlay;
 mod update;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use duma_core::dictionary::{Change, Dictionary};
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
@@ -82,6 +83,12 @@ async fn reveal_folder(
 }
 
 #[tauri::command]
+async fn request_sync(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<()> {
+    engine.scoped(epoch).request_sync();
+    Ok(())
+}
+
+#[tauri::command]
 async fn dictionary(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
@@ -149,6 +156,9 @@ async fn set_version(
     Ok(())
 }
 
+// Both windows can back up, discard or attach to the same run.
+static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
 async fn save_feedback(
     window: tauri::WebviewWindow,
@@ -159,8 +169,6 @@ async fn save_feedback(
     purpose: String,
     expected: Option<history::Feedback>,
 ) -> CommandResult<Option<history::Feedback>> {
-    // Serialize attachment checks and discard cleanup across the two webviews.
-    static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let engine = engine.scoped(epoch);
     engine.flush_log();
     let _writer = FEEDBACK_WRITES
@@ -250,6 +258,10 @@ async fn attach_feedback(
             .ok_or_else(|| format!("Missing {name}"))
     };
     let id = uuid::Uuid::parse_str(header("x-run-id")?).map_err(err)?;
+    let version = match header("x-feedback-version")? {
+        "final" => None,
+        mask => Some(mask.parse::<usize>().map_err(err)?),
+    };
     let name = percent_encoding::percent_decode_str(header("x-file-name")?)
         .decode_utf8()
         .map_err(err)?;
@@ -258,8 +270,11 @@ async fn attach_feedback(
     };
     let engine = engine.scoped(uuid::Uuid::parse_str(header("x-epoch")?).map_err(err)?);
     engine.flush_log();
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
     engine
-        .with_profile(|paths| history::attach(paths, id, &name, bytes).map_err(Into::into))
+        .with_profile(|paths| history::attach(paths, id, version, &name, bytes).map_err(Into::into))
         .map_err(err)
 }
 
@@ -281,10 +296,13 @@ async fn open_attachment(
         .map_err(err)
 }
 
-static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SAVED: u8 = 0;
+const EDITING: u8 = 1;
+const HIDDEN_DRAFT: u8 = 2;
+static MAIN_PENDING: AtomicU8 = AtomicU8::new(SAVED);
+static OVERLAY_PENDING: AtomicU8 = AtomicU8::new(SAVED);
 
-fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
+fn pending_for(label: &str) -> &'static AtomicU8 {
     if label == "overlay" {
         &OVERLAY_PENDING
     } else {
@@ -303,10 +321,18 @@ fn feedback_pending(
     engine: State<'_, Engine>,
     window: tauri::WebviewWindow,
     pending: bool,
+    orphaned: bool,
 ) {
     let engine = engine.scoped(epoch);
     let _ = engine.with_profile(|_| {
-        pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+        let state = if pending {
+            EDITING
+        } else if orphaned {
+            HIDDEN_DRAFT
+        } else {
+            SAVED
+        };
+        pending_for(window.label()).store(state, Ordering::SeqCst);
         Ok(())
     });
 }
@@ -314,7 +340,42 @@ fn feedback_pending(
 fn pending_feedback() -> Option<&'static str> {
     ["overlay", "main"]
         .into_iter()
-        .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
+        .find(|label| pending_for(label).load(Ordering::SeqCst) == EDITING)
+}
+
+// Only an editor still on screen can handle a manual Quit prompt. Failed
+// saves in hidden History rows also block unattended restarts.
+fn unsaved_feedback() -> bool {
+    [&MAIN_PENDING, &OVERLAY_PENDING]
+        .iter()
+        .any(|state| state.load(Ordering::SeqCst) != SAVED)
+}
+
+// A new document has a new JS draft registry. Hiding a window or unmounting
+// a History row does not reload the document, so those drafts still count.
+fn clear_feedback_session(label: &str) {
+    pending_for(label).store(SAVED, Ordering::SeqCst);
+}
+
+#[test]
+fn hidden_drafts_block_an_update_without_prompting_an_unmounted_editor() {
+    for label in ["main", "overlay"] {
+        let draft = pending_for(label);
+        draft.store(EDITING, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), Some(label));
+        assert!(unsaved_feedback(), "visible draft");
+        draft.store(HIDDEN_DRAFT, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), None);
+        assert!(unsaved_feedback(), "hidden draft");
+        draft.store(SAVED, Ordering::SeqCst);
+        assert!(!unsaved_feedback(), "saved");
+    }
+    MAIN_PENDING.store(HIDDEN_DRAFT, Ordering::SeqCst);
+    OVERLAY_PENDING.store(EDITING, Ordering::SeqCst);
+    clear_feedback_session("main");
+    assert_eq!(pending_feedback(), Some("overlay"));
+    clear_feedback_session("overlay");
+    assert!(!unsaved_feedback(), "both documents reloaded");
 }
 
 fn prompt_feedback(app: &AppHandle, label: &str) {
@@ -498,15 +559,34 @@ fn show_main(app: &AppHandle) {
     open_page(app, "history");
 }
 
-fn open_page(app: &AppHandle, page: &str) {
-    if let Some(window) = app.get_webview_window("main") {
+// Acquire the shared guard on the UI thread, where the show actually runs.
+// A queued tray click or overlay callback cannot reopen a hidden window after
+// the updater takes its exclusive reservation.
+fn show_if_running(app: &AppHandle, show: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(engine) = handle.try_state::<Engine>() else {
+            return;
+        };
+        let Ok(_activity) = engine.settings_activity() else {
+            return;
+        };
+        show(&handle);
+    });
+}
+
+fn open_page(app: &AppHandle, page: &'static str) {
+    show_if_running(app, move |app| {
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
         let _ = window.emit("duma://page", page);
         #[cfg(target_os = "macos")]
         let _ = app.show();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-    }
+    });
 }
 
 fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -556,7 +636,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
             }
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
-                    pending_for(label).store(false, std::sync::atomic::Ordering::SeqCst);
+                    clear_feedback_session(label);
                 }
                 overlay::on_event(&ui_handle, &UiEvent::Idle);
                 overlay::close(&ui_handle);
@@ -618,9 +698,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Smoke {
         return Ok(());
     }
-    let interactive =
-        cfg!(target_os = "macos") && !std::env::args_os().any(|arg| arg == "--background");
-    if interactive
+    if interactive_launch(startup)
         || needs_mic
         || !status.signed_in
         || !status.accessibility_trusted
@@ -646,7 +724,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     // Closing the window leaves the shortcuts active.
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
+        if pending_for(window.label()).load(Ordering::SeqCst) == EDITING {
             prompt_feedback(window.app_handle(), window.label());
             return;
         }
@@ -660,59 +738,99 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-/// Starts the desktop app or checks its startup path and exits.
-pub fn run() -> tauri::Result<()> {
+fn interactive_launch(startup: Startup) -> bool {
+    cfg!(target_os = "macos")
+        && startup == Startup::Normal
+        && !std::env::args_os().any(|arg| arg == "--background")
+}
+
+fn startup_mode(channel: Channel) -> std::io::Result<(Startup, Option<std::fs::File>)> {
     let startup = if std::env::args_os().any(|arg| arg == "--startup-smoke") {
         Startup::Smoke
     } else {
         Startup::Normal
     };
+    if startup == Startup::Smoke
+        && std::env::var_os("DUMA_DATA_DIR").is_none_or(|dir| dir.is_empty())
+    {
+        return Err(std::io::Error::other(
+            "Set DUMA_DATA_DIR to a disposable folder for smoke tests.",
+        ));
+    }
+    let instance = (channel == Channel::Dev || startup == Startup::Smoke)
+        .then(Paths::lock_dev_instance)
+        .transpose()?;
+    Ok((startup, instance))
+}
+
+fn start_app(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
+    let result = setup(app, startup);
+    if startup == Startup::Normal {
+        return result;
+    }
+    // Close WebView2 controllers before the process unloads their native windows.
+    #[cfg(windows)]
+    for window in app.webview_windows().into_values() {
+        window.as_ref().close()?;
+    }
+    match result {
+        Ok(()) => {
+            println!("Duma startup smoke passed (engine, overlay, main window)");
+            app.handle().exit(0);
+        }
+        Err(error) => {
+            eprintln!("Duma startup smoke failed: {error}");
+            app.handle().exit(1);
+        }
+    }
+    Ok(())
+}
+
+/// Starts the desktop app or checks its startup path and exits.
+pub fn run() -> tauri::Result<()> {
+    let channel = Channel::current();
+    let (startup, _instance) = startup_mode(channel)?;
     let mut context = tauri::generate_context!();
+    if channel == Channel::Dev {
+        context.set_default_window_icon(Some(tauri::include_image!("icons/dev.png")));
+    }
     // Set the identity before Tauri creates webview profiles or initializes plugins.
     let config = context.config_mut();
-    config.identifier = Channel::current().identifier(&config.identifier);
+    let identity = if startup == Startup::Smoke {
+        Channel::Dev
+    } else {
+        channel
+    };
+    config.identifier = identity.identifier(&config.identifier);
     let mut builder = tauri::Builder::default();
     // Forwarding to an existing instance would exit successfully without running setup.
-    if startup == Startup::Normal {
+    if startup == Startup::Normal && channel == Channel::Prod {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !args.iter().any(|arg| arg == "--background") {
                 show_main(app);
             }
         }));
-        if Channel::current() == Channel::Prod {
-            let login = tauri_plugin_autostart::Builder::new();
-            #[cfg(target_os = "macos")]
-            let login = login.arg("--background");
-            builder = builder.plugin(login.build());
-        }
+        let login = tauri_plugin_autostart::Builder::new();
+        #[cfg(target_os = "macos")]
+        let login = login.arg("--background");
+        builder = builder.plugin(login.build());
     }
     #[cfg(target_os = "macos")]
-    let builder = builder.plugin(tauri_nspanel::init());
+    let builder = builder
+        .activate_ignoring_other_apps(interactive_launch(startup))
+        .plugin(tauri_nspanel::init());
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
-        .setup(move |app| {
-            let result = setup(app, startup);
-            if startup == Startup::Normal {
-                return result;
-            }
-            // Close WebView2 controllers before the process unloads their native windows.
-            #[cfg(windows)]
-            for window in app.webview_windows().into_values() {
-                window.as_ref().close()?;
-            }
-            match result {
-                Ok(()) => {
-                    println!("Duma startup smoke passed (engine, overlay, main window)");
-                    app.handle().exit(0);
-                }
-                Err(error) => {
-                    eprintln!("Duma startup smoke failed: {error}");
-                    app.handle().exit(1);
+        .setup(move |app| start_app(app, startup))
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                clear_feedback_session(webview.label());
+                if webview.label() == "overlay" && overlay::reviewing() {
+                    overlay::close(webview.app_handle());
                 }
             }
-            Ok(())
         })
         .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![
@@ -720,8 +838,10 @@ pub fn run() -> tauri::Result<()> {
             get_settings,
             save_settings,
             dictionary,
+            request_sync,
             recent_history,
             reveal_folder,
+            update::release_notes,
             set_version,
             save_feedback,
             feedback_result,
@@ -729,6 +849,7 @@ pub fn run() -> tauri::Result<()> {
             open_attachment,
             feedback_pending,
             overlay::feedback_editor,
+            overlay::formatting_choice,
             missing_spell_inputs,
             recording_audio,
             retry_recording,
@@ -742,19 +863,29 @@ pub fn run() -> tauri::Result<()> {
             set_shortcut_mode,
             cancel_active,
         ])
-        .build(context)?
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { ref api, .. } = event
-                && finish_feedback(app)
-            {
-                api.prevent_exit();
+        .build(context)?;
+    // Tao activates the app before setup, so apply the smoke policy before run.
+    #[cfg(target_os = "macos")]
+    let mut app = app;
+    #[cfg(target_os = "macos")]
+    if startup == Startup::Smoke {
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    app.run(move |app, event| {
+        if let tauri::RunEvent::ExitRequested { ref api, .. } = event
+            && finish_feedback(app)
+        {
+            api.prevent_exit();
+        }
+        #[cfg(target_os = "macos")]
+        match event {
+            tauri::RunEvent::Ready if channel == Channel::Dev && startup == Startup::Normal => {
+                duma_core::platform::set_dock_icon(include_bytes!("../icons/dev.png"));
             }
-            #[cfg(target_os = "macos")]
-            match event {
-                tauri::RunEvent::Reopen { .. } => show_main(app),
-                tauri::RunEvent::Exit => duma_core::platform::globe::release(),
-                _ => {}
-            }
-        });
+            tauri::RunEvent::Reopen { .. } => show_main(app),
+            tauri::RunEvent::Exit => duma_core::platform::globe::release(),
+            _ => {}
+        }
+    });
     Ok(())
 }
