@@ -10,7 +10,11 @@ Duma streams microphone audio to OpenAI for live transcription using a client se
 
 ## Install
 
-There are no published installers yet. If no test build is available, [run from source](#develop). For the Apple Silicon test build, sign in to GitHub and download the Mac artifact from a successful [CI run on main](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) within seven days. Unzip the download, open `Duma.dmg`, drag Duma to Applications, then open Duma from Applications. This test build uses production data and shortcuts. Main builds reuse the same self-signed identity and include microphone access. If Accessibility still shows an older Duma as enabled but shortcuts are disconnected, remove Duma there and add `/Applications/Duma.app` again.
+The test build is for invited testers on Apple silicon Macs. It uses production services and shortcuts. Already have Duma? See [updates](#release) before replacing the copy you use. You need GitHub access for the download and a Google account to sign in. No developer tools or AI key are needed.
+
+1. Open the [Mac builds](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) while signed in to GitHub. Choose the successful run with the build ID you were given. GitHub calls this ID a commit.
+2. Under **Artifacts**, choose `Duma-mac-<commit>`. Downloads expire after seven days. If the build is missing or expired, ask for a fresh link to the approved build.
+3. Unzip the download and open `Duma.dmg`. Drag Duma to **Applications**, eject the disk image, then open Duma from **Applications**. If macOS blocks the app, report the message to the person who provided the build.
 
 ## First run
 
@@ -22,6 +26,22 @@ On Mac, open Duma from Spotlight, the Dock or Applications. Choose **Settings** 
 4. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
 5. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
 6. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
+
+### Try your first edit
+
+1. Open a blank TextEdit document. Hold the dictation shortcut shown in Duma, say “The meeting starts at two” and release. Check that the words appear once at the cursor.
+2. On another line, type “See you tomorow.” Select only that line. Press the spell-check shortcut. Check that it now reads “See you tomorrow.” If Duma asks about formatting, choose **Cancel** to keep the original, or **Replace as plain text** if the selection needs no styling.
+3. Open **History** and find both results. If the editor already corrected the typo, Duma may report no change.
+
+### If you get stuck
+
+If macOS lists an older Duma as enabled under **Privacy & Security → Accessibility** but shortcuts stay disconnected, remove the old entry and add `/Applications/Duma.app` again. The private builds share a self-signed identity.
+
+- **Nothing appeared.** Check the destination first. If History shows **Not pasted**, copy that result and paste it where you want it.
+- **Usage limit.** Keep your original text and try again later.
+- **Still stuck.** Share the Duma version from **Settings**, the build link and the error message with the person who provided the build. Leave private text, recordings and account details out.
+
+### Shortcuts and writing behavior
 
 In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys immediately. It stays off until you choose **Set shortcut** or **Reset shortcuts to defaults**. Reset restores all shortcuts for your platform and build and keeps your other preferences. If Dictate or Spell Check is missing, use the banner above History or Settings to jump to its control. If Dictate or Spell Check fails to register, choose **Fix** to see the reason and try another combination. Other shortcut errors appear beside the binding. During a run you can choose **Cancel current action** in Duma even if you cleared Cancel.
 
