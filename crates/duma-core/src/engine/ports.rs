@@ -28,9 +28,17 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn copy_selection(
         &self,
         target: &Focus,
+        trace: &mut duma_platform::CopyTrace,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<Option<String>>;
     fn clipboard(&self, text: &str) -> Result<()>;
+    fn replace(
+        &self,
+        text: &str,
+        original: &Focus,
+        source: &str,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<InsertReport>;
     fn paste(
         &self,
         text: &str,
@@ -164,9 +172,19 @@ impl Ports for Native {
     fn copy_selection(
         &self,
         target: &Focus,
+        trace: &mut duma_platform::CopyTrace,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<Option<String>> {
-        duma_platform::capture_selection_via_clipboard(target, steps)
+        duma_platform::capture_selection_via_clipboard(target, trace, steps)
+    }
+    fn replace(
+        &self,
+        text: &str,
+        original: &Focus,
+        source: &str,
+        steps: &mut duma_platform::ClipboardTimings,
+    ) -> Result<InsertReport> {
+        duma_platform::replace_selection(text, original, source, steps)
     }
     fn clipboard(&self, text: &str) -> Result<()> {
         duma_platform::set_clipboard_text(text)

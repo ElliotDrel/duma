@@ -51,5 +51,8 @@ Use the input tool and say what you'll do and for how long.
 
 - [docs/architecture.md](docs/architecture.md) when changing a flow, the data Duma keeps or a non-negotiable.
 - [supabase/README.md](supabase/README.md) for backend functions and migrations.
+- Follow [docs/releasing.md](docs/releasing.md) when preparing a release.
+  Production deployment and publication require Elliot’s explicit
+  approval of the exact release commit.
 
 Keep plans and research in the issue. The merged PR is the record.
