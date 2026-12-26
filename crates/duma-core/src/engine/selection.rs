@@ -136,6 +136,7 @@ pub(super) struct Capture {
 
 pub(super) fn read(
     desktop: &impl Ports,
+    action: super::Action,
     settings: &Settings,
     session: &crate::backend::Session,
     steps: &mut duma_platform::ClipboardTimings,
@@ -198,6 +199,22 @@ pub(super) fn read(
             Ok(_) => ("copy_empty", Err(anyhow!(unreadable))),
             Err(error) => ("copy_failed", Err(error.context(unreadable))),
         }
+    };
+    // Reject unusable input before capturing styles or claiming the target.
+    let (status, source) = match source {
+        Ok(s) if s.trim().is_empty() => ("whitespace", Err(anyhow!(empty))),
+        Ok(s) if s.chars().count() > 20_000 => {
+            let task = if action == super::Action::SolveMath {
+                "solve"
+            } else {
+                "spell check"
+            };
+            (
+                "too_long",
+                Err(anyhow!("That selection is too long to {task}.")),
+            )
+        }
+        source => (status, source),
     };
     let placeholder = state
         .selected_text

@@ -614,21 +614,16 @@ impl<P: Ports> Job<P> {
             steps,
         ) = tokio::task::spawn_blocking(move || {
             let mut steps = duma_platform::ClipboardTimings::new();
-            let selection = selection::read(&desktop, &settings, &session, &mut steps);
-            let claim = selection
-                .source
-                .as_deref()
-                .ok()
-                .filter(|source| !source.trim().is_empty() && source.chars().count() <= 20_000)
-                .map(|source| {
-                    claims.reserve(&desktop, id, action, &selection.focus, source, || {
-                        !session.account().revoked
-                            && selection
-                                .focus
-                                .replacement_block(&capture(&desktop, &settings), source)
-                                .is_none()
-                    })
-                });
+            let selection = selection::read(&desktop, action, &settings, &session, &mut steps);
+            let claim = selection.source.as_deref().ok().map(|source| {
+                claims.reserve(&desktop, id, action, &selection.focus, source, || {
+                    !session.account().revoked
+                        && selection
+                            .focus
+                            .replacement_block(&capture(&desktop, &settings), source)
+                            .is_none()
+                })
+            });
             (claim, selection, steps)
         })
         .await?;
@@ -647,16 +642,6 @@ impl<P: Ports> Job<P> {
             .insert("selection_source".into(), trace["method"].clone());
         self.evidence.insert("capture".into(), trace);
         let source = source?;
-        ensure!(!source.trim().is_empty(), "Select some text first.");
-        ensure!(
-            source.chars().count() <= 20_000,
-            "That selection is too long to {}.",
-            if action == Action::SolveMath {
-                "solve"
-            } else {
-                "spell check"
-            }
-        );
         let protected = super::protected::Protected::new(&source)?;
         if action == Action::SolveMath {
             let output =
