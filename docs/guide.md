@@ -2,7 +2,7 @@
 
 Open-source voice typing for Mac and Windows. Hold a key, speak, release: polished text is pasted where your cursor is. *Duma* is Russian for "thought".
 
-**Unreleased.** The desktop client uses Google sign-in through Supabase. The hosted database and functions are deployed. See [backend setup](../supabase/README.md).
+**Unreleased.** The desktop client uses Google sign-in through Supabase. Cross-device History requires the writing sync migrations on the backend. If sync is unavailable, Duma keeps your work on this computer and retries in the background. See [backend setup](../supabase/README.md).
 
 Duma streams microphone audio to OpenAI for live transcription using a client secret valid for up to two hours. It saves recordings on this computer by default, including cancelled dictations. Turn off **Keep the audio of every dictation** under **Settings → Preferences** to stop. Duma’s backend receives the transcript or spell-check selection and calls OpenAI. Both send the app name. Dictation can also send the window title and text before the cursor when available. Duma omits both for excluded apps and known secure fields. The backend saves each request and result, and OpenAI stores the response. See [text storage](../supabase/README.md#text-storage).
 
@@ -24,16 +24,10 @@ Open Duma from Spotlight, the Dock or Applications on Mac, or from the system tr
 2. Allow microphone access if prompted. If access is denied, choose **Open privacy settings**. On Mac, enable Duma. On Windows, allow desktop apps to use your microphone.
 3. On Mac, choose **Open Accessibility settings** and enable Duma. Shortcuts reconnect automatically. When you’re ready, **History** shows your Dictate shortcut. Click in a text field, hold the shortcut while speaking and release to paste.
 
-### Shortcuts
-
-1. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
-2. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels the visible formatting prompt first, then the current action on a separate press. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
-3. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
-
 ### Try your first edit
 
 1. Open a blank TextEdit document. Hold the dictation shortcut shown in Duma, say “The meeting starts at two” and release. Check that the words appear once at the cursor.
-2. On another line, type “See you tomorow.” Select only that line. Press the spell-check shortcut. Check that it now reads “See you tomorrow.” If Duma asks about formatting, choose **Cancel** to keep the original, or **Replace as plain text** if the selection needs no styling.
+2. On another line, type “See you tomorow.” Select only that line. Press the spell-check shortcut (**??U** on a fresh Mac install). Check that it now reads “See you tomorrow.” If Duma asks about formatting, choose **Cancel** to keep the original, or **Replace as plain text** if the selection needs no styling.
 3. Open **History** and find both results. If the editor already corrected the typo, Duma may report no change.
 
 ### If you get stuck
@@ -44,7 +38,11 @@ If macOS lists an older Duma as enabled under **Privacy & Security → Accessibi
 - **Usage limit.** Keep your original text and try again later.
 - **Still stuck.** Share the Duma version from **Settings**, the build link and the error message with the person who provided the build. Leave private text, recordings and account details out.
 
-### Shortcuts and writing behavior
+### Shortcuts
+
+1. On a fresh Mac install, hold **Fn** to dictate and release to paste. For spell check, select text and press **⌘⌥U**. Press **⌃⌘V** to paste the last result with its saved choice. Press **⌃⌘⇧V** to paste the last raw dictation once, even after a spell check. Existing installs keep their saved shortcuts. Check for conflicts with other dictation apps before using the same keys.
+2. With **Fn** assigned, press **Fn + Space**, double-tap **Fn** within half a second, or hold **Right Option** and press **Space** and **period** together for hands-free dictation. Tap **Fn** or repeat the chord to finish. **Esc** cancels the visible formatting prompt first. A single short tap or a rapid third tap cancels without pasting. Hands-free dictation finishes automatically at 20 minutes.
+3. To change a shortcut, click it and press the new combination. Escape stops recording a shortcut unless you’re setting Cancel. If Wispr Flow is running, Duma checks its locally saved shortcut map for conflicts with the Mac defaults and displays a warning. Duma never changes Flow’s settings.
 
 In **Settings → Shortcuts**, choose **×** beside a shortcut to free its keys immediately. It stays off until you choose **Set shortcut** or **Reset shortcuts to defaults**. Reset restores all shortcuts for your platform and build and keeps your other preferences. If Dictate or Spell Check is missing, use the banner above History or Settings to jump to its control. If Dictate or Spell Check fails to register, choose **Fix** to see the reason and try another combination. Other shortcut errors appear beside the binding. During a run you can choose **Cancel current action** in Duma even if you cleared Cancel.
 
