@@ -349,6 +349,40 @@ impl<P: Ports> Job<P> {
             .event_with_checkpoint("run_completed", data, checkpoint);
     }
 
+    fn restore_previous(
+        last: &mut Last,
+        saved: Option<&history::HistoryItem>,
+        latest: Latest,
+    ) -> bool {
+        let raw = latest == Latest::Dictation;
+        let cache = if raw {
+            &mut last.dictation
+        } else {
+            &mut last.result
+        };
+        if cache.is_none()
+            && let Some(item) = saved
+        {
+            *cache = Some((
+                item.id,
+                if raw {
+                    item.original.clone().unwrap_or_default()
+                } else {
+                    item.text.clone()
+                },
+            ));
+        }
+        if raw {
+            last.dictation.is_some()
+        } else {
+            last.pending
+                || saved.is_some_and(|i| {
+                    matches!(i.outcome.as_str(), "not_pasted" | "unverified")
+                        && last.result.as_ref().is_some_and(|(id, _)| *id == i.id)
+                })
+        }
+    }
+
     async fn previous(
         &mut self,
         shared: &tokio::sync::Mutex<Last>,
@@ -369,37 +403,13 @@ impl<P: Ports> Job<P> {
             last.result.is_none()
         };
         drop(last);
-        let saved = restore
-            .then(|| history::latest(paths, latest))
-            .transpose()?
-            .flatten();
+        let saved = if restore {
+            history::latest(paths, latest)?
+        } else {
+            None
+        };
         let mut last = shared.lock().await;
-        let cache = if raw {
-            &mut last.dictation
-        } else {
-            &mut last.result
-        };
-        if cache.is_none()
-            && let Some(item) = &saved
-        {
-            *cache = Some((
-                item.id,
-                if raw {
-                    item.original.clone().unwrap_or_default()
-                } else {
-                    item.text.clone()
-                },
-            ));
-        }
-        let immediate = if raw {
-            last.dictation.is_some()
-        } else {
-            last.pending
-                || saved.as_ref().is_some_and(|i| {
-                    matches!(i.outcome.as_str(), "not_pasted" | "unverified")
-                        && last.result.as_ref().is_some_and(|(id, _)| *id == i.id)
-                })
-        };
+        let immediate = Self::restore_previous(&mut last, saved.as_ref(), latest);
         drop(last);
         let remote = if immediate {
             Ok(None)

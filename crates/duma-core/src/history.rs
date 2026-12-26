@@ -272,7 +272,7 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
     {
         // A spell check is only listed once it has a selection worth showing.
         ("failed", "")
-    } else if action == "dictate" && result["status"] == "cancelled" {
+    } else if result["status"] == "cancelled" {
         ("cancelled", "")
     } else if action == "dictate" && result["status"] == "interrupted" {
         ("interrupted", "")
@@ -363,7 +363,10 @@ pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryI
 }
 
 pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
-    read(paths, limit.max(1), None, |_| true)
+    // Hide cancelled selections but retain the record for exact Paste last checks.
+    read(paths, limit.max(1), None, |item| {
+        item.action == "dictate" || item.outcome != "cancelled"
+    })
 }
 
 pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {

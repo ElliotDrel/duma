@@ -2073,6 +2073,17 @@ fn a8_save_while_working_keeps_cancel_and_cancel_stops_spell_check() {
     );
     cancel(&rig);
     assert_unlisted(&rig);
+    let id = serde_json::from_value(rig.runs()[0]["run_id"].clone()).unwrap();
+    let paths = rig.client().protected_paths().unwrap();
+    let stopped = history::find(&paths, id).unwrap().unwrap();
+    assert_eq!(stopped.action, "spell_check");
+    assert_eq!(stopped.outcome, "cancelled");
+    assert_eq!(stopped.original, None);
+    rig.fake.world().blocked = None;
+    rig.fake.world().newest = Some(Ok((id, "late spelling".into())));
+    rig.press(Action::PasteLast);
+    assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[test]
