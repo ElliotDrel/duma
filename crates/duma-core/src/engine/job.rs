@@ -145,6 +145,7 @@ pub(super) struct Job<P> {
     stage: Stage,
     audio: Audio,
     capture: Option<Capture>,
+    steps: Vec<(&'static str, String)>,
     evidence: serde_json::Map<String, Value>,
 }
 
@@ -160,6 +161,7 @@ impl<P: Ports> Job<P> {
             stage: Stage::SignIn,
             audio: Audio::Skipped,
             capture: None,
+            steps: vec![],
             evidence: serde_json::Map::new(),
         }
     }
@@ -231,15 +233,17 @@ impl<P: Ports> Job<P> {
                         .text
                         .as_deref()
                         .map(|value| text::context_around(value, target.state.selection, 1).0);
-                    text = text::join_with_before(before.as_deref(), &text);
-                    text = self.finish_dictation(text);
+                    self.note_cleanup(&text);
+                    let spaced = text::join_with_before(before.as_deref(), &text);
+                    self.step("Cursor spacing", &text, &spaced);
+                    text = self.finish_dictation(spaced);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
                 let original = matches!(
                     action,
                     Action::Dictate | Action::SpellCheck | Action::SolveMath
                 );
-                if original {
+                if original && !target.info.is_secure {
                     last.result = Some((self.id, text.clone()));
                     if action == Action::Dictate {
                         last.dictation = self.evidence["transcript"]["text"]
@@ -317,6 +321,20 @@ impl<P: Ports> Job<P> {
             "started_at": self.started_at, "timings": self.timings,
             "run": {"action": action, "outcome": outcome}, "evidence": self.evidence,
         });
+        if !self.steps.is_empty()
+            && (matches!(outcome, Outcome::Completed { .. } | Outcome::Retried { .. })
+                || self.evidence.contains_key("prepared_text"))
+        {
+            data["evidence"]["steps"] = json!(self.steps);
+            if let [.., (_, before), ("Math", _)] = self.steps.as_slice()
+                && let Some(input) = data["evidence"]["transcript"]["text"]
+                    .as_str()
+                    .or_else(|| data["evidence"]["spell_input"].as_str())
+                && let Some(solved) = history::alternate_math(input, before)
+            {
+                data["evidence"]["raw_math"] = json!(solved);
+            }
+        }
         if action == Action::Dictate {
             data["run"]["audio"] = json!(self.audio);
         } else if matches!(outcome, Outcome::Unchanged) {
@@ -341,15 +359,49 @@ impl<P: Ports> Job<P> {
         } else {
             "Nothing to paste yet."
         };
-        // A failed paste offers explicit recovery. Don't wait for or substitute a remote run.
+        let paths = &self.snapshot.paths;
+        self.snapshot.log.flush().recv()?;
         let last = shared.lock().await;
-        let local = if raw {
+        let restore = if raw {
+            last.dictation.is_none()
+        } else {
+            last.result.is_none()
+        };
+        drop(last);
+        let saved = if restore {
+            history::latest(paths, latest)?
+        } else {
+            None
+        };
+        let mut last = shared.lock().await;
+        let cache = if raw {
+            &mut last.dictation
+        } else {
+            &mut last.result
+        };
+        if cache.is_none()
+            && let Some(item) = &saved
+        {
+            *cache = Some((
+                item.id,
+                if raw {
+                    item.original.clone().unwrap_or_default()
+                } else {
+                    item.text.clone()
+                },
+            ));
+        }
+        let immediate = if raw {
             last.dictation.is_some()
         } else {
             last.pending
+                || saved.as_ref().is_some_and(|i| {
+                    matches!(i.outcome.as_str(), "not_pasted" | "unverified")
+                        && last.result.as_ref().is_some_and(|(id, _)| *id == i.id)
+                })
         };
         drop(last);
-        let newest = if local {
+        let remote = if immediate {
             Ok(None)
         } else {
             self.snapshot
@@ -358,53 +410,41 @@ impl<P: Ports> Job<P> {
                 .await
         };
         let mut last = shared.lock().await;
-        match newest {
-            Ok(Some(run)) if raw || last.result.is_none() || Some(run.id) > last.started => {
-                let mut text = run.text;
-                // The server saves polish before local math and cursor spacing.
-                // The just-cancelled run may still be queued on the log writer.
-                self.snapshot.log.flush().recv()?;
-                let local = history::find(&self.snapshot.paths, run.id)?;
-                if local.as_ref().is_some_and(|item| {
-                    matches!(
-                        item.outcome.as_str(),
-                        "cancelled" | "interrupted" | "retried"
-                    )
-                }) {
-                    bail!(empty);
-                }
-                if let Some(item) = local.as_ref().filter(|item| !item.text.is_empty()) {
-                    text.clone_from(&item.text);
-                }
-                if let Some(mut transcript) = run.transcript {
-                    if let Some(item) = local {
-                        transcript = item.original.unwrap_or(transcript);
-                    }
-                    last.dictation = Some((run.id, transcript));
-                }
-                if !raw {
-                    last.started = Some(run.id);
-                    last.result = Some((run.id, text));
-                }
+        let candidate = if raw { &last.dictation } else { &last.result }
+            .as_ref()
+            .map(|(id, _)| *id);
+        if let Ok(Some(run)) = remote.as_ref()
+            && candidate.is_none_or(|id| run.id > id)
+            && (candidate.is_none() || Some(run.id) > last.started)
+            && history::find(paths, run.id)?.is_none()
+        {
+            // Server-only results have no terminal delivery evidence until #38.
+            // Never let one replace a known local outcome for the same ID.
+            if let Some(transcript) = &run.transcript {
+                last.dictation = Some((run.id, transcript.clone()));
             }
-            Err(error) if raw || last.result.is_none() => bail!(error.message(empty)),
-            _ => {}
+            if !raw {
+                last.started = Some(run.id);
+                last.result = Some((run.id, run.text.clone()));
+            }
         }
         let (id, text) = if raw { &last.dictation } else { &last.result }
             .as_ref()
-            .ok_or_else(|| anyhow!(empty))?;
-        self.evidence.insert("source_run_id".into(), json!(id));
-        if let Some((run, transcript)) = &last.dictation
-            && run == id
-            && (raw
-                || history::prefers_raw(&self.snapshot.paths, *id)
-                    .map_err(|_| anyhow!("Couldn’t read the saved polish choice."))?)
-        {
-            self.evidence.insert("side".into(), json!("original"));
-            return Ok(transcript.clone());
-        }
-        self.evidence.insert("side".into(), json!("final"));
-        Ok(text.clone())
+            .ok_or_else(|| anyhow!(remote.err().map_or(empty, |error| error.message(empty))))?;
+        let (source, output, side) = if let Some(item) = history::find(paths, *id)? {
+            ensure!(item.eligible(), empty);
+            if raw {
+                (*id, item.original.context(empty)?, "original")
+            } else {
+                let (source, output) = history::preferred(paths, &item)?;
+                (source, output, if item.raw { "original" } else { "final" })
+            }
+        } else {
+            (*id, text.clone(), if raw { "original" } else { "final" })
+        };
+        self.evidence.insert("source_run_id".into(), json!(source));
+        self.evidence.insert("side".into(), json!(side));
+        Ok(output)
     }
 
     fn current(&self) -> bool {
@@ -478,6 +518,7 @@ impl<P: Ports> Job<P> {
         );
         if action == Action::SolveMath {
             let output = crate::math::solve_selection(&source);
+            self.step("Math", &source, &output);
             self.evidence.insert("selection".into(), json!(source));
             return Ok(if output == source {
                 Ready::Unchanged
@@ -491,6 +532,7 @@ impl<P: Ports> Job<P> {
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
         let mut output = result?;
+        self.step("Spelling", &source, &output);
         if self.snapshot.settings.math_spell_check {
             output = self.solve_math(&output);
         }
@@ -670,8 +712,33 @@ impl<P: Ports> Job<P> {
         text::dictation_guard(spoken, output)
     }
 
+    fn step(&mut self, label: &'static str, before: &str, after: &str) {
+        if before != after {
+            self.steps.push((label, after.to_owned()));
+        }
+    }
+
+    fn note_cleanup(&mut self, output: &str) {
+        let label = if self.evidence.contains_key("model")
+            && !self.evidence.contains_key("guard_rejected")
+        {
+            "AI polish"
+        } else {
+            "Local cleanup"
+        };
+        if self
+            .evidence
+            .get("transcript")
+            .and_then(|t| t["text"].as_str())
+            .is_some_and(|s| s != output)
+        {
+            self.steps.push((label, output.to_owned()));
+        }
+    }
+
     fn solve_math(&mut self, text: &str) -> String {
         let (solved, ranges) = crate::math::solve(text);
+        self.step("Math", text, &solved);
         if !ranges.is_empty() {
             self.evidence.insert("math_ranges".into(), json!(ranges));
         }
@@ -757,6 +824,11 @@ impl<P: Ports> Job<P> {
             self.audio = Audio::Reused(item.recording_id);
         }
         self.evidence.insert("retry_mode".into(), json!(mode));
+        self.evidence.insert("root_run_id".into(), json!(item.root));
+        self.evidence.insert(
+            "can_choose_retry".into(),
+            json!(item.eligible() || item.can_choose_retry),
+        );
         self.evidence.insert("source_run_id".into(), json!(id));
         self.evidence
             .insert("recording".into(), json!({"duration_ms":item.duration_ms}));
@@ -793,9 +865,12 @@ impl<P: Ports> Job<P> {
             }
         };
         let outcome = match outcome {
-            Outcome::Retried { output_text } => Outcome::Retried {
-                output_text: self.finish_dictation(output_text.trim().to_owned()),
-            },
+            Outcome::Retried { output_text } => {
+                self.note_cleanup(output_text.trim());
+                Outcome::Retried {
+                    output_text: self.finish_dictation(output_text.trim().to_owned()),
+                }
+            }
             other => other,
         };
         ensure!(self.current(), backend::SIGN_IN);

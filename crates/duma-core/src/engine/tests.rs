@@ -1272,7 +1272,7 @@ fn secret_prefetched_once_and_replaced_near_expiry() {
 }
 
 #[tokio::test]
-async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
+async fn returning_owner_recovers_on_disk_choices_after_sign_in() {
     let rig = Rig::new();
     rig.dictate();
     let paths = rig.client().protected_paths().unwrap();
@@ -1292,12 +1292,12 @@ async fn sign_out_clears_cached_text_and_sign_in_exchanges_the_code() {
         .unwrap();
     assert!(rig.engine.status().unwrap().signed_in);
     assert!(rig.engine.status().unwrap().email.is_some());
+    // A fresh login for this same verified owner recovers the disk copy.
+    // A different owner is covered by profiles_survive_offline_restart.
     rig.press(Action::PasteRaw);
-    assert!(matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("No dictation")));
+    rig.assert_pasted(&rig.finish(), "hello world");
     rig.press(Action::PasteLast);
-    assert!(
-        matches!(rig.finish(), UiEvent::Message {text,..} if text.contains("Nothing to paste"))
-    );
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
     rig.dictate();
     assert_eq!(rig.fake.world().secrets, 2);
 }
@@ -2948,4 +2948,161 @@ async fn switching_accounts_cancels_a_detached_history_retry() {
             .is_empty()
     );
     assert_eq!(rig.fake.world().pastes.len(), 1);
+}
+
+#[test]
+fn versions_undo_independent_steps_and_survive_offline_beyond_the_first_page() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    {
+        let mut w = rig.fake.world();
+        w.before = "Cost".into();
+        w.live.text = "the total is 4+5=".into();
+        w.answer = "The total is 4+5=".into();
+    }
+    rig.assert_pasted(&rig.dictate(), " The total is 4+5=9");
+    let item = &history_of(&rig)[0];
+    assert_eq!(item.stages, ["AI polish", "Cursor spacing", "Math"]);
+    let paths = rig.client().protected_paths().unwrap();
+    let rating = history::Feedback {
+        helpful: true,
+        note: "keep".into(),
+        attachments: vec![],
+    };
+    history::save_feedback(&paths, item.id, &rating).unwrap();
+    for (mask, expected) in [
+        "the total is 4+5=",
+        "The total is 4+5=",
+        " the total is 4+5=",
+        " The total is 4+5=",
+        "the total is 4+5=9",
+        "The total is 4+5=9",
+        " the total is 4+5=9",
+        " The total is 4+5=9",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(item.variant(mask), Some(expected));
+        history::set_version(&paths, item.id, Version::Edits(mask)).unwrap();
+        let current = history::require_run(&paths, item.id).unwrap();
+        assert_eq!(current.selected, Some(mask));
+        assert_eq!(current.text, item.text);
+        assert_eq!(current.feedback.as_ref(), Some(&rating));
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    assert_eq!(rig.fake.world().requests.len(), 1);
+    assert!(history::set_version(&paths, item.id, Version::Edits(8)).is_err());
+    let mut log = String::new();
+    for _ in 0..111 {
+        let row = json!({"event":"run_completed", "run_id":Uuid::now_v7(), "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}}});
+        log.push_str(&row.to_string());
+        log.push('\n');
+    }
+    std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), log).unwrap();
+    assert!(
+        history::recent(&paths)
+            .unwrap()
+            .iter()
+            .all(|r| r.id != item.id)
+    );
+    history::set_version(&paths, item.id, Version::Edits(3)).unwrap();
+    drop(rig.engine);
+    let rig = Rig::start(rig.dir);
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), " The total is 4+5=");
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "the total is 4+5=");
+    rig.fake.world().newest = Some(Ok((item.id, "obsolete polish".into())));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), " The total is 4+5=");
+    assert_eq!(rig.fake.world().requests.len(), 0);
+}
+
+#[tokio::test]
+async fn retry_is_only_used_after_explicit_choice_and_never_changes_raw() {
+    let rig = Rig::new();
+    rig.dictate();
+    let paths = rig.client().protected_paths().unwrap();
+    let source = history_of(&rig)[0].id;
+    rig.fake.world().answer = "Hello world.".into();
+    let retry = rig
+        .client()
+        .retry_recording(source, RetryMode::Polish)
+        .await
+        .unwrap();
+    let row = history::require_run(&paths, retry).unwrap();
+    assert_eq!(row.source_run_id, Some(source));
+    assert_eq!(row.selected, None);
+    rig.fake.world().newest = Some(Ok((retry, "unselected retry".into())));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    history::set_version(&paths, retry, Version::Polished).unwrap();
+    assert_eq!(rig.fake.world().pastes.len(), 2);
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello world.");
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "hello world");
+    history::set_version(&paths, source, Version::Polished).unwrap();
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    assert_eq!(rig.fake.world().requests.len(), 2);
+}
+
+#[test]
+fn cancelled_and_secure_results_cannot_be_selected_even_with_a_cloud_answer() {
+    let rig = blocked(Block::Model, Action::Dictate);
+    cancel(&rig);
+    let paths = rig.client().protected_paths().unwrap();
+    let cancelled = history_of(&rig)[0].id;
+    assert!(history::set_version(&paths, cancelled, Version::Edits(0)).is_err());
+    rig.fake.world().blocked = None;
+    rig.fake.world().secure = true;
+    rig.dictate();
+    let secure = history_of(&rig)[0].id;
+    assert_ne!(secure, cancelled);
+    assert!(history::set_version(&paths, secure, Version::Polished).is_err());
+    rig.fake.world().secure = false;
+    for id in [cancelled, secure] {
+        rig.fake.world().newest = Some(Ok((id, "late result".into())));
+        rig.fake.world().newest_dictation = Some(id);
+        for action in [Action::PasteLast, Action::PasteRaw] {
+            rig.press(action);
+            assert!(matches!(rig.finish(), UiEvent::Message { .. }));
+        }
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 0);
+}
+
+#[test]
+fn both_shortcuts_keep_prior_local_result_after_newer_ineligible_server_rows() {
+    // Server-only rows remain a compatibility fallback pending #38. When a
+    // terminal local outcome exists, it always beats an earlier cloud response.
+    for status in ["cancelled", "interrupted", "retried"] {
+        let rig = Rig::new();
+        rig.dictate();
+        let original = history_of(&rig)[0].id;
+        let paths = rig.client().protected_paths().unwrap();
+        let id = Uuid::now_v7();
+        let row = json!({"event":"run_completed", "run_id":id, "started_at":"2026-12-25T01:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":status,"output_text":"unselected"}},
+            "evidence":{"source_run_id":original, "transcript":{"text":"unselected raw"}}});
+        std::fs::write(paths.logs().join("duma-2099-01-01.jsonl"), row.to_string()).unwrap();
+        drop(rig.engine);
+        let rig = Rig::start(rig.dir);
+        rig.fake.world().newest = Some(Ok((id, "unselected".into())));
+        rig.fake.world().newest_dictation = Some(id);
+        for _ in 0..2 {
+            rig.press(Action::PasteLast);
+            rig.assert_pasted(&rig.finish(), "Hello, world!");
+            rig.press(Action::PasteRaw);
+            rig.assert_pasted(&rig.finish(), "hello world");
+        }
+        assert_eq!(rig.fake.world().requests.len(), 0);
+    }
 }
