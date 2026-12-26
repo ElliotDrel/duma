@@ -76,6 +76,10 @@ scripts/check                               # frontend, Rust and backend
 
 Follow [the contribution guide](../AGENTS.md) for branches and reviews. Run `scripts/check smoke` for an isolated startup check or `scripts/check all` to include startup in a full run. CI checks Mac and the backend before packaging a private Mac build. Windows results are advisory during Mac development and required for combined releases.
 
+Before merging [writing changes](vision.md#writing-checks), require component tests and the [writing replay](../crates/duma-core/src/engine/tests/replay.rs) included in `cargo test --workspace`. With dependencies cached, run `cargo test --locked --offline -p duma-core --lib engine::tests::replay` twice. Each case uses disposable storage, synthetic input, controlled replies and a simulated editor. The negative control corrupts only the destination. Remove its `#[should_panic]` line locally to see the expected and observed text fail the check, then restore it.
+
+Replay checks plain-text layout and clipboard policy. For native changes, verify shortcuts, microphone permissions, focus, selection changes, rich formatting and clipboard restoration in real editors on affected platforms (macOS Accessibility and Pasteboard, Windows UI Automation and Clipboard). For quality changes, run [reviewed writing cases](https://github.com/ElliotDrel/duma/issues/11). Before release, rehearse [clean install and upgrade](https://github.com/ElliotDrel/duma/issues/40) in isolation. Keep personal data, paid evaluations and production installs out of routine CI.
+
 For desktop tests, agree on a hands-off window first. Open test pages in a dedicated tab group or isolated browser and keep their IDs. Before returning control, close only the tabs, windows and processes you opened, eject test images, remove disposable fixtures and verify nothing was left open.
 
 Dev uses `Duma.Dev` and separate shortcuts. Dev and production use separate OS credential entries for their rotating refresh tokens. Access tokens and realtime secrets stay in memory. The public Supabase project URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs).

@@ -1,0 +1,266 @@
+//! Shortcut to simulated editor, with the real engine, run log and History.
+use super::*;
+
+const CLIPBOARD: &str = "unrelated clipboard 📝";
+
+fn editor() -> Rig {
+    Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.clipboard = CLIPBOARD.into();
+        w.before = "Notes:\n".into();
+    })
+}
+
+fn check_editor(rig: &Rig, expected: &str, count: usize, clipboard: &str) {
+    let w = rig.fake.world();
+    assert_eq!(w.pastes.len(), count, "paste dispatch count");
+    assert_eq!(
+        format!("{}{}", w.before, w.selection),
+        expected,
+        "destination text"
+    );
+    assert_eq!(w.clipboard, clipboard, "clipboard after delivery");
+}
+
+fn completed(rig: &Rig) {
+    let event = rig.finish();
+    assert!(
+        matches!(event, UiEvent::Done { .. }),
+        "expected Done, observed {event:?}"
+    );
+}
+
+fn formatted_selection(inserted_override: Option<String>) {
+    let rig = editor();
+    {
+        let mut w = rig.fake.world();
+        w.selection = "- helo\n  - world".into();
+        w.answer = "- hello\n  - world".into();
+        w.inserted_override = inserted_override;
+    }
+    rig.pulse(SPELL_CHECK, Instant::now());
+    completed(&rig);
+    let rows = rig.runs();
+    assert_eq!(rows.len(), 1, "completed spell checks");
+    let delivery = &rows[0]["run"]["outcome"]["delivery"];
+    assert_eq!(delivery["paste_outcome"], "Confirmed");
+    assert_eq!(delivery["restored_clipboard"], true);
+    let items = history_of(&rig);
+    assert_eq!(items.len(), 1, "History entries");
+    assert_eq!(json!(items[0].id), rows[0]["run_id"]);
+    assert_eq!(items[0].original.as_deref(), Some("- helo\n  - world"));
+    assert_eq!(items[0].text, "- hello\n  - world");
+    assert_eq!(items[0].outcome, "confirmed");
+    check_editor(&rig, "Notes:\n- hello\n  - world", 1, CLIPBOARD);
+}
+
+#[test]
+fn selection_preserves_list_layout() {
+    formatted_selection(None);
+}
+
+// Leave the request, delivery report and History correct. Only the editor lies.
+#[test]
+#[should_panic(expected = "destination text")]
+fn wrong_insertion_fails_even_when_confirmed() {
+    formatted_selection(Some("wrong insertion".into()));
+}
+
+#[test]
+fn unreadable_field_never_claims_confirmation() {
+    let rig = editor();
+    {
+        let mut w = rig.fake.world();
+        w.read_error = Some("unavailable".into());
+        w.unverified = true;
+    }
+    rig.pulse(SPELL_CHECK, Instant::now());
+    let event = rig.finish();
+    assert!(
+        matches!(event, UiEvent::Message { .. }),
+        "expected selection error, observed {event:?}"
+    );
+    assert!(
+        rig.fake.world().requests.is_empty(),
+        "unreadable selection reached polish"
+    );
+    check_editor(&rig, "Notes:\n", 0, CLIPBOARD);
+    rig.dictate();
+    let rows = rig.runs();
+    let row = &rows[1];
+    assert_eq!(
+        row["evidence"]["target_at_paste"]["read_error"],
+        "unavailable"
+    );
+    assert_eq!(
+        row["run"]["outcome"]["delivery"]["paste_outcome"],
+        "Unverified"
+    );
+    assert_eq!(history_of(&rig)[0].outcome, "unverified");
+    check_editor(&rig, "Notes:\nHello, world!", 1, CLIPBOARD);
+}
+
+#[test]
+fn changed_selection_currently_receives_the_original_correction() {
+    // Characterize the current risk. Assert no paste when #71 verifies the target.
+    let rig = editor();
+    rig.fake.world().selection = "helo world".into();
+    rig.fake.world().reselect = Some("different text".into());
+    rig.pulse(SPELL_CHECK, Instant::now());
+    completed(&rig);
+    let row = &rig.runs()[0];
+    assert_eq!(row["evidence"]["spell_input"], "helo world");
+    assert_eq!(
+        row["evidence"]["target_at_paste"]["selection_utf16"],
+        json!([7, 14])
+    );
+    check_editor(&rig, "Notes:\nHello, world!", 1, CLIPBOARD);
+}
+
+#[test]
+fn blocked_delivery_survives_restart_without_automatic_replay() {
+    let rig = editor();
+    rig.fake.world().backup_failure = true;
+    rig.dictate();
+    check_editor(&rig, "Notes:\n", 0, CLIPBOARD);
+    let id = history_of(&rig)[0].id;
+    drop(rig.engine);
+    let rig = Rig::start(rig.dir);
+    let items = history_of(&rig);
+    assert_eq!(items.len(), 1, "History after restart");
+    assert_eq!(items[0].id, id);
+    assert_eq!(items[0].outcome, "not_pasted");
+    assert_eq!(items[0].original.as_deref(), Some("hello world"));
+    assert_eq!(items[0].text, "Hello, world!");
+    check_editor(&rig, "", 0, "");
+    // Paste last after restart currently needs a controlled cloud result.
+    rig.fake.world().newest = Some(Ok((id, items[0].text.clone())));
+    rig.pulse(PASTE_LAST, Instant::now());
+    completed(&rig);
+    assert_eq!(rig.runs()[1]["evidence"]["source_run_id"], json!(id));
+    assert_eq!(
+        rig.fake.world().requests.len(),
+        0,
+        "recovery repeated polish"
+    );
+    check_editor(&rig, "Hello, world!", 1, "Hello, world!");
+}
+
+// Rendezvous at the model boundary. No sleeps or timing guesses about which
+// dictation reached polish first. A dropped receiver rejects a late answer.
+pub(super) struct Gate {
+    started: mpsc::Sender<()>,
+    answer: oneshot::Receiver<String>,
+    received: mpsc::Sender<()>,
+}
+
+impl Gate {
+    pub(super) async fn respond(self) -> String {
+        self.started.send(()).unwrap();
+        let text = self.answer.await.unwrap();
+        self.received.send(()).unwrap();
+        text
+    }
+}
+
+struct Pending {
+    answer: oneshot::Sender<String>,
+    received: mpsc::Receiver<()>,
+}
+
+fn hold(rig: &Rig, transcript: &str) -> Pending {
+    let (started, ready) = mpsc::channel();
+    let (send, answer) = oneshot::channel();
+    let (received, ack) = mpsc::channel();
+    {
+        let mut w = rig.fake.world();
+        w.live.text = transcript.into();
+        w.polish_gate = Some(Gate {
+            started,
+            answer,
+            received,
+        });
+    }
+    rig.pulse(DICTATE, Instant::now());
+    let event = rig.finish();
+    assert!(
+        matches!(event, UiEvent::Listening),
+        "expected Listening, observed {event:?}"
+    );
+    rig.release();
+    ready
+        .recv_timeout(Duration::from_secs(3))
+        .expect("polish never started");
+    Pending {
+        answer: send,
+        received: ack,
+    }
+}
+
+impl Pending {
+    fn reply(self, text: &str) {
+        self.answer.send(text.into()).expect("polish abandoned");
+        self.received
+            .recv_timeout(Duration::from_secs(3))
+            .expect("model answer never consumed");
+    }
+}
+
+#[test]
+fn cancel_drops_the_response_and_leaves_no_result() {
+    let rig = editor();
+    let pending = hold(&rig, "hello world");
+    cancel(&rig);
+    assert!(
+        pending.answer.send("Late answer".into()).is_err(),
+        "cancelled polish still listening"
+    );
+    assert_eq!(history_of(&rig).len(), 0, "cancelled History entries");
+    check_editor(&rig, "Notes:\n", 0, CLIPBOARD);
+}
+
+#[test]
+fn timeout_keeps_fallback_despite_late_answer() {
+    let rig = editor();
+    let pending = hold(&rig, "This is complete.");
+    completed(&rig);
+    assert!(
+        pending.answer.send("Late answer".into()).is_err(),
+        "timed out polish still listening"
+    );
+    assert!(
+        rig.runs()[0]["timings"]["polish_timeout"].is_number(),
+        "missing polish timeout"
+    );
+    let items = history_of(&rig);
+    assert_eq!(items.len(), 1, "fallback History entries");
+    assert_eq!(items[0].text, "This is complete.");
+    check_editor(&rig, "Notes:\nThis is complete.", 1, CLIPBOARD);
+}
+
+#[test]
+fn overlapping_dictations_paste_once_each_in_speech_order() {
+    for reverse in [false, true] {
+        let rig = editor();
+        let first = hold(&rig, "first sentence");
+        let second = hold(&rig, "second sentence");
+        if reverse {
+            second.reply("Second sentence.");
+            first.reply("First sentence.");
+        } else {
+            first.reply("First sentence.");
+            second.reply("Second sentence.");
+        }
+        completed(&rig);
+        check_editor(
+            &rig,
+            "Notes:\nFirst sentence. Second sentence.",
+            2,
+            CLIPBOARD,
+        );
+        assert_eq!(
+            history_of(&rig).len(),
+            2,
+            "overlap History entries, reverse={reverse}"
+        );
+    }
+}
