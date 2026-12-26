@@ -92,6 +92,7 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
 }
 
 export const api = {
+  releaseNotes: () => invoke<void>("release_notes"),
   revealFolder: (folder: "logs" | "data") => invoke<void>("reveal_folder", { folder }),
   recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
   setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),

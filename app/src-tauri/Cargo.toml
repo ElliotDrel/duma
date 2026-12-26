@@ -33,5 +33,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsA
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = "2.1"
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [lints]
 workspace = true
