@@ -405,6 +405,7 @@ pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum Page {
     Partial,
     Complete,
