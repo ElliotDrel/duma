@@ -669,13 +669,11 @@ impl<P: Ports> Job<P> {
         let ready = Instant::now();
         // Never hold up the microphone for a disk read. Its first frames queue
         // while the account snapshot and transcription socket become available.
-        self.dictionary = match dictionary.await {
-            Ok(Ok(book)) => book,
-            _ => {
-                stop()?;
-                bail!("Couldn’t read your dictionary. Check the Dictionary page.");
-            }
+        let Ok(Ok(book)) = dictionary.await else {
+            stop()?;
+            bail!("Couldn’t read your dictionary. Check the Dictionary page.");
         };
+        self.dictionary = book;
         let mut live = self.start_live(rx);
         let released = self.wait_for_stop(release).await?;
         if let Some(at) = released {
