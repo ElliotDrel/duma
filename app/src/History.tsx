@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { markMath, proseDiff } from "./proseDiff";
-import { hasTimestamp, historyPage } from "./historyPage";
+import { hasTimestamp, historyPage, missingSelections } from "./historyPage";
 import { Feedback } from "./Feedback";
 import { isListening, reviewFeedback, reviewTarget, viewedVersion } from "./review";
 import { listen } from "@tauri-apps/api/event";
@@ -303,8 +303,9 @@ export function History({ shortcut, warning, openSettings }: {
   const [pinned] = useState(() => new Set<string>());
   const [hasOlder, setHasOlder] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [earlier, setEarlier] = useState<Record<string, string> | null>(null);
-  const [offline, setOffline] = useState(false);
+  const [earlier, setEarlier] = useState<Record<string, string>>({});
+  const [inputStatus, setInputStatus] = useState<"loading" | "failed" | "ready">("ready");
+  const [inputRetry, retryInputs] = useState(0);
   const [copied, setCopied] = useState("");
   const [retrying, setRetrying] = useState<Retrying>();
   const [retryError, setRetryError] = useState<{ id: string; text: string }>();
@@ -312,19 +313,25 @@ export function History({ shortcut, warning, openSettings }: {
   const [error, setError] = useState("");
   const copyTimer = useRef<number>(undefined);
   const player = useRef<HTMLAudioElement | null>(null);
-  const needsInputs = items?.some(item => item.action === "spell_check" && item.original == null);
-  const loadInputs = useCallback(async () => {
-    setOffline(false);
-    try {
-      setEarlier(await api.spellInputs());
-    } catch {
-      setOffline(true);
-    }
-  }, []);
-
+  const missing = useMemo(() => missingSelections(items), [items]);
   useEffect(() => {
-    if (needsInputs) void loadInputs();
-  }, [needsInputs, loadInputs]);
+    if (!missing) return;
+    const ids = missing.split(",").filter(id => !Object.hasOwn(earlier, id));
+    if (!ids.length) {
+      setInputStatus("ready");
+      return;
+    }
+    let active = true;
+    setInputStatus("loading");
+    void api.spellInputs(ids).then(inputs => {
+      if (!active) return;
+      setEarlier(previous => ({ ...previous, ...inputs }));
+      setInputStatus("ready");
+    }, () => {
+      if (active) setInputStatus("failed");
+    });
+    return () => { active = false; };
+  }, [missing, inputRetry]);
 
   const loadId = useRef(0);
   const load = useCallback(async (updatedId?: string) => {
@@ -441,7 +448,7 @@ export function History({ shortcut, warning, openSettings }: {
         : !!items?.length && shortcut && <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
     </header>
     {failed && <div role="alert" className="row error">Couldn’t load recent history. <button onClick={() => void load()}>Retry</button></div>}
-    {offline && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={loadInputs}>Retry</button></div>}
+    {missing && inputStatus === "failed" && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={() => retryInputs(n => n + 1)}>Retry</button></div>}
     {error && <p className="error" role="alert">{error}</p>}
     {!failed && !items && <small>Loading history…</small>}
     {items?.length === 0 && <div className="empty">
@@ -461,8 +468,8 @@ export function History({ shortcut, warning, openSettings }: {
       const newDay = !index || new Date(visible[index - 1].started_at).toDateString() !== date.toDateString();
       return <div key={item.id}>
         {newDay && <h2>{dateLabel(date)}</h2>}
-        <HistoryRow pinned={pinned} shortcut={shortcut} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={() => load(item.id)} item={item} original={item.original ?? earlier?.[item.id]}
-          loading={item.action === "spell_check" && !earlier && !offline}
+        <HistoryRow pinned={pinned} shortcut={shortcut} sourceVisible={!!item.source_run_id && visible.some(row => row.id === item.source_run_id)} refresh={() => load(item.id)} item={item} original={item.original ?? earlier[item.id]}
+          loading={item.action === "spell_check" && inputStatus === "loading"}
           copied={copied === item.id} active={playing === item.id} play={play} copy={copy} retry={retry} retrying={retrying}
           retryError={retryError?.id === item.id ? retryError.text : undefined} />
       </div>;

@@ -400,9 +400,10 @@ fn finish_feedback(app: &AppHandle) -> bool {
 async fn missing_spell_inputs(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
+    ids: Vec<uuid::Uuid>,
 ) -> CommandResult<std::collections::HashMap<String, String>> {
     let engine = engine.scoped(epoch);
-    engine.missing_spell_inputs().await.map_err(err)
+    engine.missing_spell_inputs(ids).await.map_err(err)
 }
 
 #[tauri::command]

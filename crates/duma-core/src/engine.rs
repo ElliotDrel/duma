@@ -703,14 +703,14 @@ impl Engine {
         Ok(retried)
     }
 
-    /// Only query older local spell checks that predate exact selection logging.
-    pub async fn missing_spell_inputs(&self) -> Result<HashMap<String, String>> {
-        let ids: Vec<_> = self
-            .with_profile(|paths| crate::history::recent(paths).map_err(Into::into))?
-            .into_iter()
-            .filter(|item| item.action == "spell_check" && item.original.is_none())
-            .map(|item| item.id)
-            .collect();
+    /// Only query displayed spell checks that lack an original in this profile.
+    pub async fn missing_spell_inputs(
+        &self,
+        ids: Vec<uuid::Uuid>,
+    ) -> Result<HashMap<String, String>> {
+        let ids = self.with_profile(|paths| {
+            crate::history::missing_selections(paths, ids).map_err(Into::into)
+        })?;
         if ids.is_empty() {
             return Ok(HashMap::new());
         }

@@ -1,5 +1,11 @@
 import type { HistoryItem } from "./api";
 
+// A refresh can replace one legacy check with another at the same page depth.
+export function missingSelections(items: HistoryItem[] | null) {
+  return items?.filter(item => item.action === "spell_check" && item.original == null)
+    .map(item => item.id).join(",");
+}
+
 export const hasTimestamp = (item: HistoryItem) => Number.isFinite(Date.parse(item.started_at));
 
 // A sync can displace the entire page. Keep just the open reviews after it,
