@@ -213,10 +213,14 @@ pub(crate) fn alternate_math(original: &str, before: &str) -> Option<String> {
     if before == original || before.strip_prefix(' ') == Some(original) {
         return None;
     }
-    if !crate::math::same_equations(before, original) {
+    if !crate::math::same_written_equations(before, original) {
         return None;
     }
-    let solved = crate::math::solve(original).0;
+    let solved = crate::math::finish(
+        original.to_owned(),
+        crate::math::Mode::Inline(true),
+        &mut serde_json::Map::new(),
+    );
     (solved != original).then_some(solved)
 }
 

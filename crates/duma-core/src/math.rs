@@ -2,7 +2,86 @@
 use num_rational::BigRational as Number;
 use num_traits::{One, Signed, Zero};
 use regex::Regex;
+use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
+
+mod guard;
+pub(crate) use guard::same_written_equations;
+
+#[derive(Default)]
+struct Solution {
+    text: String,
+    ranges: Vec<(usize, usize)>,
+    undo: Vec<Vec<(usize, usize, String)>>,
+}
+
+impl Solution {
+    // Each inverse is relative to the saved result, in UTF-16. Only changed
+    // whitespace and positions are needed, never a second copy of private text.
+    fn append(&mut self, expr: &str, separator: &str, answer: &str, offset: usize) -> usize {
+        let spaced = space_products(expr);
+        let end = offset + spaced.encode_utf16().count();
+        let start = end + separator.len();
+        let answer_end = start + answer.encode_utf16().count();
+        self.ranges.push((start, answer_end));
+        let mut inverse = vec![(end, answer_end, String::new())];
+        if spaced != expr {
+            for ((i, _), (j, _)) in expr.match_indices('*').zip(spaced.match_indices('*')) {
+                let left = expr[..i].trim_end().len();
+                let right = expr.len() - expr[i + 1..].trim_start().len();
+                let star = offset + spaced[..j].encode_utf16().count();
+                inverse.push((star - 1, star + 2, expr[left..right].to_owned()));
+            }
+        }
+        self.undo.push(inverse);
+        self.text.push_str(&spaced);
+        self.text.push_str(separator);
+        self.text.push_str(answer);
+        answer_end
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Mode {
+    Inline(bool),
+    Selection,
+}
+
+pub(crate) fn finish(text: String, mode: Mode, evidence: &mut Map<String, Value>) -> String {
+    if matches!(mode, Mode::Inline(false)) {
+        evidence.insert("math_status".into(), json!("disabled"));
+        return text;
+    }
+    let equals = text.matches('=').count();
+    let (result, preprocessing) = match mode {
+        Mode::Selection if equals == 0 => (solve_selection(&text), "whole_selection"),
+        Mode::Selection => (solve(&text), "selection"),
+        Mode::Inline(_) if equals == 0 => (Solution::default(), "after_cleanup"),
+        Mode::Inline(_) => (solve(&text), "after_cleanup"),
+    };
+    let count = result.ranges.len();
+    let reason = if count != 0 {
+        "solved"
+    } else if equals == 0 && matches!(mode, Mode::Inline(_)) {
+        "no_equals"
+    } else {
+        "no_eligible_equation"
+    };
+    evidence.insert(
+        "solver".into(),
+        json!({
+            "matched_ranges": count, "equals": equals, "preprocessing": preprocessing,
+            "reason": if count == 0 { "no_supported_unanswered_equation" } else { "solved" },
+        }),
+    );
+    evidence.insert("math_status".into(), json!(reason));
+    if count == 0 {
+        return text;
+    }
+    evidence.insert("math_ranges".into(), json!(result.ranges));
+    evidence.insert("math_undo".into(), json!(result.undo));
+    result.text
+}
 
 // Don't restart inside an unsupported expression or a word. Keep newlines as boundaries.
 static SPAN: LazyLock<Regex> = LazyLock::new(|| {
@@ -12,25 +91,13 @@ static SPAN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("math span")
 });
 
-// Versions may differ in unrelated prose, punctuation or digits. Only
-// equation spans are dependencies of the saved Math step.
-pub(crate) fn same_equations(first: &str, second: &str) -> bool {
-    fn equations(text: &str) -> impl Iterator<Item = String> + '_ {
-        SPAN.find_iter(text)
-            .map(|m| m.as_str())
-            .filter(|span| span.contains('='))
-            .map(|span| span.split_whitespace().collect())
-    }
-    equations(first).eq(equations(second))
-}
-
 /// Only an explicit selection gives us permission to infer a missing equals sign.
 /// Parse the entire selection so prose, phone numbers and dates stay untouched.
-pub(crate) fn solve_selection(text: &str) -> String {
+fn solve_selection(text: &str) -> Solution {
     static DATE_OR_PHONE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[0-9]+(?:[-/][0-9]+){2,}$").expect("date or phone"));
     if text.contains('=') {
-        return solve(text).0;
+        return solve(text);
     }
     let expr = text.trim();
     if expr.len() > 256
@@ -39,21 +106,22 @@ pub(crate) fn solve_selection(text: &str) -> String {
         || expr.starts_with("- ")
         || !expr.bytes().all(|b| b"0123456789.,()+-*/% \t".contains(&b))
     {
-        return text.to_owned();
+        return Solution::default();
     }
     let Some(answer) = equation(&format!("{expr}=")) else {
-        return text.to_owned();
+        return Solution::default();
     };
     let separator = if expr.contains([' ', '\t', '*']) {
         " = "
     } else {
         "="
     };
-    text.replacen(
-        expr,
-        &format!("{}{separator}{answer}", space_products(expr)),
-        1,
-    )
+    let mut result = Solution::default();
+    let prefix = &text[..text.len() - text.trim_start().len()];
+    result.text.push_str(prefix);
+    result.append(expr, separator, &answer, prefix.encode_utf16().count());
+    result.text.push_str(&text[text.trim_end().len()..]);
+    result
 }
 
 fn space_products(expr: &str) -> String {
@@ -63,31 +131,35 @@ fn space_products(expr: &str) -> String {
         .join(" * ")
 }
 
-/// Answer ranges are half-open UTF-16 offsets into the final text for History.
-pub(crate) fn solve(text: &str) -> (String, Vec<(usize, usize)>) {
-    if !text.contains('=') {
-        return (text.to_owned(), Vec::new());
+fn expression(span: &str) -> &str {
+    let mut expr = span.trim();
+    // List markers and isolated prose words are outside the equation.
+    if let Some((prefix, rest)) = expr.split_once(char::is_whitespace)
+        && (matches!(prefix, "-" | "*" | "**")
+            || prefix
+                .strip_suffix(')')
+                .is_some_and(|n| !n.is_empty() && n.chars().all(char::is_alphanumeric))
+            || (prefix.chars().all(char::is_alphabetic)
+                && rest
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit() || c == '(')))
+    {
+        expr = rest.trim_start();
     }
-    let mut output = String::with_capacity(text.len());
-    let mut ranges = Vec::new();
+    expr
+}
+
+/// Answer ranges are half-open UTF-16 offsets into the final text for History.
+fn solve(text: &str) -> Solution {
+    if !text.contains('=') {
+        return Solution::default();
+    }
+    let mut result = Solution::default();
     let mut cursor = 0;
     let mut offset = 0;
     for m in SPAN.find_iter(text) {
         let span = m.as_str();
-        let mut expr = span.trim();
-        // List markers and isolated prose words are outside the equation.
-        if let Some((prefix, rest)) = expr.split_once(char::is_whitespace)
-            && (matches!(prefix, "-" | "*" | "**")
-                || prefix
-                    .strip_suffix(')')
-                    .is_some_and(|n| !n.is_empty() && n.chars().all(char::is_alphanumeric))
-                || (prefix.chars().all(char::is_alphabetic)
-                    && rest
-                        .trim_start()
-                        .starts_with(|c: char| c.is_ascii_digit() || c == '(')))
-        {
-            expr = rest.trim_start();
-        }
+        let mut expr = expression(span);
         let mut trailing = 0;
         if let Some((head, tail)) = expr.rsplit_once(char::is_whitespace)
             && head.trim_end().ends_with('=')
@@ -108,24 +180,20 @@ pub(crate) fn solve(text: &str) -> (String, Vec<(usize, usize)>) {
             || before.trim_end_matches([' ', '\t']).ends_with('!')
             || after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             || after.trim_start().starts_with("->")
+            || guard::supplied_answer(after)
         {
             continue;
         }
         let Some(answer) = equation(expr) else {
             continue;
         };
-        let spaced = space_products(expr);
-        output.push_str(&text[cursor..start]);
-        output.push_str(&spaced);
-        offset += text[cursor..start].encode_utf16().count() + spaced.encode_utf16().count();
-        let answer_end = offset + answer.encode_utf16().count();
-        ranges.push((offset, answer_end));
-        output.push_str(&answer);
-        offset = answer_end;
+        result.text.push_str(&text[cursor..start]);
+        offset += text[cursor..start].encode_utf16().count();
+        offset = result.append(expr, "", &answer, offset);
         cursor = end;
     }
-    output.push_str(&text[cursor..]);
-    (output, ranges)
+    result.text.push_str(&text[cursor..]);
+    result
 }
 
 // A linear expression is a*x + b. Reject nonlinear operations at the point of use.
@@ -357,12 +425,59 @@ fn render(n: &Number, expr: &str) -> String {
 #[cfg(test)]
 mod tests {
     fn solve(text: &str) -> String {
-        super::solve(text).0
+        super::finish(
+            text.into(),
+            super::Mode::Inline(true),
+            &mut serde_json::Map::new(),
+        )
+    }
+
+    fn solve_selection(text: &str) -> String {
+        super::finish(
+            text.into(),
+            super::Mode::Selection,
+            &mut serde_json::Map::new(),
+        )
+    }
+
+    #[test]
+    fn each_inverse_restores_only_its_source_including_inferred_equals_and_product_spacing() {
+        for (source, expected) in [
+            (
+                "📝 2*3= and 4  *\t5*2= and 2+2=5",
+                vec![
+                    "📝 2*3= and 4 * 5 * 2=40 and 2+2=5",
+                    "📝 2 * 3=6 and 4  *\t5*2= and 2+2=5",
+                ],
+            ),
+            ("  (2*3)/4\r\n", vec!["  (2*3)/4\r\n"]),
+            ("x*2=10", vec!["x*2=10"]),
+            ("2+2=\n5 and 3+4=", vec!["2+2=\n5 and 3+4="]),
+            ("2+2=\r\n  5 and 3*4=", vec!["2+2=\r\n  5 and 3*4="]),
+        ] {
+            let mut evidence = serde_json::Map::new();
+            let result = super::finish(source.into(), super::Mode::Selection, &mut evidence);
+            let undo: Vec<Vec<(usize, usize, String)>> =
+                serde_json::from_value(evidence["math_undo"].clone()).unwrap();
+            assert_eq!(undo.len(), expected.len());
+            let restore = |mut edits: Vec<(usize, usize, String)>| {
+                let mut units: Vec<_> = result.encode_utf16().collect();
+                edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+                for (start, end, original) in edits {
+                    units.splice(start..end, original.encode_utf16());
+                }
+                String::from_utf16(&units).unwrap()
+            };
+            for (edits, exact) in undo.iter().zip(expected) {
+                assert_eq!(restore(edits.clone()), exact);
+            }
+            assert_eq!(restore(undo.into_iter().flatten().collect()), source);
+        }
     }
 
     #[test]
     fn history_offsets_include_emoji_and_spacing_but_highlight_only_answers() {
-        let (text, ranges) = super::solve("📝 2*3= and 1/2=");
+        let super::Solution { text, ranges, .. } = super::solve("📝 2*3= and 1/2=");
         let units = text.encode_utf16().collect::<Vec<_>>();
         let answers = ranges
             .into_iter()
@@ -379,8 +494,8 @@ mod tests {
             ("(108-92)/(6*3)", "(108-92)/(6 * 3) = 8/9=0.88889..."),
             ("10 - 3", "10 - 3 = 7"),
         ] {
-            assert_eq!(super::solve_selection(input), expected);
-            assert_eq!(super::solve_selection(expected), expected);
+            assert_eq!(solve_selection(input), expected);
+            assert_eq!(solve_selection(expected), expected);
             assert_eq!(solve(input), input);
         }
         for input in [
@@ -394,7 +509,7 @@ mod tests {
             "2+2=4",
             "2+3\n4+5",
         ] {
-            assert_eq!(super::solve_selection(input), input);
+            assert_eq!(solve_selection(input), input);
         }
     }
 
@@ -424,6 +539,16 @@ mod tests {
             ("x+5=2", "x+5=2 -> x=-3"),
             ("3 + 4 = and 5 - 3 =", "3 + 4 = 7 and 5 - 3 = 2"),
             ("2/4=", "2/4=1/2=0.5"),
+            ("1. 2+2=\n2. 3+3=", "1. 2+2=4\n2. 3+3=6"),
+            ("2+2=\n\n3 people coming", "2+2=4\n\n3 people coming"),
+            ("2+2=\r\n \r\n5", "2+2=4\r\n \r\n5"),
+            ("2+2=\n3 apples", "2+2=4\n3 apples"),
+            ("- 2+2=\n- 3 apples", "- 2+2=4\n- 3 apples"),
+            ("2+2=\n5+3=", "2+2=4\n5+3=8"),
+            ("2+2=\n-5+3=", "2+2=4\n-5+3=-2"),
+            ("2+2=\n3+4=", "2+2=4\n3+4=7"),
+            ("2+2=\n5 and 3+4=", "2+2=\n5 and 3+4=7"),
+            ("2+2=\r\n  5 and 3*4=", "2+2=\r\n  5 and 3 * 4=12"),
             ("0.000001*1=", "0.000001 * 1=1/1000000=0.00000"),
             ("1) 2+2=\na) 4-3=", "1) 2+2=4\na) 4-3=1"),
             ("1/128=", "1/128=0.00781"),
@@ -442,6 +567,18 @@ mod tests {
             "1=1",
             "2=",
             "2+2=5",
+            "2+2= five",
+            "2+2= $5",
+            "2+2= a hundred",
+            "2+2=\n5",
+            "2+2=\n5+1",
+            "2+2=\n5+3",
+            "2+2=\n-5",
+            "2+2=\n- 5",
+            "2+2=\n+5",
+            "2+2=\n−5",
+            "2+2=\n-.5",
+            "2+2=\n-1/2",
             "4/0=",
             "x*x=4",
             "1+2==",

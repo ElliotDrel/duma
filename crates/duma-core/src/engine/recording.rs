@@ -44,7 +44,8 @@ impl Chunks {
 
 pub(super) struct Capture {
     tx: Sender<Update>,
-    stop_waiting: Sender<Option<bool>>,
+    stop_waiting: Option<Sender<Option<bool>>>,
+    finished: tokio::sync::oneshot::Receiver<()>,
     worker: Option<thread::JoinHandle<Result<Option<PathBuf>>>>,
 }
 
@@ -66,21 +67,28 @@ impl Capture {
         chunks: &mut Chunks,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let (on_exit, finished) = tokio::sync::oneshot::channel();
         let worker = thread::Builder::new()
             .name("duma-audio".into())
             .spawn(move || {
+                // Dropping this sender wakes the engine on success, error or panic.
+                let _on_exit = on_exit;
                 let Some(Update::Samples(first)) = rx.iter().next() else {
                     return Ok(None);
                 };
                 let permitted = match permission.recv()? {
                     Some(decision) => decision,
-                    // A quick stop can race the first focus check. Give it a
-                    // bounded grace period only when capture is already closing.
+                    // AX and UIA can each take several 500 ms calls. Only bound
+                    // the wait after stop, when a hung editor would block cleanup.
                     None => permission
-                        .recv_timeout(std::time::Duration::from_millis(150))
+                        .recv_timeout(std::time::Duration::from_secs(5))
                         .ok()
                         .flatten()
-                        .ok_or_else(|| anyhow::anyhow!("Could not verify that recording was permitted before capture ended."))?,
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Could not verify that recording was permitted before capture ended."
+                            )
+                        })?,
                 };
                 if !permitted {
                     return Ok(None);
@@ -122,7 +130,8 @@ impl Capture {
         chunks.local = Some(tx.clone());
         Ok(Self {
             tx,
-            stop_waiting,
+            stop_waiting: Some(stop_waiting),
+            finished,
             worker: Some(worker),
         })
     }
@@ -131,18 +140,23 @@ impl Capture {
         let _ = self.tx.send(Update::Transcript(text.to_owned()));
     }
 
-    pub(super) fn finish(mut self) -> Result<Option<PathBuf>> {
-        self.close()
+    pub(super) async fn finish(mut self) -> Result<Option<PathBuf>> {
+        self.stop();
+        let _ = (&mut self.finished).await;
+        self.join()
     }
 
-    fn close(&mut self) -> Result<Option<PathBuf>> {
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop_waiting.take() {
+            let _ = stop.send(None);
+            let _ = self.tx.send(Update::Finish);
+        }
+    }
+
+    fn join(&mut self) -> Result<Option<PathBuf>> {
         let Some(worker) = self.worker.take() else {
             return Ok(None);
         };
-        // Permission already sent wins. If focus is still unknown, fail
-        // closed instead of making cancellation wait on the editor.
-        let _ = self.stop_waiting.send(None);
-        let _ = self.tx.send(Update::Finish);
         worker
             .join()
             .map_err(|_| anyhow::anyhow!("Audio writer stopped"))?
@@ -153,7 +167,8 @@ impl Drop for Capture {
     fn drop(&mut self) {
         // An earlier job can still be awaiting its transcript at sign-out.
         // Drain queued samples before its owner can return and repair the WAV.
-        let _ = self.close();
+        self.stop();
+        let _ = self.join();
     }
 }
 
@@ -278,6 +293,8 @@ fn reconcile(paths: &Paths, id: Uuid) -> Result<()> {
             .and_then(|ts| ts.get(..10))
             .ok_or_else(|| anyhow::anyhow!("Invalid event time"))?;
         crate::log::append(&paths.logs().join(format!("duma-{date}.jsonl")), &line)?.sync_data()?;
+        // The interrupted outcome now guards both paste shortcuts after a crash.
+        let _ = fs::remove_file(super::job::pending_result(paths, id));
         if let Err(error) = duration {
             fs::remove_file(checkpoint)?;
             return Err(error);
@@ -386,8 +403,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn transcript_survives_a_torn_log_and_text_only_device() {
+    #[tokio::test]
+    async fn transcript_survives_a_torn_log_and_text_only_device() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -402,7 +419,7 @@ mod tests {
         let queued = at.elapsed();
         capture.transcript("synthetic\ntext");
         drop(chunks);
-        let path = capture.finish().unwrap().unwrap();
+        let path = capture.finish().await.unwrap().unwrap();
         eprintln!(
             "60 s synthetic: queued in {queued:?}, saved in {:?}, {} bytes",
             at.elapsed(),
@@ -467,8 +484,8 @@ mod tests {
         assert!(reader.into_samples::<i16>().all(|s| s.unwrap() == 123));
     }
 
-    #[test]
-    fn closing_while_focus_is_stalled_never_writes_private_samples() {
+    #[tokio::test]
+    async fn closing_while_focus_is_stalled_never_writes_private_samples() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -488,24 +505,18 @@ mod tests {
         )
         .unwrap();
         chunks.send(vec![1; 1200]);
-        let (done, result) = mpsc::channel();
-        let worker = thread::spawn(move || done.send(capture.finish()).unwrap());
-        assert!(
-            result
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .unwrap_err()
-                .to_string()
-                .contains("recording was permitted")
-        );
-        worker.join().unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(8), capture.finish())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("recording was permitted"));
         assert!(allow.send(Some(true)).is_err());
         assert!(!marker(&paths, id).exists());
         assert!(!paths.audio().join(format!("{id}.wav")).exists());
     }
 
-    #[test]
-    fn marker_creation_failure_does_not_orphan_audio() {
+    #[tokio::test]
+    async fn marker_creation_failure_does_not_orphan_audio() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -515,12 +526,12 @@ mod tests {
         fs::create_dir_all(marker(&paths, id)).unwrap();
         let (capture, chunks) = start(&paths, id);
         chunks.send(vec![1; 1200]);
-        assert!(capture.finish().is_err());
+        assert!(capture.finish().await.is_err());
         assert!(!paths.audio().join(format!("{id}.wav")).exists());
     }
 
-    #[test]
-    fn existing_files_are_never_truncated() {
+    #[tokio::test]
+    async fn existing_files_are_never_truncated() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -532,7 +543,7 @@ mod tests {
         let (capture, chunks) = start(&paths, id);
         chunks.send(vec![1; 1200]);
         drop(chunks);
-        assert!(capture.finish().is_err());
+        assert!(capture.finish().await.is_err());
         recover(&paths).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"earlier recording");
         assert!(low_space(Some(0)) && low_space(Some(1024)));

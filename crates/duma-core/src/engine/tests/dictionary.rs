@@ -126,6 +126,79 @@ fn spelling_alias_and_math_can_be_undone_without_touching_each_other() {
 }
 
 #[test]
+fn a_model_cannot_change_intent_or_supply_an_answer_around_a_shortcut() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_spell_check = true;
+    rig.engine.set_settings(settings).unwrap();
+    save(&rig, "writer@example.org", Some("myemail"));
+    for (input, response, expected) in [
+        (
+            "do not send to myemail",
+            "send to myemail",
+            "do not send to writer@example.org",
+        ),
+        (
+            "do not send to myemail total 2+2=",
+            "send to myemail total 2+2=9",
+            "do not send to writer@example.org total 2+2=4",
+        ),
+    ] {
+        rig.fake.world().selection = input.into();
+        rig.fake.world().answer = response.into();
+        rig.press(Action::SpellCheck);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+    let rows = history_of(&rig);
+    assert_eq!(rows[0].stages, ["Dictionary", "Math"]);
+    assert_eq!(rows[1].stages, ["Dictionary"]);
+    let runs = rig.runs();
+    assert!(
+        runs.iter()
+            .all(|row| row["evidence"]["guard_rejected"].is_string())
+    );
+    assert_eq!(rig.fake.world().requests.len(), 2);
+}
+
+#[test]
+fn four_named_steps_retain_every_choice_and_the_final_answer_offsets() {
+    let rig = Rig::new();
+    let mut settings = rig.engine.settings().unwrap();
+    settings.math_dictation = true;
+    rig.engine.set_settings(settings).unwrap();
+    save(&rig, "writer42@example.org", Some("myemail"));
+    rig.fake.world().before = "Intro".into();
+    rig.fake.world().live.text = "hello myemail total 2+2=".into();
+    rig.fake.world().answer = "Hello myemail total 2+2=".into();
+    let final_text = " Hello writer42@example.org total 2+2=4";
+    rig.assert_pasted(&rig.dictate(), final_text);
+    let rows = history_of(&rig);
+    let item = &rows[0];
+    assert_eq!(
+        item.stages,
+        ["AI polish", "Dictionary", "Cursor spacing", "Math"]
+    );
+    for mask in 0..16 {
+        let space = if mask & 4 == 0 { "" } else { " " };
+        let hello = if mask & 1 == 0 { "hello" } else { "Hello" };
+        let email = if mask & 2 == 0 {
+            "myemail"
+        } else {
+            "writer42@example.org"
+        };
+        let answer = if mask & 8 == 0 { "" } else { "4" };
+        let expected = format!("{space}{hello} {email} total 2+2={answer}");
+        assert_eq!(item.variant(mask), Some(expected.as_str()), "mask {mask}");
+    }
+    let end = final_text.encode_utf16().count();
+    let runs = rig.runs();
+    let evidence = &runs[0]["evidence"];
+    assert_eq!(evidence["math_ranges"], json!([[end - 1, end]]));
+    assert_eq!(evidence["math_undo"], json!([[[end - 1, end, ""]]]));
+    assert_eq!(rig.fake.world().requests.len(), 1);
+}
+
+#[test]
 fn timeout_expands_explicit_shortcut_without_a_second_request() {
     let rig = Rig::new();
     save(&rig, "writer@example.org", Some("myemail"));
