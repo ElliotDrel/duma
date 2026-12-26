@@ -410,6 +410,10 @@ impl<P: Ports> Job<P> {
                 .await
         };
         let mut last = shared.lock().await;
+        // A cancellation may have reached the log queue during the request.
+        if matches!(remote, Ok(Some(_))) {
+            self.snapshot.log.flush().recv()?;
+        }
         let candidate = if raw { &last.dictation } else { &last.result }
             .as_ref()
             .map(|(id, _)| *id);
@@ -794,7 +798,10 @@ impl<P: Ports> Job<P> {
             backend::SIGN_IN
         );
         let paths = self.snapshot.paths.clone();
+        // A retry can follow Done before the worker has persisted the source row.
+        let flushed = self.snapshot.log.flush();
         let (item, samples) = tokio::task::spawn_blocking(move || {
+            flushed.recv()?;
             if mode == super::RetryMode::Polish {
                 // A failed transcription can carry partial text. Never treat it as final.
                 let item = history::find(&paths, id)?

@@ -695,6 +695,10 @@ impl Engine {
 impl State {
     fn load_profile(&mut self) {
         self.log = self.log.scoped(self.paths.logs());
+        let (settings, warning) = Settings::profile(&self.device, &self.paths);
+        self.settings = settings;
+        self.settings_warning =
+            warning.map(|error| format!("Writing paused. Review and save your settings. {error}"));
         if self.owner.is_some() {
             let _ = self.log.flush().recv();
             if recording::recover(&self.paths).is_err() {
@@ -704,28 +708,13 @@ impl State {
                 ));
             }
         }
-        match Settings::profile(&self.device, &self.paths) {
-            Ok(settings) => {
-                self.settings = settings;
-                self.settings_warning = None;
-            }
-            Err(error) => {
-                self.settings = Settings::default();
-                self.settings_warning = Some(format!("Using temporary defaults. {error}"));
-            }
-        }
     }
 
     async fn switch_profile(&mut self, ports: &impl Ports, queue: &mut Queue) {
         self.epoch = uuid::Uuid::now_v7();
         self.owner = self.session.account().owner;
         self.paths = self.device.scoped(self.owner);
-        self.settings = Settings::default();
-        self.log = self.log.scoped(self.paths.logs());
-        match self.paths.ensure() {
-            Ok(()) => self.load_profile(),
-            Err(error) => self.settings_warning = Some(error.to_string()),
-        }
+        self.load_profile();
         queue.reset().await;
         self.shortcut_mode = ShortcutMode::Global;
         self.bind(ports, Mode::Idle);
@@ -791,6 +780,10 @@ impl State {
                 let _ = reply.send(self.settings.clone());
             }
             Event::Retry(id, retry_mode, reply) => {
+                if let Some(warning) = &self.settings_warning {
+                    let _ = reply.send(Err(anyhow::anyhow!(warning.clone())));
+                    return;
+                }
                 let job = Job::new(Instant::now(), self, ports.clone());
                 tokio::spawn(async move {
                     let _ = reply.send(job.retry(id, retry_mode).await);
@@ -1170,6 +1163,10 @@ impl State {
         else {
             return;
         };
+        if let Some(warning) = &self.settings_warning {
+            (self.ui)(UiEvent::message(Level::Error, warning.clone()));
+            return;
+        }
         queue.launch(self, ports, mode, (action, at, recording));
     }
 

@@ -31,7 +31,7 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
-Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## History and recovery
 
@@ -41,7 +41,7 @@ Use **Show more** to expand a long entry. Click the clock for timing details whe
 
 Click a result to copy it. In **Side by side**, click either version to copy that version. The copy button copies the displayed version, including any preview. In Side by side it copies the result on the right. Failed entries can show captured input without copy controls.
 
-With **Keep the audio of every dictation** enabled, Duma saves original recordings indefinitely on this computer, including failed and cancelled attempts. Turning it off stops future saves. Dictations started in excluded apps or known secure fields are not recorded to disk. Recordings never sync. Live transcription and **Retry from audio** send audio to the transcription service. At 24 kHz mono, an hour takes about 173 MB. Watch free disk space.
+With **Keep the audio of every dictation** enabled, Duma saves original recordings indefinitely on this computer, including failed and cancelled attempts when the microphone captured audio. An attempt that captured no samples has no recording. Turning it off stops future saves. Dictations started in excluded apps or known secure fields are not recorded to disk. Recordings never sync. Live transcription and **Retry from audio** send audio to the transcription service. At 24 kHz mono, an hour takes about 173 MB. Watch free disk space.
 
 After a crash, open **History** and filter by **Interrupted** to find partial recordings. **Cancelled** shows attempts you stopped. Play a recording, copy available text or explicitly retry. Recovery does not send audio or paste. Playback and audio retry require the original computer.
 

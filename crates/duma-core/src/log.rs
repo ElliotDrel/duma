@@ -3,7 +3,7 @@
 //! Writes run on a background thread. Every line carries `ts`, `event`, `schema`, `channel`, `app_version`, `pid`.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 
@@ -33,6 +33,33 @@ pub fn now_rfc3339() -> String {
         .unwrap_or_default()
 }
 
+// Duma has one process per channel, but separate log workers can overlap
+// during restart. Serialize the whole record, including any short writes.
+static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn append(path: &std::path::Path, line: &Value) -> std::io::Result<std::fs::File> {
+    let mut record = format!("{line}\n");
+    let _guard = APPEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len() > 0 {
+        // Never concatenate a new event with a record torn by a prior crash.
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            record.insert(0, '\n');
+        }
+    }
+    file.write_all(record.as_bytes())?;
+    Ok(file)
+}
+
 impl EventLog {
     pub fn open(dir: PathBuf, channel: Channel) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<WriteRequest>();
@@ -50,11 +77,12 @@ impl EventLog {
                                 .and_then(|t| t.get(..10))
                                 .unwrap_or("unknown");
                             let path = dir.join(format!("duma-{date}.jsonl"));
-                            let written = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&path)
-                                .and_then(|mut file| writeln!(file, "{line}"));
+                            let written = append(&path, &line).and_then(|file| {
+                                if pending.is_some() {
+                                    file.sync_data()?;
+                                }
+                                Ok(())
+                            });
                             if let Err(error) = written {
                                 // Not log::error!: the logger writes through this thread.
                                 eprintln!("writing {}: {error}", path.display());
@@ -139,6 +167,33 @@ impl log::Log for EventLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_event_after_a_torn_record_survives_marker_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().to_owned(), Channel::Dev).unwrap();
+        log.flush().recv().unwrap();
+        let line = EventLog::line("run_completed", json!({"run_id":"synthetic"}));
+        let date = &line["ts"].as_str().unwrap()[..10];
+        let path = dir.path().join(format!("duma-{date}.jsonl"));
+        std::fs::write(&path, b"{\"partial\":").unwrap();
+        let marker = dir.path().join("checkpoint");
+        std::fs::write(&marker, b"pending").unwrap();
+        log.tx
+            .send(WriteRequest::Line(
+                dir.path().to_owned(),
+                line.clone(),
+                Some(marker.clone()),
+            ))
+            .unwrap();
+        log.flush().recv().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text.lines().last().unwrap()).unwrap(),
+            line
+        );
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn writes_one_line_per_event() {
