@@ -66,7 +66,7 @@ Start with the local `logs/duma-YYYY-MM-DD.jsonl` file near the reported time. M
 
 ## Paying for users' AI
 
-Elliot funds current usage up to the provider limits he reports. See [shared AI costs](vision.md#shared-ai-costs) for the product decision. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
+Elliot reports a shared provider hard limit and accepts that one user could exhaust the allowance. Keep that limit in place. Verify enforcement in the release review before expanding access. This audit did not check live provider settings. See [shared AI costs](vision.md#shared-ai-costs) for the product decision. The OpenAI key lives only in Supabase secrets, and only signed-in users can call the functions. Google OAuth testing limits sign-in to listed testers. Duma has no separate invite list or per-user cap.
 
 ## Speed
 

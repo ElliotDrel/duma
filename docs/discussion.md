@@ -1,6 +1,6 @@
 # Product discussions
 
-D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D29 on December 25, 2026. D30 through D34 remain open. D6 and D25 need a separate privacy discussion. Public release timing under D8 is still open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
+D1 through D3 were decided on December 23, 2026. Elliot confirmed the direction for D4 through D34 on December 25, 2026. The original 34 topics have direction. Five [Phase 1 follow-ups](#phase-1-follow-ups) remain for the Mac batch. D6 and D25 need a separate privacy discussion. Public release timing under D8 is still open. Elliot agreed the gaps deserve action. Recommendations, including proposed deferrals and protections, remain open unless recorded in [the vision](vision.md). The implementation work lives in the linked issues. [Audit evidence](audit-2026-12-21.md) is a dated baseline.
 
 The December 21 audit introduced new gap IDs G1–G21. The December 10 audit used the same numbers for different findings. Include the audit date when citing a gap. D1–D34 identify discussions. For existing behaviors the question is what must survive a change.
 
@@ -114,7 +114,7 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D27 · Persistent voice typing**
 
-**Later backlog.** Stabilize existing hands-free behavior first. See [hands-free sessions](vision.md#hands-free-sessions). [Backlog #74](https://github.com/ElliotDrel/duma/issues/74)
+**Later backlog.** First verify Globe restoration after crashes ([#14](https://github.com/ElliotDrel/duma/issues/14)), headset changes and mute restoration ([#41](https://github.com/ElliotDrel/duma/issues/41)), shortcut conflicts ([#48](https://github.com/ElliotDrel/duma/issues/48)) and optional cue behavior ([#12](https://github.com/ElliotDrel/duma/issues/12)). See [hands-free sessions](vision.md#hands-free-sessions). [Backlog #74](https://github.com/ElliotDrel/duma/issues/74)
 
 **D28 · Independent concurrent actions**
 
@@ -128,32 +128,40 @@ The December 21 audit introduced new gap IDs G1–G21. The December 10 audit use
 
 **D30 · Raw and polished versions**
 
-Preserve raw and polished choices through copy, replay and restart. [#63](https://github.com/ElliotDrel/duma/issues/63) [#47](https://github.com/ElliotDrel/duma/issues/47)
+**Decided.** See [reversible writing history](vision.md#reversible-writing-history). [Build #7](https://github.com/ElliotDrel/duma/issues/7)
 
 **D31 · Feedback and readable diffs**
 
-Preserve readable diffs and feedback, including unsaved notes and overlapping results. [#35](https://github.com/ElliotDrel/duma/issues/35) [#50](https://github.com/ElliotDrel/duma/issues/50)
+**Decided.** See [feedback and corrections](vision.md#feedback-and-corrections). [Build #35](https://github.com/ElliotDrel/duma/issues/35)
 
 **D32 · Deterministic Math Mode**
 
-Preserve deterministic math last, independent switches and standalone spelling neutrality. Verify reversal restores the original equation under D11. [#63](https://github.com/ElliotDrel/duma/issues/63)
+**Decided.** See [math answers](vision.md#math-answers). [Build #77](https://github.com/ElliotDrel/duma/issues/77)
 
-**D33 · Cross-platform architecture**
+**D33 · Windows verification**
 
-Which native checks should be required before a cross-platform release under D24? [#52](https://github.com/ElliotDrel/duma/issues/52) [#53](https://github.com/ElliotDrel/duma/issues/53)
+**Deferred requirement.** Keep Mac independent until the daily experience is ready to share. See [platforms](vision.md#platforms) and F1. [Build #78](https://github.com/ElliotDrel/duma/issues/78)
 
-**D34 · Agent workflow, release process and PR follow-up**
+**D34 · Agent workflow and releases**
 
-How should independent work, visually distinct dev builds, shared checks and releases coexist? Prefer mechanical checks over repeated instructions. [#52](https://github.com/ElliotDrel/duma/issues/52) [#53](https://github.com/ElliotDrel/duma/issues/53) [PR #56](https://github.com/ElliotDrel/duma/pull/56) [PR #57](https://github.com/ElliotDrel/duma/pull/57)
+**Decided.** Use isolated worktrees, one focused PR per build, independent review and automated checks. Address review findings and verify the final change before autonomously merging approved ordinary work. Require one explicit Elliot approval tied to the exact release commit for tagging, production deployment and publication. A version bump alone is insufficient. [Build #52](https://github.com/ElliotDrel/duma/issues/52) · [Release safeguards #53](https://github.com/ElliotDrel/duma/issues/53)
 
-## Execution priorities
+## Phase 1 follow-ups
 
-Finish discussion and collect approvals before the coordinated execution batch. Prioritize core reliability, use independent reviews and verify each change. Save nonblocking findings for the next discussion batch. Repeat until verified. Keep D25 observation work separate and D27 out of the first batch.
+These are proposals for Elliot. None starts execution or authorizes a rollout.
 
-1. Protect meaning and fix short-input fallback. Establish reproducible failure cases before changing behavior.
-2. Prove delivery and measure every wait. Benchmark the entire user action after each change.
-3. Settle account ownership, recovery and persistence before expanding synchronization.
-4. Use reviewed corrections to evaluate vocabulary and model changes.
-5. Prove installation, upgrades and agent workflows without disrupting daily use.
+- **F1 · Mac readiness.** Demonstrate one packaged build from fresh setup and upgrade through dictation, hands-free, spell check, math, feedback and recovery in T3, TextEdit and a browser. Include 20 overlapping actions. Require zero crashes, dropped actions, duplicate or wrong-target insertions and no lost settings or recordings. Report actual insertion latency, p95 and confirmation coverage. Make Windows mandatory only when Elliot sees the evidence and says he would share the Mac build. [#78](https://github.com/ElliotDrel/duma/issues/78)
+- **F2 · First batch.** Prioritize the existing writing flow in the proposed sequence below. Keep new product surfaces out of this batch. Do not require a new model or a Windows tester to prove the Mac experience.
+- **F3 · Formatting.** Preserve rich text where possible. When formatting loss is known and unavoidable, offer an explicit plain-text replacement. D9 always requires an unchanged original target, even when older notes suggest otherwise. Test links, bold, lists and moved focus. [#45](https://github.com/ElliotDrel/duma/issues/45)
+- **F4 · Sync boundary.** Keep screenshots, attachments and additional raw field context local pending permission. Test with synthetic accounts that approved text and preferences sync without excluded content. Preserve unassigned records separately until an ownership preview and explicit approval. [#38](https://github.com/ElliotDrel/duma/issues/38) [#62](https://github.com/ElliotDrel/duma/issues/62)
+- **F5 · Release documentation.** Review the additional release reference in [PR #57](https://github.com/ElliotDrel/duma/pull/57) separately from the approved vision and guide references in [PR #56](https://github.com/ElliotDrel/duma/pull/56). Confirm the documented command opens a PR without triggering an unapproved release.
+
+## Proposed Mac execution batch
+
+1. Integrate these docs before #56 relies on them. Separate Windows results from required Mac checks and test packaging. Establish disposable replay, end-to-end timing and reviewed quality baselines. Prove bad insertion fails replay and a Windows-only failure does not block a private Mac build. [#52](https://github.com/ElliotDrel/duma/issues/52) [#65](https://github.com/ElliotDrel/duma/issues/65) [#39](https://github.com/ElliotDrel/duma/issues/39) [#11](https://github.com/ElliotDrel/duma/issues/11)
+2. Run independent teams for meaning and speed, selection and delivery, and account isolation and crash recovery. Include existing hands-free behavior. Measure matched cases and preserve mandatory polish. [#60](https://github.com/ElliotDrel/duma/issues/60) [#61](https://github.com/ElliotDrel/duma/issues/61) [#55](https://github.com/ElliotDrel/duma/issues/55) [#37](https://github.com/ElliotDrel/duma/issues/37) [#71](https://github.com/ElliotDrel/duma/issues/71) [#62](https://github.com/ElliotDrel/duma/issues/62) [#75](https://github.com/ElliotDrel/duma/issues/75)
+3. Establish version identity before retry and feedback. Require target safety before concurrent replacements and ownership checks before non-audio sync. Verify setup, shortcut recovery, math and History together. [#63](https://github.com/ElliotDrel/duma/issues/63) [#49](https://github.com/ElliotDrel/duma/issues/49) [#50](https://github.com/ElliotDrel/duma/issues/50) [#76](https://github.com/ElliotDrel/duma/issues/76) [#64](https://github.com/ElliotDrel/duma/issues/64) [#67](https://github.com/ElliotDrel/duma/issues/67)
+4. Independently review each change and the integrated Mac build. Serialize approved native tests against disposable data. Rehearse updates and failure recovery without touching production. Report the F1 evidence. [#40](https://github.com/ElliotDrel/duma/issues/40) [#70](https://github.com/ElliotDrel/duma/issues/70)
+5. Save nonblocking discoveries for the next discussion. Repeat discussion, execution and independent verification until resolved. Keep D25 observation separate. Defer new personalization, directed editing, model routing, persistent voice sessions and mobile until after the core batch.
 
 The README split and retirement of the December 10 review were approved. Agent instruction changes still require a separate diff. The discussion list records questions, not authorization for releases, monitoring, data deletion or model training.

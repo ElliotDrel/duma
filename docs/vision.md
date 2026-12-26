@@ -49,7 +49,7 @@ Perfect Duma for Elliot's daily Mac use first. Make the same open-source app eas
 
 ## Shared AI costs
 
-Elliot is willing to fund current users up to his existing provider limits. Defer per-user quotas, dashboards, billing infrastructure and commercialization. Remove waste when measurable savings preserve speed and quality. If capacity runs out, explain the failure and keep the input recoverable.
+Elliot is willing to fund current users up to his existing provider limits. Defer per-user quotas, dashboards, billing infrastructure and commercialization. Remove waste when measurable savings preserve speed and quality. If capacity runs out, explain the failure and preserve any available transcript, selection or saved recording. If transcription never produced text and recording was disabled, say that recovery is unavailable.
 
 ## Insertion rules
 
@@ -88,6 +88,8 @@ Keep one writing record from input through each transformation. Distinguish what
 
 **Paste last** uses the chosen version of the latest eligible completed result. Prioritize manual recovery immediately after a failed insertion where permitted. **Paste last raw dictation** skips later spelling checks. Cancelled runs are ineligible. Retries are linked alternatives until chosen. Preserve these rules across restarts and synced devices.
 
+Copying a version uses it once. Only **Use this version** changes the preference for that result. Keep both versions comparable even when raw is preferred. Browsing, playback and retries never silently change the choice.
+
 ## Writing checks
 
 Require component tests and isolated end-to-end replay before merging changes to the writing experience. Prove replay catches a deliberately wrong insertion. Use synthetic inputs and controlled responses in CI. Verify native changes in real editors, evaluate quality changes on reviewed cases and rehearse installation and upgrade before release.
@@ -101,6 +103,12 @@ On first install, guide the writer through sign-in, necessary permissions and th
 Save a rating immediately against the exact result and version, even when actions overlap. After a thumbs-down, offer an optional dictated correction or explanation. Start recording only on request. Keep the pill visible on hover and show the matching diff on click.
 
 Link permitted evidence to the result. Review both successes and failures for the evaluation set. A downvote flags a case for review. A later edit alone cannot establish a mistake. Neither triggers automatic training.
+
+Let the writer restore or correct one changed phrase in the diff by typing or dictating. Preserve other changes and any feedback draft. Link the exact occurrence, source version and preferred wording for review. Leave the external document untouched.
+
+## Math answers
+
+Only the local solver generates answers. Protect typed equations through spell check. AI may convert speech to notation, but reject invented answers and changes to numbers or operators. Preserve supplied answers, even `2+2=5`, and leave ambiguous math alone. Keep voice and spelling switches independent. Solve last. Only standalone selection math may infer a missing equals sign for a whole calculation. It stays local and leaves spelling alone.
 
 ## Retry and recovery
 
@@ -150,7 +158,9 @@ Duma should automatically select an approved hosted model by task, complexity an
 
 ## Platforms
 
-Build and prove the experience on Mac first. Maintain Windows using the same writing engine. Share writing preferences, transformations, evaluation and recovery rules across platforms. Keep native input, permissions and insertion behavior where they belong.
+Make the existing Mac features work together well enough for Elliot to share Duma. Until then, keep Windows checks advisory. A Windows-only failure must not block Mac development, merging verified Mac work or private Mac test builds. Keep the writing engine shared. Share writing preferences, transformations, evaluation and recovery rules across platforms. Keep native input, permissions and insertion behavior where they belong.
+
+After the [Mac readiness decision](discussion.md#phase-1-follow-ups), require both platforms in shared checks and verify packaged builds in real applications on each supported OS. A Windows failure then blocks Windows distribution and combined public releases. Independent Mac testing can continue.
 
 The goal is Duma everywhere the writer writes, including on a phone. Keep the writing logic independent of desktop APIs. A mobile build comes later. Original recordings stay on the device that captured them.
 
