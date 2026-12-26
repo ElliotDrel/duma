@@ -61,14 +61,14 @@ async fn reveal_folder(
     app: AppHandle,
     engine: State<'_, Engine>,
     epoch: uuid::Uuid,
-    logs: bool,
+    folder: String,
 ) -> CommandResult<()> {
     let status = engine.scoped(epoch).status().map_err(err)?;
     app.opener()
-        .reveal_item_in_dir(if logs {
-            status.logs_dir
-        } else {
-            status.data_dir
+        .reveal_item_in_dir(match folder.as_str() {
+            "logs" => status.logs_dir,
+            "data" => status.data_dir,
+            _ => return Err("Unknown folder".into()),
         })
         .map_err(err)
 }

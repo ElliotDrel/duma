@@ -1098,6 +1098,52 @@ impl State {
         }
     }
 
+    fn dispatch(
+        &mut self,
+        event: Event,
+        ports: &impl Ports,
+        queue: &mut Queue,
+        activity: Option<&Arc<RwLock<()>>>,
+        quiet_since: &mut Instant,
+        idle_since: Option<Instant>,
+    ) {
+        let mode = queue.mode();
+        let current = queue.control.as_ref().map(|(at, tx)| (*at, *tx.borrow()));
+        if queue.cancel_check(&event) {
+            self.log
+                .event("shortcut_pressed", json!({"action":Action::Cancel}));
+            return;
+        }
+        if self.control_recording(queue.control.as_ref(), &event) {
+            return;
+        }
+        // A spell check may start while the microphone is live. Nothing else may.
+        let spelling = matches!(event, Event::Press(Action::SpellCheck, _));
+        if (!spelling && current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_))))
+            || (mode == Mode::Active && matches!(event, Event::ReserveRestart(..)))
+        {
+            self.command(event, ports, mode);
+            return;
+        }
+        // Only this loop can reserve a restart, so the check covers the entire job.
+        // Settings writes already hold a read guard from before they were queued.
+        let Some(activity) = activity.filter(|lock| lock.try_read().is_ok()) else {
+            self.command(event, ports, Mode::Idle);
+            return;
+        };
+        if let Event::ReserveRestart(quiet, reply) = event {
+            let reservation = self.reserve_when_idle(activity, *quiet_since, quiet);
+            let _ = reply.send(reservation);
+            return;
+        }
+        let Some((action, at, recording)) =
+            self.shortcut(event, ports, mode, quiet_since, idle_since)
+        else {
+            return;
+        };
+        queue.launch(self, ports, mode, (action, at, recording));
+    }
+
     async fn run(
         mut self,
         mut rx: UnboundedReceiver<Event>,
@@ -1190,39 +1236,15 @@ impl State {
                 quiet_since = Instant::now();
                 continue;
             }
-            if queue.cancel_check(&event) {
-                self.log
-                    .event("shortcut_pressed", json!({"action":Action::Cancel}));
-                continue;
-            }
-            if self.control_recording(queue.control.as_ref(), &event) {
-                continue;
-            }
-            // A spell check may start while the microphone is live. Nothing else may.
-            let spelling = matches!(event, Event::Press(Action::SpellCheck, _));
-            if (!spelling && current.is_some_and(|(_, r)| !matches!(r, Recording::Stopped(_))))
-                || (mode == Mode::Active && matches!(event, Event::ReserveRestart(..)))
-            {
-                self.command(event, &ports, mode);
-                continue;
-            }
-            // Only this loop can reserve a restart, so the check covers the entire job.
-            // Settings writes already hold a read guard from before they were queued.
-            if startup == Startup::Smoke || activity.try_read().is_err() {
-                self.command(event, &ports, Mode::Idle);
-                continue;
-            }
-            if let Event::ReserveRestart(quiet, reply) = event {
-                let reservation = self.reserve_when_idle(&activity, quiet_since, quiet);
-                let _ = reply.send(reservation);
-                continue;
-            }
-            let Some((action, at, recording)) =
-                self.shortcut(event, &ports, mode, &mut quiet_since, idle_since)
-            else {
-                continue;
-            };
-            queue.launch(&mut self, &ports, mode, (action, at, recording));
+            let activity = (startup == Startup::Normal).then_some(&activity);
+            self.dispatch(
+                event,
+                &ports,
+                &mut queue,
+                activity,
+                &mut quiet_since,
+                idle_since,
+            );
         }
     }
 }

@@ -72,6 +72,18 @@ struct World {
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<World>>);
 impl Fake {
+    async fn wait_for_refresh(&self) {
+        let wait = self.world().refresh_wait.take();
+        if let Some((started, resume)) = wait {
+            assert_eq!(
+                self.world().bindings,
+                Settings::default().hotkeys.bindings(Mode::Idle)
+            );
+            started.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+
     fn world(&self) -> std::sync::MutexGuard<'_, World> {
         self.0.lock().unwrap()
     }
@@ -103,15 +115,7 @@ impl Backend for Fake {
             self.wait_for_model().await?;
         }
         if path == "/auth/v1/token?grant_type=refresh_token" {
-            let wait = self.world().refresh_wait.take();
-            if let Some((started, resume)) = wait {
-                assert_eq!(
-                    self.world().bindings,
-                    Settings::default().hotkeys.bindings(Mode::Idle)
-                );
-                started.send(()).unwrap();
-                resume.await.unwrap();
-            }
+            self.wait_for_refresh().await;
         }
         let mut w = self.world();
         if path.starts_with("/auth/v1/token?") {
@@ -2704,7 +2708,7 @@ async fn sign_out_aborts_pending_delivery_and_old_commands_even_when_same_owner_
     assert!(blocked.send(Error::Offline).is_err());
     assert!(a.protected_paths().is_err());
     assert!(a.set_settings(Settings::default()).is_err());
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
     assert!(rig.client().protected_paths().is_ok());
 }
 
@@ -2765,7 +2769,7 @@ async fn sign_out_stops_capture_and_preserves_the_original_recording() {
             .count(),
         0
     );
-    assert!(rig.fake.world().pastes.is_empty());
+    assert_eq!(rig.fake.world().pastes.len(), 0);
 }
 
 #[tokio::test]

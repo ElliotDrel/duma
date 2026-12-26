@@ -106,9 +106,9 @@ export function App() {
     writes.current = pending;
   }
 
-  async function revealFolder(logs: boolean) {
+  async function revealFolder(folder: "logs" | "data") {
     try {
-      await api.revealFolder(logs);
+      await api.revealFolder(folder);
       setFolderError("");
     } catch (error) {
       setFolderError(`Couldn’t show folder. ${error}`);
@@ -262,8 +262,8 @@ export function App() {
         </section>
       </fieldset>
       <footer className="row">
-        <button onClick={() => void revealFolder(true)}>Show logs folder</button>
-        <button onClick={() => void revealFolder(false)}>Show data folder</button>
+        <button onClick={() => void revealFolder("logs")}>Show logs folder</button>
+        <button onClick={() => void revealFolder("data")}>Show data folder</button>
         <small>Duma v{status.version}</small>
       </footer>
       {folderError && <small className="error" role="alert">{folderError}</small>}
