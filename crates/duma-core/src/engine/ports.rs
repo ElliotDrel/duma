@@ -23,6 +23,13 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn running(&self) -> bool;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
+    fn same_field(
+        &self,
+        prior: Option<&duma_platform::FieldHandle>,
+        current: Option<&duma_platform::FieldHandle>,
+    ) -> Option<bool> {
+        prior?.same_field(current?).ok()
+    }
     fn read(&self, focus: &mut Focus);
     fn copy_selection(
         &self,

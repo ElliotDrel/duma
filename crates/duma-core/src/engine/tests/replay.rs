@@ -295,7 +295,7 @@ fn overlapping_dictations_paste_once_each_in_speech_order() {
 fn mixed_checks(rig: &Rig) {
     let older = hold_action(rig, Action::SpellCheck, "helo world");
     rig.press(Action::SpellCheck);
-    rig.until(|e| secondary(e) == Some("Spell check already running"));
+    rig.until(|e| secondary(e) == Some("Spell check already requested"));
     let later = hold_action(rig, Action::SpellCheck, "helo there");
     later.reply("Hello there.");
     let shown = rig.until(secondary_result);
@@ -549,5 +549,75 @@ fn a_press_during_delivery_survives_the_transition_to_idle() {
     completed(&rig);
     assert_eq!(rig.fake.world().pastes.len(), 2);
     assert_eq!(rig.fake.world().model_started, 1);
+    assert_eq!(rig.runs().len(), 2);
+}
+
+fn compare_next_selection(rig: &Rig) -> mpsc::Sender<Option<bool>> {
+    let (entered, waiting) = mpsc::channel();
+    let (resume, answer) = mpsc::channel();
+    rig.fake.world().held_identity = Some((entered, answer));
+    rig.press(Action::SpellCheck);
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    resume
+}
+
+#[test]
+fn ambiguous_field_has_an_actionable_warning_in_either_completion_order() {
+    for original_first in [true, false] {
+        let rig = editor();
+        let first = hold_action(&rig, Action::SpellCheck, "helo world");
+        let identity = compare_next_selection(&rig);
+        if original_first {
+            first.reply("Hello world.");
+            let delivery = rig.until(secondary_result);
+            assert!(matches!(
+                delivery.last(),
+                Some(UiEvent::Secondary {
+                    run_id: Some(_),
+                    ..
+                })
+            ));
+            // A stalled native comparison cannot hold up unrelated selection claims.
+            rig.fake.world().selection = "2+2=".into();
+            rig.press(Action::SolveMath);
+            rig.until(|e| secondary(e) == Some("Math pasted"));
+            identity.send(None).unwrap();
+        } else {
+            identity.send(None).unwrap();
+            let seen = rig.until(secondary_result);
+            assert!(matches!(seen.last(), Some(UiEvent::Secondary {
+                level: Level::Warning, label, run_id: None, ..
+            }) if label.contains("Reselect")));
+            first.reply("Hello world.");
+            completed(&rig);
+        }
+        let warning = rig.ui.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert!(
+            matches!(&warning,UiEvent::Message {level:Level::Warning,text}
+            if text.contains("Reselect") && text.contains("try again")),
+            "{warning:?}"
+        );
+        assert_eq!(rig.fake.world().model_started, 1);
+        assert_eq!(rig.runs().len(), 1 + usize::from(original_first));
+    }
+}
+
+#[test]
+fn identical_text_at_the_same_offset_in_another_verified_field_is_a_new_check() {
+    let rig = editor();
+    let first = hold_action(&rig, Action::SpellCheck, "helo world");
+    let identity = compare_next_selection(&rig);
+    identity.send(Some(false)).unwrap();
+    rig.until(|e| secondary(e) == Some("Spelling pasted"));
+    first.reply("Hello world.");
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Message {
+            level: Level::Error,
+            ..
+        }
+    ));
+    assert_eq!(rig.fake.world().model_started, 2);
+    assert_eq!(rig.fake.world().pastes.len(), 1);
     assert_eq!(rig.runs().len(), 2);
 }

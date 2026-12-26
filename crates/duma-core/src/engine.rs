@@ -289,14 +289,24 @@ impl UiEvent {
         }
     }
 
-    fn needs_attention(&self) -> bool {
-        matches!(
-            self,
+    // The foreground result may clear a secondary notice before it can be
+    // read. Keep actionable warnings intact when the queue returns to idle.
+    fn remember_warning(&self, missed: &mut Option<String>) {
+        match self {
             Self::Message {
-                level: Level::Warning | Level::Error,
+                level: Level::Warning,
+                text,
+            } => *missed = Some(text.clone()),
+            Self::Message {
+                level: Level::Error,
                 ..
+            } if missed.is_none() => {
+                *missed = Some(
+                    "An earlier action had a problem. Check History for saved results.".into(),
+                );
             }
-        )
+            _ => {}
+        }
     }
 
     fn secondary(self, name: &str) -> Self {
@@ -1131,7 +1141,7 @@ impl State {
             } else {
                 result
             };
-            if !repeat && !matches!(&result, Some(Ok(job::Ready::Duplicate(_)))) {
+            if !repeat && !matches!(&result, Some(Ok(job::Ready::Conflict(_)))) {
                 last.started = Some(last.started.map_or(id, |previous| previous.max(id)));
             }
             job.finish(action, result, &mut last)
@@ -1207,7 +1217,7 @@ impl State {
         let mut queue = Queue::new();
         let mut disconnected = false;
         // An overlapped job's failure is held until the queue drains.
-        let mut missed = false;
+        let mut missed = None;
         let period = Duration::from_secs(1);
         let mut check_keys = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         check_keys.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1219,7 +1229,7 @@ impl State {
                     self.session = Session::new(None);
                 }
                 self.switch_profile(&ports, &mut queue).await;
-                missed = false;
+                missed = None;
                 continue;
             }
             let mode = queue.mode();
@@ -1238,13 +1248,9 @@ impl State {
                         if std::mem::take(&mut disconnected) {
                             done = UiEvent::message(Level::Error, "Keyboard shortcuts disconnected. Recording stopped.");
                         }
-                        // Its original action might have completed while a
-                        // duplicate was still checking the captured selection.
-                        (self.ui)(if matches!(done, UiEvent::Secondary { .. }) {
-                            UiEvent::Idle
-                        } else { done });
+                        (self.ui)(done);
                     } else {
-                        missed |= done.needs_attention();
+                        done.remember_warning(&mut missed);
                         queue.show_result(&self.ui, action, done);
                     }
                     continue;
@@ -1254,9 +1260,10 @@ impl State {
                     disconnected |= self.check_listener(&mut ports, mode, queue.recording());
                     continue;
                 }
-                () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed && mode == Mode::Idle => {
-                    missed = false;
-                    (self.ui)(UiEvent::message(Level::Warning, "An earlier action had a problem. Check History for saved results."));
+                () = tokio::time::sleep_until((quiet_since + Duration::from_secs(4)).into()), if missed.is_some() && mode == Mode::Idle => {
+                    if let Some(text) = missed.take() {
+                        (self.ui)(UiEvent::message(Level::Warning, text));
+                    }
                     continue;
                 }
                 () = tokio::time::sleep_until(deadline.unwrap_or(quiet_since).into()), if deadline.is_some() => {
@@ -1272,7 +1279,7 @@ impl State {
             {
                 self.change_account(&ports, &mut rx, &mut queue, credentials, reply)
                     .await;
-                missed = false;
+                missed = None;
                 quiet_since = Instant::now();
                 continue;
             }

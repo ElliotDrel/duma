@@ -71,6 +71,7 @@ struct World {
     change: TargetChange,
     /// Holds Copy on its own thread until the test releases it.
     held_copy: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    held_identity: Option<(mpsc::Sender<()>, mpsc::Receiver<Option<bool>>)>,
     app: String,
     secure: bool,
     switch_to: Option<String>,
@@ -308,6 +309,18 @@ impl Ports for Fake {
             duma_platform::ClipboardAfter::Restore,
             steps,
         )
+    }
+    fn same_field(
+        &self,
+        _prior: Option<&duma_platform::FieldHandle>,
+        _current: Option<&duma_platform::FieldHandle>,
+    ) -> Option<bool> {
+        let held = self.world().held_identity.take();
+        if let Some((entered, answer)) = held {
+            entered.send(()).unwrap();
+            return answer.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        Some(true)
     }
     fn focus(&self) -> Focus {
         let w = self.world();
@@ -1745,7 +1758,10 @@ fn escape_targets_the_primary_action_and_repeated_spell_check_does_not_double_pa
     rig.press(Action::Dictate);
     rig.until(|e| matches!(e, UiEvent::Listening));
     rig.press(Action::SpellCheck);
-    assert_eq!(secondary(&rig.next()), Some("Spell check already running"));
+    assert_eq!(
+        secondary(&rig.next()),
+        Some("Spell check already requested")
+    );
     rig.press(Action::Cancel);
     let seen = rig.until(secondary_result);
     assert_eq!(secondary(seen.last().unwrap()), Some("Dictation cancelled"));

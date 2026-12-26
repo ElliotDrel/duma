@@ -29,7 +29,7 @@ Start another dictation as soon as you release. Dictations paste in order. You c
 
 If cleanup appears to change your meaning, Duma uses the transcript with basic capitalization or discards the spelling changes. It checks for changes such as a missing “not,” a different amount or a new commitment. These checks can miss changes or reject a useful edit. Review important messages before sending.
 
-You can check a different selection or solve math while another check runs. Repeating the same shortcut on the same selection shows an already-running notice. Moving to the next selection leaves the first one untouched. Find its prepared result in History and copy it from there.
+You can check a different selection or solve math while another check runs. Repeating the same shortcut on the same selection shows an already-requested notice. If Duma cannot verify whether two selections are in the same field, it skips the second request. Reselect the text and try again after the first action finishes. Moving to the next selection leaves the first one untouched. Find its prepared result in History and copy it from there.
 
 **Esc** cancels one action at a time, starting with live speech, then the newest pending dictation or paste, then the newest selection action. The smaller pill reports overlapping results. Rate them in History. If Duma says too many actions are pending, wait for one to finish and try again. That last shortcut did not start a recording or request.
 

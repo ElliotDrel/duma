@@ -67,7 +67,7 @@ type Live = JoinSet<Result<(u128, transcribe::Transcript), backend::Error>>;
 pub(super) enum Ready {
     Paste(String),
     Unchanged,
-    Duplicate(Uuid),
+    Conflict(selection::Conflict),
 }
 
 #[derive(Default)]
@@ -183,7 +183,7 @@ impl<P: Ports> Job<P> {
                     delivery,
                 })
             }
-            Some(Ok(Ready::Duplicate(id))) => return self.duplicate(action, id),
+            Some(Ok(Ready::Conflict(conflict))) => return self.conflict(action, &conflict),
             Some(Ok(Ready::Unchanged)) => Ok(Outcome::Unchanged),
             Some(Err(e)) => Err(e),
             None => Ok(Outcome::Cancelled),
@@ -233,18 +233,29 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn duplicate(&self, action: Action, id: Uuid) -> UiEvent {
-        self.snapshot.log.event(
-            "selection_duplicate",
-            json!({
-                "run_id":self.id, "duplicate_of":id, "action":action
-            }),
-        );
-        UiEvent::Secondary {
-            working: true,
-            label: format!("{} already running", action.label()),
-            level: Level::Info,
-            run_id: None,
+    fn conflict(&self, action: Action, conflict: &selection::Conflict) -> UiEvent {
+        match conflict {
+            selection::Conflict::Duplicate(id) => {
+                self.snapshot.log.event(
+                    "selection_duplicate",
+                    json!({
+                        "run_id":self.id, "duplicate_of":id, "action":action
+                    }),
+                );
+                UiEvent::message(Level::Info, format!("{} already requested", action.label()))
+            }
+            selection::Conflict::Unverified(id) => {
+                self.snapshot.log.event(
+                    "selection_unverified",
+                    json!({
+                        "run_id":self.id, "compared_with":id, "action":action
+                    }),
+                );
+                UiEvent::message(
+                    Level::Warning,
+                    "Could not verify the field. Reselect the text and try again.",
+                )
+            }
         }
     }
 
@@ -439,13 +450,13 @@ impl<P: Ports> Job<P> {
                 .as_deref()
                 .ok()
                 .filter(|source| !source.trim().is_empty() && source.chars().count() <= 20_000)
-                .map(|source| claims.reserve(id, action, &selection.focus, source));
+                .map(|source| claims.reserve(&desktop, id, action, &selection.focus, source));
             (claim, selection, steps)
         })
         .await?;
         self.claim = match claim.transpose() {
             Ok(claim) => claim,
-            Err(id) => return Ok(Ready::Duplicate(id)),
+            Err(conflict) => return Ok(Ready::Conflict(conflict)),
         };
         if !steps.is_empty() {
             self.evidence.insert("copy_timings".into(), json!(steps));

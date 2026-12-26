@@ -21,45 +21,55 @@ pub(super) struct Claim {
     source: String,
 }
 
+pub(super) enum Conflict {
+    Duplicate(Uuid),
+    Unverified(Uuid),
+}
+
 impl Claims {
-    /// Runs on the blocking capture worker. Native identity comparisons never
-    /// hold the clipboard lock or keep the engine from starting the microphone.
+    /// Compare native identities off the engine thread and outside the lock.
+    /// Recheck new entries before publishing a claim after a slow comparison.
     pub(super) fn reserve(
         &self,
+        desktop: &impl Ports,
         id: Uuid,
         action: super::Action,
         focus: &Focus,
         source: &str,
-    ) -> Result<Arc<Claim>, Uuid> {
-        let mut live = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        live.retain(|entry| entry.strong_count() > 0);
-        for prior in live.iter().filter_map(Weak::upgrade) {
-            if prior.action == action
-                && prior.pid == focus.app.pid
-                && prior.range == focus.state.selection
-                && prior.source == source
-                && match (&prior.field, &focus.field) {
-                    (Some(a), Some(b)) => a.same_field(b).unwrap_or(true),
-                    // No way to distinguish identical opaque selections.
-                    _ => true,
-                }
-            {
-                return Err(prior.id);
+    ) -> Result<Arc<Claim>, Conflict> {
+        let mut distinct = Vec::new();
+        loop {
+            let mut live = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            live.retain(|entry| entry.strong_count() > 0);
+            let candidate = live.iter().filter_map(Weak::upgrade).find(|prior| {
+                prior.action == action
+                    && prior.pid == focus.app.pid
+                    && prior.range == focus.state.selection
+                    && prior.source == source
+                    && !distinct.contains(&prior.id)
+            });
+            let Some(prior) = candidate else {
+                let claim = Arc::new(Claim {
+                    id,
+                    action,
+                    pid: focus.app.pid,
+                    field: focus.field.clone(),
+                    range: focus.state.selection,
+                    source: source.to_owned(),
+                });
+                live.push(Arc::downgrade(&claim));
+                return Ok(claim);
+            };
+            drop(live);
+            match desktop.same_field(prior.field.as_ref(), focus.field.as_ref()) {
+                Some(false) => distinct.push(prior.id),
+                Some(true) => return Err(Conflict::Duplicate(prior.id)),
+                None => return Err(Conflict::Unverified(prior.id)),
             }
         }
-        let claim = Arc::new(Claim {
-            id,
-            action,
-            pid: focus.app.pid,
-            field: focus.field.clone(),
-            range: focus.state.selection,
-            source: source.to_owned(),
-        });
-        live.push(Arc::downgrade(&claim));
-        Ok(claim)
     }
 }
 
