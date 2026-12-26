@@ -10,7 +10,9 @@ Duma streams microphone audio to OpenAI for live transcription using a client se
 
 ## Install
 
-The test build is for invited testers on Apple silicon Macs. It uses production services and shortcuts. Already have Duma? See [updates](#release) before replacing the copy you use. You need GitHub access for the download and a Google account to sign in. No developer tools or AI key are needed.
+The test build is for invited testers on Apple silicon Macs. It uses production services and shortcuts. You need GitHub access for the download and a Google account to sign in. No developer tools or AI key are needed.
+
+**Already have Duma?** Stop here. Keep your installed copy and ask whoever sent you the build for upgrade instructions. See [how automatic updates work](#release).
 
 1. Open the [Mac builds](https://github.com/ElliotDrel/duma/actions/workflows/ci.yml?query=branch%3Amain) while signed in to GitHub. Choose the successful run with the build ID you were given. GitHub calls this ID a commit.
 2. Under **Artifacts**, choose `Duma-mac-<commit>`. Downloads expire after seven days. If the build is missing or expired, ask for a fresh link to the approved build.
@@ -27,8 +29,9 @@ Open Duma from Spotlight, the Dock or Applications on Mac, or from the system tr
 ### Try your first edit
 
 1. Open a blank TextEdit document. Hold the dictation shortcut shown in Duma, say “The meeting starts at two” and release. Check that the words appear once at the cursor.
-2. On another line, type “See you tomorow.” Select only that line. Press the spell-check shortcut (**??U** on a fresh Mac install). Check that it now reads “See you tomorrow.” If Duma asks about formatting, choose **Cancel** to keep the original, or **Replace as plain text** if the selection needs no styling.
-3. Open **History** and find both results. If the editor already corrected the typo, Duma may report no change.
+2. On a new line, type “See you tomorow.” If TextEdit fixes the typo first, paste the misspelled sentence from this guide.
+3. Select just that sentence and press your Spell Check shortcut (**⌘⌥U** by default). If Duma asks about formatting, choose **Replace as plain text** for this example.
+4. Check that the line reads “See you tomorrow.” Open **History** in Duma and find both results.
 
 ### If you get stuck
 
