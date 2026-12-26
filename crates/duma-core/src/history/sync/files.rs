@@ -1,6 +1,6 @@
 //! Only submitted feedback can reference files. Never enumerate the feedback tree.
 use super::{Feedback, Paths, Result, Row, Uuid, Value, ensure, fs, json};
-use crate::history::{attachment_dir, attachment_files, named_attachment};
+use crate::history::{attachment_dir, attachment_files, desktop_index, named_attachment};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
     borrow::Cow,
@@ -29,6 +29,7 @@ fn upload<'a>(name: &str, bytes: &'a [u8]) -> Option<Cow<'a, [u8]>> {
             [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
         );
     if reserved
+        || desktop_index(name.as_ref())
         || name.len() > 255
         || name.contains(char::is_control)
         || name.contains(['<', '>', '"', '|', '?', '*'])
@@ -103,7 +104,8 @@ pub(super) fn pack(paths: &Paths, row: &mut Row) -> Result<()> {
     let mut files = json!({});
     for file in feedback.attachments {
         let path = named_attachment(paths, row.id, &file)?;
-        if path.metadata()?.len() > u64::try_from(MAX - used)? {
+        // Bound each read, then charge the shared budget for the screened copy.
+        if path.metadata()?.len() > u64::try_from(MAX)? {
             continue;
         }
         let bytes = fs::read(path)?;
@@ -262,6 +264,54 @@ mod tests {
         assert!(permitted("Screen Shot.png", &image));
         shot.extend_from_slice(b"extra");
         assert!(upload("Screen Shot.png", &shot).is_none());
+    }
+
+    #[test]
+    fn upload_budget_counts_only_the_screened_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().into(),
+        };
+        let run = Uuid::now_v7();
+        let text = Uuid::now_v7();
+        let screenshot = Uuid::now_v7();
+        let mut shot = vec![];
+        let mut encoder = png::Encoder::new(&mut shot, 1, 1);
+        encoder
+            .add_text_chunk("title".into(), "private".into())
+            .unwrap();
+        let mut encoder = encoder.write_header().unwrap();
+        encoder.write_image_data(&[1]).unwrap();
+        encoder.finish().unwrap();
+        let clean = upload("shot.png", &shot).unwrap();
+        assert!(clean.len() < shot.len());
+        let filler = vec![b'a'; MAX - clean.len()];
+        for (id, name, contents) in [(text, "note.txt", &filler), (screenshot, "shot.png", &shot)] {
+            let folder = attachment_dir(&paths, run, id);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(name), contents).unwrap();
+        }
+        let mut row = Row {
+            id: run,
+            kind: "feedback".into(),
+            revision: Uuid::now_v7(),
+            seq: 0,
+            data: json!({"feedback":{"note":"","helpful":true,"attachments":[
+                {"name":"note.txt","id":text},{"name":"shot.png","id":screenshot}
+            ]}}),
+        };
+        pack(&paths, &mut row).unwrap();
+        assert_eq!(
+            row.data["files"][screenshot.to_string()],
+            STANDARD.encode(clean)
+        );
+        assert_eq!(
+            row.data["feedback"]["attachments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
