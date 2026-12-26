@@ -82,7 +82,11 @@ pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
 }
 
 pub(super) fn backup(paths: &Paths, id: Uuid, feedback: &Feedback) -> Result<()> {
-    open(paths)?.execute(
+    backup_in(&open(paths)?, id, feedback)
+}
+
+fn backup_in(db: &Connection, id: Uuid, feedback: &Feedback) -> Result<()> {
+    db.execute(
         "INSERT OR REPLACE INTO drafts(id,data) VALUES(?1,?2)",
         params![id.to_string(), serde_json::to_string(feedback)?],
     )?;
@@ -94,12 +98,16 @@ pub(super) fn submit(
     id: Uuid,
     feedback: &Feedback,
     version: Option<usize>,
+    draft: Option<&Feedback>,
     purpose: super::Submission,
 ) -> Result<()> {
     let data = json!({"feedback":feedback,"version":version});
     let mut db = open(paths)?;
     let tx = db.transaction()?;
     stage(&tx, "feedback", id, Uuid::now_v7(), &data)?;
+    if let Some(draft) = draft {
+        backup_in(&tx, id, draft)?;
+    }
     if matches!(purpose, super::Submission::Note) {
         tx.execute(
             "UPDATE drafts SET submitted=1 WHERE id=?1",

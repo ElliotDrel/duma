@@ -150,9 +150,21 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
             },
         ],
     };
-    history::backup_feedback(&writer, id, &note)?;
+    // The thumb can change before the first timer backup.
+    history::backup_feedback(
+        &writer,
+        id,
+        &Feedback {
+            helpful: true,
+            note: "prior backup".into(),
+            attachments: vec![],
+        },
+    )?;
     history::submit_feedback(&writer, id, &note, history::Submission::Rating)?;
-    assert!(history::require_run(&writer, id)?.draft.is_some());
+    assert_eq!(
+        history::require_run(&writer, id)?.draft.as_ref(),
+        Some(&note)
+    );
     let start = Instant::now();
     exchange(&writer, a, &login(a), &service).await?;
     exchange(&reader, a, &login(a), &service).await?;
@@ -358,6 +370,38 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             assert!(history::local_model_failure(&reopened, latest)?.is_none());
             assert!(history::latest(&reopened, latest)?.is_none());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
+    let owner = Uuid::now_v7();
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let writer = profile(&a, owner);
+    let reader = profile(&b, owner);
+    let service = Service::default();
+    let id = Uuid::now_v7();
+    let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+      "run":{"action":"dictate","outcome":{"status":"completed","output_text":"Hello Kay 1+1=2","delivery":{"paste_outcome":"Confirmed"}}},
+      "evidence":{"transcript":{"text":"helo K 1+1="},"raw_math":"helo K 1+1=2",
+          "dictionary_raw":"helo Kay 1+1=","dictionary_math":"helo Kay 1+1=2","clean_math":"Hello K 1+1=2",
+          "steps":[["Polish","Hello K 1+1="],["Dictionary","Hello Kay 1+1="],["Math","Hello Kay 1+1=2"]]}});
+    crate::log::append(&writer.logs().join("duma-2026-01-01.jsonl"), &data)?;
+    let local = history::require_run(&writer, id)?;
+    assert_eq!(local.variants.len(), 8);
+    assert!(local.variants.iter().all(Option::is_some));
+    for mask in [2, 5, 6] {
+        history::set_version(&writer, id, Version::Edits(mask))?;
+        exchange(&writer, owner, &login(owner), &service).await?;
+        exchange(&reader, owner, &login(owner), &service).await?;
+        let synced = history::require_run(&reader, id)?;
+        assert_eq!(synced.variants, local.variants);
+        assert_eq!(
+            history::preferred(&reader, &synced)?.1,
+            local.variant(mask).unwrap()
+        );
     }
     Ok(())
 }

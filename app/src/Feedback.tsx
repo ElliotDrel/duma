@@ -63,6 +63,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
 
   function save(purpose: "draft" | "rating" | "submit" = "draft") {
     const next = draft.current;
+    const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
     if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
     queued.current = next;
     setStatus("Saving…");
@@ -72,7 +73,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     const finish = (ok: boolean) => {
       if (ok) {
         if (purpose === "submit") local.current = null;
-        if (purpose === "draft") local.current = next;
+        if (backedUp) local.current = next;
         saved.current = next;
         orphans.delete(id);
       }
@@ -82,7 +83,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       if (draft.current !== next) return;
       if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
       if (!ok && purpose === "submit") saved.current = null;
-      setStatus(ok ? (purpose === "draft" ? "Draft saved locally" : "Saved") : "Save failed");
+      setStatus(ok ? (backedUp ? "Draft saved locally" : "Saved") : "Save failed");
     };
     const active = request.then(() => finish(true), () => finish(false));
     writes.current = active;

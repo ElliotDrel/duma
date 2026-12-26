@@ -517,6 +517,8 @@ pub fn submit_feedback(
         id,
         submitted,
         item.selected.or_else(|| item.variants.len().checked_sub(1)),
+        (matches!(purpose, Submission::Rating) && (submitted != feedback || item.draft.is_some()))
+            .then_some(feedback),
         purpose,
     )
     .map_err(io::Error::other)

@@ -82,6 +82,9 @@ fn project(row: &Value) -> Option<(Uuid, &'static str, Value)> {
             "selection",
             "prepared_text",
             "raw_math",
+            "dictionary_raw",
+            "dictionary_math",
+            "clean_math",
             "selection_source",
         ] {
             if evidence[key].is_string() || evidence[key].is_boolean() {
