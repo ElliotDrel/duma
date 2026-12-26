@@ -287,6 +287,15 @@ fn deliver(
     report.clipboard_formats_backed_up = backup.format_count();
 
     let ours = measure(steps, "clipboard_write_ms", || {
+        #[cfg(target_os = "macos")]
+        {
+            let rtf = source.and(target.formatting.result.as_deref());
+            if rtf.is_some() {
+                report.method = "attributed_rtf";
+            }
+            native::set_clipboard_payload(text, &backup, rtf)
+        }
+        #[cfg(not(target_os = "macos"))]
         native::set_clipboard_text(text, &backup)
     })?;
     report.clipboard_write_ms = steps["clipboard_write_ms"];

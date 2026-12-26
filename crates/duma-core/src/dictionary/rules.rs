@@ -35,7 +35,21 @@ impl<'a> Rules<'a> {
         if self.entries.is_empty() {
             return (text.to_owned(), vec![]);
         }
-        let tokens: Vec<_> = TOKEN.captures_iter(text).filter_map(|m| m.get(1)).collect();
+        // A protected span can include spaces, as in a link label or quoted path.
+        let mut literals = crate::text::LITERAL.find_iter(text).peekable();
+        let tokens: Vec<_> = TOKEN
+            .captures_iter(text)
+            .filter_map(|m| m.get(1))
+            .filter(|word| {
+                while literals
+                    .next_if(|literal| literal.end() <= word.start())
+                    .is_some()
+                {}
+                literals
+                    .peek()
+                    .is_none_or(|literal| literal.start() >= word.end())
+            })
+            .collect();
         let mut result = String::new();
         let mut fired = vec![];
         let mut end = 0;

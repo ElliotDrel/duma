@@ -157,7 +157,7 @@ pub(super) fn submit(
     // Leave room for Base64, JSON escaping and the request envelope.
     ensure!(
         data.to_string().len() <= 1024 * 1024,
-        "Feedback is too long. Shorten the note or keep it local."
+        "Feedback exceeds 1 MiB. Shorten the note, remove attachments or keep it local."
     );
     let mut db = open(paths)?;
     let tx = db.transaction()?;
@@ -348,7 +348,7 @@ fn valid_run(row: &Row) -> bool {
     let known = match outcome["status"].as_str() {
         Some("completed" | "retried") => outcome["output_text"]
             .as_str()
-            .is_some_and(|s| !s.trim().is_empty()),
+            .is_some_and(|s| !s.trim().is_empty() && !crate::engine::has_placeholders(s)),
         Some("failed" | "interrupted" | "cancelled") => true,
         _ => outcome == "unchanged",
     };
@@ -361,10 +361,7 @@ fn valid_run(row: &Row) -> bool {
             data["run"]["action"].as_str(),
             Some("dictate" | "spell_check" | "solve_math")
         )
-        && evidence["target"]["secure"] != true
-        && evidence["target_at_paste"]["secure"] != true
-        && evidence["field"]["is_secure"] != true
-        && evidence["excluded"] != true
+        && !super::private_source(evidence)
         && (data["run"]["action"] == "dictate" || data["run"]["outcome"]["status"] != "cancelled")
 }
 

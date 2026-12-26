@@ -32,4 +32,3 @@ from candidate c left join public.writing_state pref
 $$;
 revoke all on function public.latest_writing(text,boolean,uuid) from public,anon;
 grant execute on function public.latest_writing(text,boolean,uuid) to authenticated;
-

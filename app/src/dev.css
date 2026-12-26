@@ -1,0 +1,10 @@
+:root[data-channel=dev], [data-channel=dev] .feedback-compact {
+  color-scheme: dark;
+  --bg: #2b174b;
+  --panel: #402469;
+  --ink: #fff;
+  --muted: #ddcef4;
+  --line: #76539b;
+  --accent: #ffa467;
+  --accent-ink: #271236;
+}

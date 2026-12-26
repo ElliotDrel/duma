@@ -14,8 +14,8 @@ const LIMIT: usize = 100;
 
 pub(crate) mod sync;
 mod versions;
+pub(crate) use versions::preferred;
 pub use versions::{Version, set_version};
-pub(crate) use versions::{alternate_math, preferred};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
@@ -120,17 +120,26 @@ pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result
 enum PasteSource {
     Synced,
     Local,
+    Private,
     ServerAfterTimeout,
+}
+
+// A retry has no live field. Inherit the source's History sync policy.
+fn private_source(evidence: &Value) -> bool {
+    evidence["target"]["secure"] == true
+        || evidence["target_at_paste"]["secure"] == true
+        || evidence["field"]["is_secure"] == true
+        || evidence["excluded"] == true
 }
 
 fn paste_source(outcome: &str, stage: &Value, evidence: &Value) -> PasteSource {
     // A model request may finish after a client timeout. Never resurrect
     // failed delivery (including secure fields) or an unselected retry.
-    if outcome == "failed"
+    if private_source(evidence) {
+        PasteSource::Private
+    } else if outcome == "failed"
         && evidence["source_run_id"].is_null()
         && matches!(stage.as_str(), Some("polish" | "spell_check"))
-        && evidence["target"]["secure"] != true
-        && evidence["target_at_paste"]["secure"] != true
     {
         PasteSource::ServerAfterTimeout
     } else {
@@ -156,6 +165,7 @@ pub struct HistoryItem {
     pub stages: Vec<String>,
     pub variants: Vec<Option<String>>,
     pub selected: Option<usize>,
+    pub polish: Option<&'static str>,
     pub text: String,
     pub outcome: String,
     pub duration_ms: u64,
@@ -167,6 +177,12 @@ pub struct HistoryItem {
     pub failure: Option<String>,
     pub feedback: Option<Feedback>,
     pub draft: Option<Feedback>,
+}
+
+impl HistoryItem {
+    pub(crate) fn excluded_from_sync(&self) -> bool {
+        self.paste_source == PasteSource::Private
+    }
 }
 
 // Several pipeline stages overlap. Only compare timestamps within the same stage.
@@ -248,6 +264,22 @@ fn linked_run(evidence: &Value, key: &str) -> Option<Uuid> {
 
 fn prior_feedback(paths: &Paths, id: Uuid) -> Option<Feedback> {
     serde_json::from_slice(&fs::read(feedback_path(paths, id)).ok()?).ok()
+}
+
+// Keep old entries with no evidence unlabeled.
+fn polish_label(row: &Value) -> Option<&'static str> {
+    let evidence = &row["evidence"];
+    if row["timings"]["polish_timeout"].is_number() || evidence["polish_error"] == "Timeout" {
+        Some("timeout")
+    } else if evidence["guard_rejected"].is_string() {
+        Some("rejected")
+    } else if evidence["polish_error"].is_string() {
+        Some("failed")
+    } else if evidence["model"].is_string() {
+        Some("completed")
+    } else {
+        None
+    }
 }
 
 // Both the command and its button use the same input policy. A failed
@@ -376,6 +408,9 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         original: original.map(str::to_owned),
         math_ranges: serde_json::from_value(evidence["math_ranges"].clone()).unwrap_or_default(),
         raw: false,
+        polish: (action == "dictate" && !text.is_empty())
+            .then(|| polish_label(&row))
+            .flatten(),
         text: text.to_owned(),
         outcome: outcome.to_owned(),
         timings: timings(&row),
@@ -510,6 +545,7 @@ fn read(
             i
         }) && wanted.is_none_or(|id| id == item.id)
             && !history.iter().any(|local| local.id == item.id)
+            && !crate::engine::unresolved(paths, item.id)
             && include(&item)
         {
             item.select(&choices);

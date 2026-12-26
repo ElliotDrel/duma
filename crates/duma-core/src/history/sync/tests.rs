@@ -289,6 +289,7 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
     let owner = Uuid::now_v7();
     let first = profile(&a, owner);
     let second = profile(&b, owner);
+    let profile = crate::dictionary::ProfileDictionary::open(&second.root);
     for (device, term) in [(&first, "Alpha"), (&second, "Bravo")] {
         Dictionary::change(
             &device.root,
@@ -309,6 +310,8 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
         );
         assert_eq!(Dictionary::sync_changes(&device.root)?.len(), 2);
     }
+    let before_removal = profile.snapshot();
+    assert_eq!(before_removal.apply("localkey").0, "localkey");
     let (id, _, _) = Dictionary::sync_changes(&first.root)?
         .into_iter()
         .find(|r| r.2["term"] == "Alpha")
@@ -320,10 +323,39 @@ async fn dictionary_conflicts_pause_both_rules_and_removals_converge() -> Result
     )?;
     exchange(&first, owner, &login(owner), &service).await?;
     exchange(&second, owner, &login(owner), &service).await?;
+    assert_eq!(profile.snapshot().apply("localkey").0, "Bravo");
+    assert_eq!(before_removal.apply("localkey").0, "localkey");
     for device in [&first, &second] {
         assert_eq!(Dictionary::load(&device.root)?.apply("localkey").0, "Bravo");
         assert!(pending(device)?.1.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn sync_cannot_promote_a_run_with_unresolved_local_markers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let p = profile(&dir, owner);
+    let id = Uuid::now_v7();
+    let data = json!({"event":"run_completed","run_id":id,"started_at":"2026-12-25T00:00:00Z",
+        "run":{"action":"dictate","outcome":{"status":"completed","output_text":"cloud"}},
+        "evidence":{"transcript":{"text":"spoken"}}});
+    let row = super::Row {
+        kind: "run".into(),
+        id,
+        revision: id,
+        data,
+        seq: 1,
+    };
+    let marker = p.root.join(format!("{id}.pending"));
+    fs::write(&marker, [])?;
+    receive(&p, &[], &[row], true)?;
+    let reopened = profile(&dir, owner);
+    assert!(history::find(&reopened, id)?.is_none());
+    assert!(history::latest(&reopened, crate::backend::Latest::Result)?.is_none());
+    fs::remove_file(marker)?;
+    assert_eq!(history::require_run(&reopened, id)?.text, "cloud");
     Ok(())
 }
 
@@ -391,7 +423,7 @@ async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
     let local = history::require_run(&writer, id)?;
     assert_eq!(local.variants.len(), 16);
     assert!(local.variants.iter().all(Option::is_some));
-    for mask in [2, 5, 6, 9, 10, 15] {
+    for mask in 0..local.variants.len() {
         history::set_version(&writer, id, Version::Edits(mask))?;
         exchange(&writer, owner, &login(owner), &service).await?;
         exchange(&reader, owner, &login(owner), &service).await?;
