@@ -658,6 +658,7 @@ pub fn run() -> tauri::Result<()> {
             open_attachment,
             feedback_pending,
             overlay::feedback_editor,
+            overlay::formatting_choice,
             missing_spell_inputs,
             recording_audio,
             retry_recording,

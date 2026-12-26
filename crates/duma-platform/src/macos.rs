@@ -1,6 +1,9 @@
 //! macOS: Accessibility (AX) for field text and selection, `CGEvent` for shortcuts, `NSPasteboard` for the clipboard.
 //! Requires the Accessibility permission (System Settings → Privacy & Security → Accessibility).
 
+#[path = "rich.rs"]
+pub(crate) mod rich;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Sender};
@@ -794,11 +797,26 @@ pub(crate) fn clipboard_text() -> Option<String> {
 
 /// Writes Duma's temporary text, marked transient so clipboard managers skip it.
 pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Result<u64> {
+    set_clipboard_payload(text, backup, None)
+}
+
+pub(crate) fn set_clipboard_payload(
+    text: &str,
+    backup: &ClipboardSnapshot,
+    rtf: Option<&[u8]>,
+) -> Result<u64> {
     autoreleasepool(|_| {
         let board = pasteboard();
         let item = NSPasteboardItem::new();
         // SAFETY: AppKit supplies a nonnull static NSString for the string pasteboard type.
         let kind = unsafe { NSPasteboardTypeString };
+        // Rich editors may take the first type they understand.
+        let rich_type = NSString::from_str("public.rtf");
+        if let Some(bytes) = rtf
+            && !item.setData_forType(&NSData::with_bytes(bytes), &rich_type)
+        {
+            bail!("clipboard styles could not be prepared");
+        }
         if !item.setString_forType(&NSString::from_str(text), kind) {
             bail!("clipboard text could not be prepared");
         }
@@ -842,6 +860,14 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
             || clipboard_sequence() != ours
         {
             bail!("Clipboard changed during write.");
+        }
+        if let Some(expected) = rtf
+            && board
+                .dataForType(&rich_type)
+                .is_none_or(|data| data.to_vec() != expected)
+        {
+            backup.restore_if_current(ours)?;
+            bail!("The clipboard did not retain the formatting.");
         }
         Ok(ours)
     })

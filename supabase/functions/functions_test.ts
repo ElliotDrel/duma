@@ -601,3 +601,40 @@ Deno.test("math instructions leave the calculation to the desktop", () => {
     );
   }
 });
+
+Deno.test("selection literals stay outside provider input and never persist as markers", async () => {
+  const ref = "[Assistant quote](t3-citation://v1/a)";
+  const text = "teh " + ref;
+  const body = {
+    ...run,
+    mode: "spellcheck",
+    text,
+    literal_ranges: [[4, text.length]],
+  };
+  const answer = (output_text: string) => () =>
+    Response.json({ status: "completed", output_text });
+  const { data, calls } = await invoke(polish, {
+    body,
+    ai: answer("the __DUMA_KEEP_0__"),
+  });
+  assert.equal(calls[1].body.run.source_text, text);
+  assert.doesNotMatch(calls[2].body.input, /t3-citation/);
+  assert.match(calls[2].body.input, /__DUMA_KEEP_0__/);
+  const preserve =
+    /Keep every supplied __DUMA_KEEP_n__ token exactly as written, once and in its original order/;
+  assert.match(calls[2].body.instructions, preserve);
+  const literal = "__DUMA_KEEP_0__ 2+2=";
+  assert.doesNotMatch(prompt("spellcheck", literal, {}).instructions, preserve);
+  const math = prompt("spellcheck", literal, { math_mode: true }, true);
+  assert.match(math.instructions, preserve);
+  assert.match(math.instructions, /Never solve/);
+  assert.equal(data.text, "the " + ref);
+  assert.equal(calls[3].body.run.result, data.text);
+  for (
+    const bad of ["none", "__DUMA_KEEP_1__", "__DUMA_KEEP_0____DUMA_KEEP_0__"]
+  ) {
+    const failed = await invoke(polish, { body, ai: answer(bad) });
+    assert.equal(failed.status, 502);
+    assert.equal(failed.calls[3].body.run.result, null);
+  }
+});

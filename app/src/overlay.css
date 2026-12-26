@@ -89,3 +89,21 @@
 }
 .pill:has(.feedback-note) :is(.dot, .result) { display: none; }
 .feedback-compact .feedback-note { margin-top: 7px; }
+
+.pill.formatting {
+  width: 100%;
+  flex: 0 0 42px;
+  gap: 8px;
+  font-size: 12px;
+}
+.formatting button {
+  border: 1px solid #ffffff45;
+  border-radius: 8px;
+  padding: 5px 9px;
+  color: inherit;
+  background: #29292d;
+  font: inherit;
+  cursor: pointer;
+}
+.formatting button:hover { background: #404047; }
+.formatting button:focus-visible { outline: 2px solid #f4bd69; }

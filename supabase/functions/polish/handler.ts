@@ -21,6 +21,52 @@ function isContext(value: unknown): value is PromptContext {
     );
 }
 
+// Mask only in the provider prompt. Both generations of desktop clients
+// expect the original selection and real result in runs and in Paste last.
+function protect(text: string, ranges: unknown) {
+  if (ranges === undefined) return { input: text, restore: (s: string) => s };
+  const prefix = "__DUMA_KEEP_";
+  if (!Array.isArray(ranges) || text.includes(prefix)) {
+    throw new Failure("bad_request");
+  }
+  const literals: string[] = [];
+  let input = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) {
+      throw new Failure("bad_request");
+    }
+    const [start, end] = range;
+    if (
+      !Number.isInteger(start) || !Number.isInteger(end) || start < cursor ||
+      end <= start || end > text.length ||
+      /[\uDC00-\uDFFF]/.test(text[start]) ||
+      /[\uDC00-\uDFFF]/.test(text[end])
+    ) throw new Failure("bad_request");
+    input += text.slice(cursor, start) + prefix + literals.length + "__";
+    literals.push(text.slice(start, end));
+    cursor = end;
+  }
+  input += text.slice(cursor);
+  if ([...input].length > 20000) throw new Failure("bad_request");
+  return {
+    input,
+    restore(output: string) {
+      let index = 0;
+      const restored = output.replace(/__DUMA_KEEP_(\d+)__/g, (_, id) => {
+        if (index >= literals.length || id !== String(index)) {
+          throw new Failure("upstream");
+        }
+        return literals[index++];
+      });
+      if (index !== literals.length || restored.includes(prefix)) {
+        throw new Failure("upstream");
+      }
+      return restored;
+    },
+  };
+}
+
 async function parse(request: Request) {
   const body: unknown = await request.json().catch(() => null);
   if (!isObject(body)) throw new Failure("bad_request");
@@ -34,7 +80,11 @@ async function parse(request: Request) {
   ) {
     throw new Failure("bad_request");
   }
-  return { run_id, mode, text, context, timings } as const;
+  const protectedText = protect(
+    text,
+    mode === "spellcheck" ? body.literal_ranges : undefined,
+  );
+  return { run_id, mode, text, context, timings, protectedText } as const;
 }
 
 function outputText(result: unknown) {
@@ -62,7 +112,9 @@ const since = (started: number) => Math.round(performance.now() - started);
 
 export async function polish(request: Request, ctx: Context) {
   const parseStarted = performance.now();
-  const { run_id, mode, text, context, timings } = await parse(request);
+  const { run_id, mode, text, context, timings, protectedText } = await parse(
+    request,
+  );
   const run = {
     run_id,
     run_mode: mode,
@@ -72,7 +124,7 @@ export async function polish(request: Request, ctx: Context) {
   };
   const call = trace("responses", {
     model,
-    ...prompt(mode, text, context),
+    ...prompt(mode, protectedText.input, context, protectedText.input !== text),
     reasoning: { effort: "none" },
     store: true,
   });
@@ -91,7 +143,7 @@ export async function polish(request: Request, ctx: Context) {
       call,
       mode === "dictate" ? 6000 : 15000,
     );
-    output = outputText(result);
+    output = protectedText.restore(outputText(result));
   } catch (cause) {
     error = failure(cause);
   }
