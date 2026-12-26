@@ -14,6 +14,7 @@ Steps (default: app rust functions):
   smoke      Build the frontend and desktop app, then run --startup-smoke in a throwaway data folder.
              Opens a tray icon and windows for a few seconds, so CI runs it; locally run it
              only when the desktop is yours to use.
+  smoke-built  CI startup test using app/dist from the preceding build step
   all        app rust functions smoke
 
 Run from anywhere inside the repository.
@@ -25,9 +26,12 @@ cd "$root"
 
 step() { printf '\n==> %s\n' "$*"; }
 
+built=false
 app() {
+  if $built; then return; fi
   step "app: install, tests, typecheck, build"
   (cd app && pnpm install --frozen-lockfile && node --test tests/*.test.mjs && pnpm build)
+  built=true
 }
 
 rust() {
@@ -43,6 +47,10 @@ rust() {
 
 functions() {
   step "functions: fmt, lint, test"
+  if ! command -v deno >/dev/null || [[ $(deno --version) != 'deno 2.'* ]]; then
+    echo 'Install Deno 2 (https://docs.deno.com/runtime/getting_started/installation/) and check PATH.' >&2
+    return 1
+  fi
   deno fmt --check supabase/functions
   deno lint supabase/functions
   deno test supabase/functions
@@ -50,6 +58,7 @@ functions() {
 
 smoke() {
   app
+  test -f app/dist/index.html
   step "smoke: build and --startup-smoke"
   local data status=0
   data=$(mktemp -d)
@@ -61,7 +70,7 @@ smoke() {
 for s in "$@"; do
   case "$s" in
     -h | --help | help) usage; exit 0 ;;
-    app | rust | functions | smoke | all) ;;
+    app | rust | functions | smoke | smoke-built | all) ;;
     *) echo "Unknown step: $s" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -71,6 +80,7 @@ steps=("$@")
 for s in "${steps[@]}"; do
   case "$s" in
     all) app; rust; functions; smoke ;;
+    smoke-built) built=true; smoke ;;
     *) "$s" ;;
   esac
 done
