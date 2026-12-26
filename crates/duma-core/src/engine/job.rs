@@ -72,12 +72,15 @@ fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
 fn read_selection(
     desktop: &impl Ports,
     settings: &Settings,
+    session: &backend::Session,
     steps: &mut duma_platform::ClipboardTimings,
 ) -> (Focus, Instant, Option<&'static str>, Result<String>) {
     let focus = capture(desktop, settings);
     let focused = Instant::now();
     let private = settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref());
-    let (source, text) = if private {
+    let (source, text) = if session.account().revoked {
+        (None, Err(anyhow!(backend::SIGN_IN)))
+    } else if private {
         (
             None,
             Err(anyhow!(
@@ -183,6 +186,10 @@ impl<P: Ports> Job<P> {
         result: Option<Result<Ready>>,
         last: &mut Last,
     ) -> UiEvent {
+        if !self.current() {
+            self.log(action, &Outcome::Cancelled);
+            return UiEvent::Idle;
+        }
         self.mark("delivery_started");
         let result = match result {
             Some(Ok(Ready::Paste(mut text))) => {
@@ -365,8 +372,13 @@ impl<P: Ports> Job<P> {
         Ok(text.clone())
     }
 
+    fn current(&self) -> bool {
+        let account = self.snapshot.session.account();
+        !account.revoked && self.snapshot.owner == account.owner
+    }
+
     fn require_sign_in(&self) -> Result<()> {
-        if !self.snapshot.session.account().signed_in {
+        if self.snapshot.owner.is_none() || !self.current() {
             (self.snapshot.ui)(UiEvent::ShowSettings);
             bail!(backend::SIGN_IN);
         }
@@ -409,9 +421,10 @@ impl<P: Ports> Job<P> {
         let desktop = self.ports.clone();
         let settings = self.snapshot.settings.clone();
         self.mark("focus_started");
+        let session = std::sync::Arc::clone(&self.snapshot.session);
         let ((focus, focused, from, source), steps) = tokio::task::spawn_blocking(move || {
             let mut steps = duma_platform::ClipboardTimings::new();
-            let selection = read_selection(&desktop, &settings, &mut steps);
+            let selection = read_selection(&desktop, &settings, &session, &mut steps);
             (selection, steps)
         })
         .await?;
@@ -564,7 +577,11 @@ impl<P: Ports> Job<P> {
         live.spawn(async move {
             let secret = session.secret(speech.backend()).await?;
             let socket_started = at.elapsed().as_millis();
-            let mut record = speech.live(&secret, rx, source).await;
+            let mut record = tokio::select! {
+                biased;
+                () = session.revoked() => return Err(backend::Error::SignedOut),
+                record = speech.live(&secret, rx, source) => record,
+            };
             if let Some(error) = &mut record.error {
                 // A server message or socket close reason can echo the bearer credential.
                 if let Some(start) = error.to_ascii_lowercase().find("authorization:") {
@@ -633,7 +650,10 @@ impl<P: Ports> Job<P> {
 
     /// A retry has no live destination. Never capture the current field or paste.
     pub(super) async fn retry(mut self, id: Uuid, mode: super::RetryMode) -> Result<Uuid> {
-        ensure!(self.snapshot.session.account().signed_in, backend::SIGN_IN);
+        ensure!(
+            self.snapshot.owner.is_some() && self.current(),
+            backend::SIGN_IN
+        );
         let paths = self.snapshot.paths.clone();
         let (item, samples) = tokio::task::spawn_blocking(move || {
             if mode == super::RetryMode::Polish {
@@ -706,6 +726,7 @@ impl<P: Ports> Job<P> {
             },
             other => other,
         };
+        ensure!(self.current(), backend::SIGN_IN);
         self.log(Action::Dictate, &outcome);
         Ok(self.id)
     }
@@ -829,6 +850,8 @@ impl<P: Ports> Job<P> {
             !target.info.is_secure,
             "Duma won’t paste into a password field."
         );
+        let session = std::sync::Arc::clone(&self.snapshot.session);
+        let _lease = session.lease(self.snapshot.owner)?;
         if target.app.is_elevated {
             self.mark("clipboard_recovery_started");
             let recovered = self.ports.clipboard(text);

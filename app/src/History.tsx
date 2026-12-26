@@ -318,7 +318,7 @@ export function History({ shortcut, warning, openSettings }: {
     <header className="row">
       <h1>History</h1>
       {warning ? <button onClick={openSettings}>Check settings</button>
-        : <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
+        : shortcut && <small>Hold <kbd>{shortcut}</kbd> to dictate</small>}
     </header>
     {failed && <div role="alert" className="row error">Couldn’t load recent history. <button onClick={load}>Retry</button></div>}
     {offline && <div role="alert" className="row error">Couldn’t retrieve earlier selections. <button onClick={loadInputs}>Retry</button></div>}
@@ -327,7 +327,8 @@ export function History({ shortcut, warning, openSettings }: {
     {items?.length === 0 && <div className="empty">
       <Icon name="history" />
       <h2>Your dictations, spell checks and math will appear here</h2>
-      <p>{warning ? "Open Settings to finish setup." : "Hold " + shortcut + " in a text field, speak, then release to paste."}</p>
+      {warning ? <p>Open Settings to finish setup.</p> :
+        shortcut && <p>Hold {shortcut} in a text field, speak, then release to paste.</p>}
     </div>}
     {items?.map((item, index) => {
       const date = new Date(item.started_at);
