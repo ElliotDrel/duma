@@ -80,7 +80,7 @@ impl Capture {
                         .recv_timeout(std::time::Duration::from_millis(150))
                         .ok()
                         .flatten()
-                        .unwrap_or(false),
+                        .ok_or_else(|| anyhow::anyhow!("Could not verify that recording was permitted before capture ended."))?,
                 };
                 if !permitted {
                     return Ok(None);
@@ -494,8 +494,9 @@ mod tests {
             result
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap()
-                .unwrap()
-                .is_none()
+                .unwrap_err()
+                .to_string()
+                .contains("recording was permitted")
         );
         worker.join().unwrap();
         assert!(allow.send(Some(true)).is_err());
