@@ -707,25 +707,35 @@ fn old_invalid_dictionary_buffer_does_not_block_atomic_publication() -> Result<(
     Ok(())
 }
 
+fn attachment_page(id: Uuid, first: Uuid, second: Uuid) -> [super::Row; 1] {
+    [super::Row {
+        id,
+        revision: Uuid::now_v7(),
+        seq: 4,
+        kind: "feedback".into(),
+        data: json!({"feedback":{"helpful":true,"note":"","attachments":[
+            {"id":first,"name":"a.txt"},{"id":second,"name":"b.txt"}
+        ]},"files":{(first.to_string()):"YQ==",(second.to_string()):"Yg=="}}),
+    }]
+}
+
 #[test]
 fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = profile(&dir, Uuid::now_v7());
     let id = local(&paths)?;
     let file = Uuid::now_v7();
-    let rows = [super::Row {
-        id,
-        revision: Uuid::now_v7(),
-        seq: 4,
-        kind: "feedback".into(),
-        data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":file,"name":"a.txt"}]},"files":{(file.to_string()):"YQ=="}}),
-    }];
+    let second = Uuid::now_v7();
+    let empty = history::attachment_dir(&paths, id, second);
+    fs::create_dir_all(&empty)?;
+    let rows = attachment_page(id, file, second);
     let db = super::open(&paths)?;
     let (_, batch) = pending(&paths)?;
     assert!(!batch.is_empty());
     db.execute_batch("CREATE TRIGGER fail_store BEFORE INSERT ON writing WHEN NEW.kind='feedback' BEGIN SELECT RAISE(ABORT,'blocked'); END;")?;
     assert!(receive(&paths, &batch, &rows, Page::Complete).is_err());
-    assert!(history::attachment(&paths, id, file).is_err());
+    assert!(!history::attachment_dir(&paths, id, file).try_exists()?);
+    assert_eq!(fs::read_dir(&empty)?.count(), 0);
     let (cursor, retry) = pending(&paths)?;
     assert_eq!(cursor, 0);
     assert_eq!(retry.len(), batch.len());
@@ -733,6 +743,50 @@ fn storage_failure_rolls_back_files_cursor_and_sent_ack_until_retry() -> Result<
     assert!(receive(&paths, &retry, &rows, Page::Complete)?);
     assert_eq!(pending(&paths)?.0, 4);
     assert_eq!(fs::read(history::attachment(&paths, id, file)?)?, b"a");
+    assert_eq!(fs::read(history::attachment(&paths, id, second)?)?, b"b");
+    Ok(())
+}
+
+#[test]
+fn conflicting_local_attachment_rolls_back_the_page_until_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let id = Uuid::now_v7();
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let rows = attachment_page(id, first, second);
+    let existing = history::attachment_dir(&paths, id, second);
+    fs::create_dir_all(&existing)?;
+    for name in ["other.txt", "b.txt"] {
+        let conflict = existing.join(name);
+        fs::write(&conflict, b"local")?;
+        assert!(receive(&paths, &[], &rows, Page::Complete).is_err());
+        assert_eq!(fs::read(&conflict)?, b"local");
+        assert_eq!(fs::read_dir(&existing)?.count(), 1);
+        assert!(!history::attachment_dir(&paths, id, first).try_exists()?);
+        assert!(super::submitted(&paths, id)?.is_none());
+        assert_eq!(pending(&paths)?.0, 0);
+        fs::remove_file(conflict)?;
+    }
+    fs::write(existing.join("b.txt"), b"b")?;
+    assert!(receive(&paths, &[], &rows, Page::Complete)?);
+    assert_eq!(pending(&paths)?.0, 4);
+    assert_eq!(fs::read(history::attachment(&paths, id, first)?)?, b"a");
+    assert_eq!(fs::read(history::attachment(&paths, id, second)?)?, b"b");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn attachment_recovery_never_follows_a_link() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let outside = tempfile::tempdir()?;
+    let rows = attachment_page(Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    std::os::unix::fs::symlink(outside.path(), paths.root.join("feedback"))?;
+    assert!(receive(&paths, &[], &rows, Page::Complete).is_err());
+    assert_eq!(pending(&paths)?.0, 0);
+    assert_eq!(fs::read_dir(outside.path())?.count(), 0);
     Ok(())
 }
 
