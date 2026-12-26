@@ -35,37 +35,38 @@ pub(super) fn supplied_answer(after: &str) -> bool {
         )
 }
 
-fn written_equations(text: &str) -> impl Iterator<Item = &str> {
-    SPAN.find_iter(text)
-        .map(|m| super::expression(m.as_str()))
-        .filter(|s| {
-            s.contains('=')
-                || (s.contains(char::is_numeric)
-                    && s.contains(['+', '-', '*', '/', '%', '^', '×', '÷', '−']))
-        })
-}
-
-// The solver accepts only short variable names. Preserve longer identifiers
-// next to operators without making those expressions eligible for solving.
-fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    static NAME: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\b[\p{L}_]\w+\b").expect("identifier"));
-    NAME.find_iter(text).filter_map(|name| {
+fn written_equations(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    SPAN.find_iter(text).filter_map(|m| {
+        let expr = super::expression(m.as_str());
         let op = |c: char| "+-*/%^×÷−=".contains(c);
-        (text[..name.start()]
-            .trim_end_matches([' ', '\t'])
-            .ends_with(op)
-            || text[name.end()..]
-                .trim_start_matches([' ', '\t'])
-                .starts_with(op))
-        .then_some(name.as_str())
+        if !(expr.contains('=') || expr.contains(char::is_numeric) && expr.contains(op)) {
+            return None;
+        }
+        // An unsupported identifier can sit just outside a numeric span. Include
+        // its operand only at the edge of this calculation, not elsewhere in prose.
+        let boundary = |c: char| !(c.is_alphanumeric() || c == '_');
+        let left = if m.as_str().trim_start().starts_with(op) {
+            text[..m.start()]
+                .rsplit(boundary)
+                .next()
+                .unwrap_or_default()
+        } else {
+            ""
+        };
+        let right = if expr.ends_with(op)
+            && (!expr.ends_with('=') || !m.as_str().ends_with(char::is_whitespace))
+        {
+            text[m.end()..].split(boundary).next().unwrap_or_default()
+        } else {
+            ""
+        };
+        Some((left, expr, right))
     })
 }
 
 // Match whole spans in order, including spacing and any existing answer.
 pub(crate) fn same_written_equations(source: &str, output: &str) -> bool {
     written_equations(source).eq(written_equations(output))
-        && identifiers(source).eq(identifiers(output))
 }
 
 #[cfg(test)]
@@ -86,6 +87,7 @@ mod tests {
             ("one two plus three equals", "12+3="),
             ("2^3=", "2*3="),
             ("foo*2=10", "boo*2=10"),
+            ("foo * 2=10", "boo * 2=10"),
             ("2 * foo = 10", "2 * boo = 10"),
             ("2+2=", "2+2= four"),
             ("2+2=5", "2+2="),
@@ -101,6 +103,25 @@ mod tests {
                 spell_guard(source, response).is_err(),
                 "{source} -> {response}"
             );
+        }
+    }
+
+    #[test]
+    fn spelling_near_prose_operators_does_not_rename_variables() {
+        for (source, corrected) in [
+            ("teh - notes 2+2=", "the - notes 2+2="),
+            ("helo-world and 2+2=", "hello-world and 2+2="),
+            ("teh + notes and foo*2=10", "the + notes and foo*2=10"),
+            ("2+2= teh total", "2+2= the total"),
+        ] {
+            assert_eq!(spell_guard(source, corrected), Ok(()), "{source}");
+        }
+        for (source, changed) in [
+            ("teh - notes foo*2=10", "the - notes boo*2=10"),
+            ("teh + notes 2 * foo = 10", "the + notes 2 * boo = 10"),
+            ("2+2=foo", "2+2=boo"),
+        ] {
+            assert!(spell_guard(source, changed).is_err(), "{source}");
         }
     }
 
