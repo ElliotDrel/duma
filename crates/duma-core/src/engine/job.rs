@@ -451,23 +451,39 @@ impl<P: Ports> Job<P> {
         if output == source {
             return Ok(Ready::Unchanged);
         }
-        if !self.ports.preserves_format(&mut focus, &source, &output) {
-            let current = capture(&self.ports, &self.snapshot.settings);
-            if focus.replacement_block(&current, &source).is_none()
-                && !self.snapshot.settings.is_excluded(
-                    current.app.app_name.as_deref(),
-                    current.app.app_id.as_deref(),
-                )
-            {
-                let allow = super::choice::ask(&self.snapshot.ui, self.id).await;
-                self.evidence.insert("plain_approved".into(), json!(allow));
-                if !allow {
-                    return Ok(Ready::Cancelled);
-                }
-                #[cfg(target_os = "macos")]
-                focus.allow_plain_replacement();
+        // AX and AppKit can block. The hotkey loop must still accept
+        // cancellation and a concurrent dictation during style projection.
+        let ports = self.ports.clone();
+        let settings = self.snapshot.settings.clone();
+        let (focus, source, output, ask) = tokio::task::spawn_blocking(move || {
+            let ask = if ports.preserves_format(&mut focus, &source, &output) {
+                false
+            } else {
+                let current = capture(&ports, &settings);
+                focus.replacement_block(&current, &source).is_none()
+                    && !settings.is_excluded(
+                        current.app.app_name.as_deref(),
+                        current.app.app_id.as_deref(),
+                    )
+            };
+            (focus, source, output, ask)
+        })
+        .await?;
+        if ask {
+            let allow = super::choice::ask(&self.snapshot.ui, self.id).await;
+            self.evidence.insert("plain_approved".into(), json!(allow));
+            if !allow {
+                return Ok(Ready::Cancelled);
             }
         }
+        #[cfg(target_os = "macos")]
+        let focus = {
+            let mut focus = focus;
+            if ask {
+                focus.allow_plain_replacement();
+            }
+            focus
+        };
         self.original = Some((focus, source));
         Ok(Ready::Paste(output))
     }

@@ -108,6 +108,13 @@ impl<'a> Protected<'a> {
 
 const LAYOUT: &str = "The paragraph layout changed. Nothing was replaced.";
 
+fn marker(line: &str) -> Option<&str> {
+    static STRUCTURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:#{1,6}|[*>+-]|[0-9]+[.)])(?:[ \t]+|$))+").expect("paragraph markers")
+    });
+    STRUCTURE.find(line).map(|m| m.as_str())
+}
+
 /// Reapply the exact leading, trailing, blank-line and hard-break bytes.
 /// Inside a paragraph preserve tabs, repeated spaces and nonbreaking spaces
 /// by word boundary. Refuse to guess their positions after a word-count change.
@@ -124,6 +131,8 @@ pub(super) fn layout(source: &str, output: &str) -> Result<String> {
             continue;
         }
         let corrected = lines.next().ok_or_else(|| anyhow::anyhow!(LAYOUT))?;
+        // Never turn a heading, quote or list item into a different block.
+        ensure!(marker(body) == marker(corrected), LAYOUT);
         result.push_str(&line[..line.len() - line.trim_start().len()]);
         if body.contains("  ") || body.chars().any(|c| c != ' ' && c.is_whitespace()) {
             let mut words = corrected.split_whitespace();
@@ -193,5 +202,10 @@ mod tests {
         );
         assert!(layout("Teh\tcat", "The blue cat").is_err());
         assert!(layout("one\ntwo", "one two").is_err());
+        assert!(layout("## Title\n  - child", "Title\nchild").is_err());
+        assert_eq!(
+            layout("## Title\n  - teh", "## Title\n- the").unwrap(),
+            "## Title\n  - the"
+        );
     }
 }

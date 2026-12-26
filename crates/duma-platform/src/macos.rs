@@ -796,16 +796,15 @@ pub(crate) fn set_clipboard_payload(
         let item = NSPasteboardItem::new();
         // SAFETY: AppKit supplies a nonnull static NSString for the string pasteboard type.
         let kind = unsafe { NSPasteboardTypeString };
-        if !item.setString_forType(&NSString::from_str(text), kind) {
-            bail!("clipboard text could not be prepared");
-        }
+        // Rich editors may take the first type they understand.
+        let rich_type = NSString::from_str("public.rtf");
         if let Some(bytes) = rtf
-            && !item.setData_forType(
-                &NSData::with_bytes(bytes),
-                &NSString::from_str("public.rtf"),
-            )
+            && !item.setData_forType(&NSData::with_bytes(bytes), &rich_type)
         {
             bail!("clipboard styles could not be prepared");
+        }
+        if !item.setString_forType(&NSString::from_str(text), kind) {
+            bail!("clipboard text could not be prepared");
         }
         let empty = NSData::new();
         for kind in TRANSIENT_TYPES {
@@ -847,6 +846,14 @@ pub(crate) fn set_clipboard_payload(
             || clipboard_sequence() != ours
         {
             bail!("Clipboard changed during write.");
+        }
+        if let Some(expected) = rtf
+            && board
+                .dataForType(&rich_type)
+                .is_none_or(|data| data.to_vec() != expected)
+        {
+            backup.restore_if_current(ours)?;
+            bail!("The clipboard did not retain the formatting.");
         }
         Ok(ours)
     })
