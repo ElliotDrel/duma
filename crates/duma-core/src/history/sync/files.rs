@@ -87,15 +87,46 @@ pub(super) fn pack(paths: &Paths, row: &mut Row) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unpack(paths: &Paths, run: Uuid, data: &mut Value) -> Result<()> {
+// Own only newly created files until SQLite commits. Never remove an existing file.
+#[derive(Default)]
+pub(super) struct Incoming(Vec<std::path::PathBuf>);
+
+impl Incoming {
+    pub(super) fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+pub(super) fn unpack(
+    paths: &Paths,
+    run: Uuid,
+    data: &mut Value,
+    incoming: &mut Incoming,
+) -> Result<()> {
     let feedback: Feedback = serde_json::from_value(data["feedback"].clone())?;
+    let mut remaining = MAX;
     for file in &feedback.attachments {
         let bytes = STANDARD.decode(
             data["files"][file.id.to_string()]
                 .as_str()
-                .unwrap_or_default(),
+                .ok_or_else(|| anyhow::anyhow!("missing attachment"))?,
         )?;
-        ensure!(permitted(&file.name, &bytes), "unsafe attachment");
+        ensure!(
+            bytes.len() <= remaining && permitted(&file.name, &bytes),
+            "unsafe attachment"
+        );
+        remaining -= bytes.len();
         let dir = attachment_dir(paths, run, file.id);
         let path = dir.join(&file.name);
         if path.try_exists()? {
@@ -108,9 +139,12 @@ pub(super) fn unpack(paths: &Paths, run: Uuid, data: &mut Value) -> Result<()> {
             let tmp = dir.with_extension(format!("{}.tmp", Uuid::now_v7()));
             fs::create_dir_all(&tmp)?;
             let part = tmp.join(&file.name);
+            incoming.0.push(part.clone());
             fs::write(&part, bytes)?;
             fs::File::options().write(true).open(part)?.sync_all()?;
             fs::rename(tmp, dir)?;
+            incoming.0.pop();
+            incoming.0.push(path);
         }
     }
     data.as_object_mut().map(|map| map.remove("files"));

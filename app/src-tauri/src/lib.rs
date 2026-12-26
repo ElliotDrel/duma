@@ -88,6 +88,7 @@ async fn dictionary(
     change: Option<Change>,
 ) -> CommandResult<Dictionary> {
     let engine = engine.scoped(epoch);
+    let changed = change.is_some();
     let book = engine
         .with_profile(|paths| match (revision, change) {
             (Some(revision), Some(change)) => Dictionary::change(&paths.root, revision, change),
@@ -95,7 +96,9 @@ async fn dictionary(
             _ => Err(std::io::Error::other("Reload your dictionary.").into()),
         })
         .map_err(err)?;
-    engine.request_sync();
+    if changed {
+        engine.request_sync();
+    }
     Ok(book)
 }
 
@@ -124,11 +127,11 @@ async fn set_version(
     engine
         .with_profile(|paths| history::set_version(paths, id, version).map_err(Into::into))
         .map_err(err)?;
-    engine.request_sync();
     engine.log_event(
         "history_version",
         serde_json::json!({"source_run_id": id, "version": version}),
     );
+    engine.request_sync();
     Ok(())
 }
 
@@ -143,6 +146,11 @@ async fn save_feedback(
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
+    if purpose == "discard" {
+        return engine
+            .with_profile(|paths| history::discard_draft(paths, id).map_err(Into::into))
+            .map_err(err);
+    }
     if purpose == "draft" {
         return engine
             .with_profile(|paths| {
@@ -164,8 +172,8 @@ async fn save_feedback(
                 } else {
                     history::Submission::Note
                 },
-            )?;
-            Ok(history::require_run(paths, id)?.feedback)
+            )
+            .map_err(Into::into)
         })
         .inspect_err(|error| {
             engine.log_event(

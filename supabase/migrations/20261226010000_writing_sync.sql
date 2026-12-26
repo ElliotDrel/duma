@@ -1,12 +1,13 @@
 -- PostgREST has no direct table access. One authenticated RPC is the only writer.
 create table public.writing_state (
-    owner uuid not null references auth.users(id),
+    owner uuid not null references auth.users(id) on delete cascade,
     channel text not null check (channel in ('dev','prod')),
     kind text not null check (kind in ('run','choice','setting','dictionary','feedback','event')),
     id uuid not null,
     revision uuid not null,
     seq bigint generated always as identity,
     data jsonb not null check (jsonb_typeof(data) = 'object'),
+    check (kind <> 'choice' or ((data->>'run')::uuid is not null and coalesce((data->>'edits')::integer between 0 and 7,false))),
     primary key (owner,channel,kind,id)
 );
 alter table public.writing_state enable row level security;

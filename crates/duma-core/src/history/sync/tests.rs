@@ -150,21 +150,7 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
             },
         ],
     };
-    // The thumb can change before the first timer backup.
-    history::backup_feedback(
-        &writer,
-        id,
-        &Feedback {
-            helpful: true,
-            note: "prior backup".into(),
-            attachments: vec![],
-        },
-    )?;
-    history::submit_feedback(&writer, id, &note, history::Submission::Rating)?;
-    assert_eq!(
-        history::require_run(&writer, id)?.draft.as_ref(),
-        Some(&note)
-    );
+    rate_with_draft(&writer, id, &note)?;
     let start = Instant::now();
     exchange(&writer, a, &login(a), &service).await?;
     exchange(&reader, a, &login(a), &service).await?;
@@ -185,7 +171,7 @@ async fn two_devices_recover_an_interrupted_submission_but_never_audio_or_drafts
         math_dictation: true,
         ..Settings::default()
     };
-    settings(&writer, &Settings::default(), &config)?;
+    settings(&writer, &Settings::default(), &config, || Ok(()), || Ok(()))?;
     service.0.lock().unwrap().lose_reply = true;
     let session = login(a);
     assert!(exchange(&writer, a, &session, &service).await.is_err());
@@ -244,9 +230,9 @@ fn concurrent_edits_survive_old_ack_and_out_of_order_delivery() -> Result<()> {
         math_spell_check: true,
         ..Settings::default()
     };
-    settings(&p, &original, &enabled)?;
+    settings(&p, &original, &enabled, || Ok(()), || Ok(()))?;
     let older = pending(&p)?.1;
-    settings(&p, &enabled, &original)?;
+    settings(&p, &enabled, &original, || Ok(()), || Ok(()))?;
     receive(&p, &older, &older)?;
     let newer = pending(&p)?.1;
     assert_eq!(newer.len(), 1);
@@ -403,5 +389,41 @@ async fn independent_dictionary_and_math_versions_survive_sync() -> Result<()> {
             local.variant(mask).unwrap()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn reject_incomplete_attachment_set_without_leaving_an_orphan() -> Result<()> {
+    let first = tempfile::tempdir()?;
+    let paths = profile(&first, Uuid::now_v7());
+    let run = Uuid::now_v7();
+    let id = Uuid::now_v7();
+    let missing = Uuid::now_v7();
+    let row = super::Row {
+        id: run,
+        revision: run,
+        seq: 1,
+        kind: "feedback".into(),
+        data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":id,"name":"a.txt"},{"id":missing,"name":"b.txt"}]},"files":{(id.to_string()):"YQ=="}}),
+    };
+    assert!(receive(&paths, &[], &[row]).is_err());
+    assert!(history::attachment(&paths, run, id).is_err());
+    assert!(super::submitted(&paths, run)?.is_none());
+    Ok(())
+}
+
+fn rate_with_draft(writer: &Paths, id: Uuid, note: &Feedback) -> Result<()> {
+    // The thumb can change before the first timer backup.
+    history::backup_feedback(
+        writer,
+        id,
+        &Feedback {
+            helpful: true,
+            note: "prior backup".into(),
+            attachments: vec![],
+        },
+    )?;
+    history::submit_feedback(writer, id, note, history::Submission::Rating)?;
+    assert_eq!(history::require_run(writer, id)?.draft.as_ref(), Some(note));
     Ok(())
 }

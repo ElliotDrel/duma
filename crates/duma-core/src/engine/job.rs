@@ -437,7 +437,7 @@ impl<P: Ports> Job<P> {
                 self.snapshot.session.newest(
                     self.ports.backend(),
                     latest,
-                    paths,
+                    &self.snapshot.paths,
                     &self.snapshot.log,
                 ),
             )

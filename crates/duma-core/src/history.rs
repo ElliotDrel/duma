@@ -16,7 +16,7 @@ mod versions;
 pub use versions::{Version, set_version};
 pub(crate) use versions::{alternate_math, preferred};
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
     pub helpful: bool,
     pub note: String,
@@ -24,7 +24,7 @@ pub struct Feedback {
     pub attachments: Vec<Attachment>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Attachment {
     pub id: Uuid,
     pub name: String,
@@ -475,6 +475,10 @@ fn read(
     Ok(history)
 }
 
+pub fn discard_draft(paths: &Paths, id: Uuid) -> io::Result<()> {
+    sync::discard(paths, id).map_err(io::Error::other)
+}
+
 pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
     require_run(paths, id)?;
     sync::backup(paths, id, feedback).map_err(io::Error::other)
@@ -491,15 +495,20 @@ pub fn submit_feedback(
     id: Uuid,
     feedback: &Feedback,
     purpose: Submission,
-) -> io::Result<()> {
+) -> io::Result<Feedback> {
     let item = require_run(paths, id)?;
-    let mut prior = sync::submitted(paths, id)
-        .map_err(io::Error::other)?
-        .unwrap_or(Feedback {
-            helpful: feedback.helpful,
-            note: String::new(),
-            attachments: vec![],
-        });
+    let committed = sync::submitted(paths, id).map_err(io::Error::other)?;
+    // Older clients backed up unfinished notes to the same file as votes.
+    let legacy = if committed.is_none() {
+        item.feedback.as_ref()
+    } else {
+        None
+    };
+    let mut prior = committed.unwrap_or(Feedback {
+        helpful: feedback.helpful,
+        note: String::new(),
+        attachments: vec![],
+    });
     prior.helpful = feedback.helpful;
     let submitted = if matches!(purpose, Submission::Rating) {
         &prior
@@ -512,16 +521,26 @@ pub fn submit_feedback(
             return Err(io::Error::other("Invalid attachment"));
         }
     }
+    let draft = if !matches!(purpose, Submission::Rating) {
+        None
+    } else if submitted != feedback {
+        Some(feedback)
+    } else {
+        item.draft
+            .as_ref()
+            .or(legacy)
+            .filter(|f| !f.note.is_empty() || !f.attachments.is_empty())
+    };
     sync::submit(
         paths,
         id,
         submitted,
         item.selected.or_else(|| item.variants.len().checked_sub(1)),
-        (matches!(purpose, Submission::Rating) && (submitted != feedback || item.draft.is_some()))
-            .then_some(feedback),
+        draft,
         purpose,
     )
-    .map_err(io::Error::other)
+    .map_err(io::Error::other)?;
+    Ok(submitted.clone())
 }
 
 /// Allow playback only for a recording exposed by the history list.

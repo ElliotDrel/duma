@@ -202,6 +202,7 @@ export function App() {
         <button onClick={() => void api.cancelActive().catch(reason => setCancelError(String(reason)))}>Cancel current action</button>
         {cancelError && <span role="alert" className="error">{cancelError}</span>}
       </div>}
+      {status.sync_pending && <p role="status">Sync delayed. Duma will retry automatically.</p>}
       {current === "dictionary" ? <Dictionary /> : current === "history" ? (
         <History shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
           openSettings={() => setPage("settings")} />
@@ -211,7 +212,6 @@ export function App() {
         <small className={notice && notice !== "Saved" ? "error" : ""} role="status">{notice}</small>
       </header>
       {retry}
-      {status.sync_pending && <p role="status">Sync delayed. Duma will retry automatically.</p>}
       {status.settings_warning && <p role="alert" className="error">{status.settings_warning}</p>}
       <section className="guide" role="status">
         <strong>{activity || (setup ? "Get ready to dictate" : hotkeys.dictate ? "Ready to dictate" : "Dictate shortcut off")}</strong>

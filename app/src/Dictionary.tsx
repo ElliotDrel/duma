@@ -12,6 +12,7 @@ type Change =
 
 export function Dictionary() {
   const [book, setBook] = useState<Book>();
+  const [refresh, setRefresh] = useState(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -34,7 +35,7 @@ export function Dictionary() {
     try {
       const next = await invoke<Book>("dictionary", change ? { change, revision: book?.revision } : {});
       setBook(next);
-      reset();
+      if (change || !book) reset();
       if (change) {
         setQuery("");
         setNotice(change.kind === "correction" && !next.entries.some(e => e.learned_from === change.from.trim().toLowerCase())
@@ -49,13 +50,19 @@ export function Dictionary() {
   }
   useEffect(() => { void update(); }, []);
   useEffect(() => {
-    const off = listen("duma://synced", () => {
-      if (pending || edit || term || alias) return;
-      void invoke<Book>("dictionary", {}).then(next => setBook(old =>
-        old && old.revision >= next.revision ? old : next)).catch(reason => setError(String(reason)));
-    });
+    const off = listen("duma://synced", () => setRefresh(n => n + 1));
     return () => { void off.then(stop => stop()); };
-  }, [pending, edit, term, alias]);
+  }, []);
+  useEffect(() => {
+    if (!refresh || pending || edit || term || alias) return;
+    let active = true;
+    void invoke<Book>("dictionary", {}).then(next => {
+      if (!active) return;
+      setBook(old => old && old.revision >= next.revision ? old : next);
+      setRefresh(0);
+    }).catch(reason => { if (active) setError(String(reason)); });
+    return () => { active = false; };
+  }, [refresh, pending, edit, term, alias]);
   const search = query.trim().toLowerCase();
   const entries = book?.entries.filter(e => [e.term, e.alias, e.paused_alias, e.learned_from].some(s => s?.toLowerCase().includes(search)))
     .sort((a, b) => a.term.localeCompare(b.term)) ?? [];

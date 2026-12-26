@@ -11,8 +11,14 @@ declare
   reply jsonb;
   pos bigint;
 begin
-  insert into auth.users values (a),(b);
+  insert into auth.users(id) values (a),(b);
   perform set_config('request.jwt.claim.sub',a::text,true);
+  begin
+    perform public.sync_writing(a,'dev',jsonb_build_array(change||jsonb_build_object(
+      'kind','choice','data','{"run":"invalid","edits":0}'::jsonb)),0);
+    raise exception 'invalid choice accepted';
+  exception when invalid_text_representation or check_violation then null;
+  end;
   assert not has_table_privilege('authenticated','public.writing_state','SELECT');
   assert not has_function_privilege('anon','public.sync_writing(uuid,text,jsonb,bigint,integer)','EXECUTE');
   assert has_function_privilege('authenticated','public.sync_writing(uuid,text,jsonb,bigint,integer)','EXECUTE');

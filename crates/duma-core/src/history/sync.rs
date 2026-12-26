@@ -81,6 +81,11 @@ pub(super) fn submitted(paths: &Paths, id: Uuid) -> Result<Option<Feedback>> {
         .transpose()?)
 }
 
+pub(super) fn discard(paths: &Paths, id: Uuid) -> Result<()> {
+    open(paths)?.execute("DELETE FROM drafts WHERE id=?1", [id.to_string()])?;
+    Ok(())
+}
+
 pub(super) fn backup(paths: &Paths, id: Uuid, feedback: &Feedback) -> Result<()> {
     backup_in(&open(paths)?, id, feedback)
 }
@@ -118,7 +123,13 @@ pub(super) fn submit(
     Ok(())
 }
 
-pub(crate) fn settings(paths: &Paths, old: &Settings, new: &Settings) -> Result<()> {
+pub(crate) fn settings(
+    paths: &Paths,
+    old: &Settings,
+    new: &Settings,
+    save: impl FnOnce() -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut db = open(paths)?;
     let tx = db.transaction()?;
     for (id, before, after) in [
@@ -135,7 +146,11 @@ pub(crate) fn settings(paths: &Paths, old: &Settings, new: &Settings) -> Result<
             )?;
         }
     }
-    tx.commit()?;
+    save()?;
+    if let Err(error) = tx.commit() {
+        rollback()?;
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -278,6 +293,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
             WHERE kind=?1 AND id=?2 AND revision=?3",params![r.kind,r.id.to_string(),r.revision.to_string()])?;
     }
     let mut changed = false;
+    let mut incoming = files::Incoming::default();
     let mut terms = vec![];
     for row in rows {
         let id = row.id.to_string();
@@ -305,7 +321,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
                     ON CONFLICT(root) DO UPDATE SET run=excluded.run,edits=excluded.edits,revision=excluded.revision
                     WHERE excluded.revision>choices.revision",params![id,run.to_string(),mask,revision])?;
             }
-            "feedback" => files::unpack(paths, row.id, &mut data)?,
+            "feedback" => files::unpack(paths, row.id, &mut data, &mut incoming)?,
             "setting" => ensure!(data["enabled"].is_boolean(), "invalid preference"),
             "dictionary" => {
                 ensure!(data.get("entry").is_some(), "missing term");
@@ -324,6 +340,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
         tx.execute("INSERT INTO offsets VALUES('cursor',?1) ON CONFLICT(file) DO UPDATE SET pos=max(pos,excluded.pos)",[seq])?;
     }
     tx.commit()?;
+    incoming.commit();
     Ok(changed)
 }
 

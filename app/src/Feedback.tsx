@@ -46,6 +46,8 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   const local = useRef(backupNote);
   const mounted = useRef(false);
   const saved = useRef(initial);
+  const committed = useRef(initial);
+  const submitted = useRef(false);
   const queued = useRef<Rating | null>(null);
   const writes = useRef<Promise<void> | null>(null);
   const chooser = useRef<HTMLInputElement>(null);
@@ -65,6 +67,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     const next = draft.current;
     const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
     if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
+    if (purpose === "submit") submitted.current = false;
     queued.current = next;
     setStatus("Saving…");
     // Invoke immediately on a thumb click. Serialize only overlapping writes.
@@ -72,7 +75,12 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
       if (ok) {
-        if (purpose === "submit") local.current = null;
+        if (purpose === "submit") {
+          local.current = null;
+          committed.current = next;
+          submitted.current = true;
+        }
+        if (purpose === "rating") committed.current = { note: "", ...committed.current, helpful: next.helpful };
         if (backedUp) local.current = next;
         saved.current = next;
         orphans.delete(id);
@@ -82,7 +90,6 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       writes.current = null;
       if (draft.current !== next) return;
       if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
-      if (!ok && purpose === "submit") saved.current = null;
       setStatus(ok ? (backedUp ? "Draft saved locally" : "Saved") : "Save failed");
     };
     const active = request.then(() => finish(true), () => finish(false));
@@ -105,8 +112,21 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   async function done() {
     if (uploading.current) return;
     await save("submit");
-    if (saved.current !== draft.current || queued.current) return;
+    if (!submitted.current || saved.current !== draft.current || queued.current) return;
     close();
+  }
+
+  async function discard() {
+    const current = draft.current;
+    if (!current || uploading.current) return;
+    await writes.current;
+    try {
+      await api.feedback(id, current, "discard");
+      if (draft.current !== current) return;
+      local.current = null;
+      saved.current = committed.current;
+      close();
+    } catch { setStatus("Save failed"); }
   }
 
   function close() {
@@ -157,14 +177,14 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
 
   useEffect(() => {
     if (editing || pending.has(id) || !initial) return;
-    draft.current = saved.current = initial;
+    draft.current = committed.current = saved.current = initial;
     setRating(initial);
   }, [initial]);
 
   useEffect(() => {
     receive.set(id, next => {
       if (pending.has(id)) return;
-      draft.current = saved.current = next;
+      draft.current = committed.current = saved.current = next;
       setRating(next);
     });
     return () => { receive.delete(id); };
@@ -292,7 +312,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       {prompt && <div className="feedback-prompt" role="alertdialog" aria-label="Finish feedback?">
         <strong>{status === "Save failed" ? "Couldn’t save feedback" : "Finish feedback?"}</strong>
         <div className="feedback-actions">
-          {status === "Save failed" && <button onClick={close}>Discard</button>}
+          {status === "Save failed" && <button onClick={discard}>Discard</button>}
           <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
           <button onClick={async () => { await save(); if (saved.current === draft.current) close(); }}>Keep local</button>
           <button onClick={done} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>

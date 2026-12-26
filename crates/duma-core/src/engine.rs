@@ -802,11 +802,17 @@ impl State {
     }
 
     fn save_settings(&self, settings: &Settings) -> Result<()> {
-        settings.save_profile(&self.device, &self.paths)?;
-        if self.owner.is_some() {
-            crate::history::sync::settings(&self.paths, &self.settings, settings)?;
-            self.session.sync.wake.notify_one();
+        let save = || settings.save_profile(&self.device, &self.paths);
+        if self.owner.is_none()
+            || (self.settings.math_dictation == settings.math_dictation
+                && self.settings.math_spell_check == settings.math_spell_check)
+        {
+            return save();
         }
+        crate::history::sync::settings(&self.paths, &self.settings, settings, save, || {
+            self.settings.save_profile(&self.device, &self.paths)
+        })?;
+        self.session.sync.wake.notify_one();
         Ok(())
     }
 
