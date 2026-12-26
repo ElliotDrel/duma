@@ -104,8 +104,8 @@ fn prose(before: &str, after: &str) -> bool {
         .into_iter()
         .find_map(|(open, close)| Some((before.strip_suffix(open)?, after.strip_prefix(close)?)))
         .unwrap_or((before, after));
-    let op = |c: char| "+-=*/^%−×÷".contains(c);
-    let adjacent = |c: char| c.is_alphanumeric() || "_()<>".contains(c) || op(c);
+    let op = |c: char| "+-=*/^%<>−×÷".contains(c);
+    let adjacent = |c: char| c.is_alphanumeric() || "_()[]".contains(c) || op(c);
     if before.ends_with(adjacent)
         || after.starts_with(adjacent)
         || after.trim_start_matches([' ', '\t']).starts_with(op)

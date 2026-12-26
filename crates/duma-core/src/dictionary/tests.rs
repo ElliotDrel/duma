@@ -48,6 +48,9 @@ fn rules_use_earliest_longest_whole_phrases_and_skip_protected_tokens() {
         "\x60\x60\x60\naky flow\n\x60\x60\x60",
         "aky*2=10",
         "aky-1",
+        "arr[aky]",
+        "aky > 3",
+        "3 < aky",
         "aky()",
         "fn(aky)",
         "fn(aky flow)",
@@ -260,6 +263,12 @@ fn old_files_cannot_send_invalid_terms_to_speech_or_polish() {
     let snapshot = ProfileDictionary::open(root).snapshot();
     assert_eq!(snapshot.keywords, ["Akiflow"]);
     assert_eq!(snapshot.hints("bad"), ["Akiflow"]);
+    assert_eq!(snapshot.entries.len(), 1);
+    assert!(snapshot.preserves("Hello world.", "Hello world"));
+    assert_eq!(
+        Dictionary::load(root).unwrap().entries.len(),
+        book.entries.len()
+    );
 }
 
 #[test]
