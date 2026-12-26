@@ -695,12 +695,7 @@ impl Engine {
 impl State {
     fn load_profile(&mut self) {
         self.log = self.log.scoped(self.paths.logs());
-        let (settings, warning) =
-            Settings::profile(&self.device, &self.paths).unwrap_or_else(|error| {
-                let mut fallback = Settings::default();
-                fallback.capture.save_audio = false;
-                (fallback, Some(error.to_string()))
-            });
+        let (settings, warning) = Settings::profile(&self.device, &self.paths);
         self.settings = settings;
         self.settings_warning =
             warning.map(|error| format!("Writing paused. Review and save your settings. {error}"));
