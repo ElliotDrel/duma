@@ -489,6 +489,31 @@ impl<P: Ports> Job<P> {
         }
     }
 
+    async fn newest(
+        &mut self,
+        latest: Latest,
+        budget: Duration,
+    ) -> Result<Option<backend::SavedRun>, backend::Error> {
+        self.mark("newest_started");
+        let result = tokio::time::timeout(
+            budget,
+            self.snapshot.session.newest(
+                self.ports.backend(),
+                latest,
+                &self.snapshot.paths,
+                &self.snapshot.log,
+                &self.dictionary,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            self.mark("newest_timeout");
+            Err(backend::Error::Timeout)
+        });
+        self.mark("newest_done");
+        result
+    }
+
     async fn previous(
         &mut self,
         shared: &tokio::sync::Mutex<Last>,
@@ -526,40 +551,34 @@ impl<P: Ports> Job<P> {
         let remote = if immediate {
             Ok(None)
         } else {
-            self.mark("newest_started");
             let budget = if restore && saved.is_none() {
                 Duration::from_secs(2)
             } else {
                 Duration::from_millis(125)
             };
-            let result = tokio::time::timeout(
-                budget,
-                self.snapshot.session.newest(
-                    self.ports.backend(),
-                    latest,
-                    &self.snapshot.paths,
-                    &self.snapshot.log,
-                    &self.dictionary,
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                self.mark("newest_timeout");
-                Err(backend::Error::Timeout)
-            });
-            self.mark("newest_done");
-            result
+            self.newest(latest, budget).await
         };
         let mut last = shared.lock().await;
         let paths = &self.snapshot.paths;
         let candidate = if raw { &last.dictation } else { &last.result }
             .as_ref()
             .map(|(id, _)| *id);
+        // A sync page updates History independently of both the live request
+        // and these slots. Keep immediate recovery and newer local work first.
+        let synced = if !immediate
+            && !last.pending
+            && let Some(id) = candidate
+        {
+            history::synced_paste(paths, latest, id, last.started.unwrap_or(id))?
+        } else {
+            None
+        };
         if let Ok(Some(run)) = remote.as_ref()
             && candidate.is_none_or(|id| run.id > id)
+            && synced.as_ref().is_none_or(|item| run.id > item.id)
             && (candidate.is_none() || Some(run.id) > last.started)
-            // Recheck after the network wait, including late cancellation or failed writes.
-            && self.snapshot.log.flush().recv().is_ok()
+            // Session::newest checks terminal writes inside the deadline.
+            // Recheck local cancellation and failed writes after the wait.
             && !super::unresolved(paths, run.id)
             && history::local_paste(paths, run.id).is_ok_and(|item| item.is_none_or(|record| record.eligible()))
         {
@@ -575,12 +594,21 @@ impl<P: Ports> Job<P> {
                 last.started = Some(run.id);
                 last.result = Some((run.id, run.text.clone()));
             }
+        } else if let Some(item) = &synced {
+            if raw {
+                last.dictation = Some((item.id, item.original.clone().context(empty)?));
+            } else {
+                last.result = Some((item.id, item.text.clone()));
+            }
         }
         let (id, text) = if raw { &last.dictation } else { &last.result }
             .as_ref()
             .ok_or_else(|| anyhow!(remote.err().map_or(empty, |error| error.message(empty))))?;
-        let (source, output, side) = if let Some(item) = history::cached_paste(paths, *id, latest)?
-        {
+        let saved = match synced {
+            Some(item) if item.id == *id => Some(item),
+            _ => history::cached_paste(paths, *id, latest)?,
+        };
+        let (source, output, side) = if let Some(item) = saved {
             ensure!(item.eligible(), empty);
             if raw {
                 (*id, item.original.context(empty)?, "original")

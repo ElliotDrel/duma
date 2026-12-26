@@ -3,8 +3,8 @@
     reason = "fixture setup propagates I/O failures and test conditions use assertions"
 )]
 use super::{
-    Backend, Page, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, pending,
-    receive, restore, settings,
+    Backend, Page, Paths, RPC, Result, Session, Settings, Uuid, Value, exchange, fs, json, receive,
+    restore, settings,
 };
 use crate::{
     backend::Error,
@@ -18,6 +18,7 @@ use std::{
 #[derive(Default)]
 struct Store {
     rows: Vec<Value>,
+    reject: Option<(Uuid, Error)>,
     lose_reply: bool,
     expired: bool,
     seq: u64,
@@ -55,7 +56,13 @@ impl Backend for Service {
         let owner = bearer.unwrap();
         assert_eq!(body["account"], owner);
         assert!(!body.to_string().contains("LOCAL_ONLY"));
-        for change in body["changes"].as_array().unwrap() {
+        let changes = body["changes"].as_array().unwrap();
+        if let Some((id, error)) = store.reject
+            && changes.iter().any(|change| change["id"] == id.to_string())
+        {
+            return Err(error);
+        }
+        for change in changes {
             let mut row = change.clone();
             row["owner"] = json!(owner);
             let found = store.rows.iter().position(|r| {
@@ -91,6 +98,11 @@ impl Backend for Service {
 
 fn login(owner: Uuid) -> Arc<Session> {
     Session::new(Some(json!({"owner":owner,"refresh":owner}).to_string()))
+}
+
+fn pending(paths: &Paths) -> Result<(i64, Vec<super::Row>)> {
+    let (cursor, batch, _) = super::pending(paths, super::Deferred::new())?;
+    Ok((cursor, batch))
 }
 
 fn profile(root: &tempfile::TempDir, owner: Uuid) -> Paths {
@@ -682,6 +694,112 @@ async fn invalid_downloads_do_not_block_later_pages_or_local_acknowledgements() 
     let mut config = Settings::default();
     restore(&reopened, &mut config)?;
     assert!(config.math_dictation);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_revision_stays_pending_while_other_uploads_and_pages_finish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let service = Service::default();
+    let older = local(&paths)?;
+    let rejected = local(&paths)?;
+    let newer = local(&paths)?;
+    for error in [
+        Error::Unauthorized,
+        Error::Rejected(403),
+        Error::Limited,
+        Error::Offline,
+    ] {
+        service.0.lock().unwrap().reject = Some((rejected, error));
+        assert!(
+            exchange(&paths, owner, &login(owner), &service)
+                .await
+                .is_err()
+        );
+        assert_eq!(service.0.lock().unwrap().rows.len(), 0);
+        assert_eq!(pending(&paths)?.1.len(), 3);
+    }
+
+    let second = tempfile::tempdir()?;
+    let writer = profile(&second, owner);
+    let incoming = [local(&writer)?, local(&writer)?];
+    exchange(&writer, owner, &login(owner), &service).await?;
+    service.0.lock().unwrap().reject = Some((rejected, Error::Rejected(400)));
+    let session = login(owner);
+    assert!(exchange(&paths, owner, &session, &service).await.is_err());
+    let (cursor, batch) = pending(&paths)?;
+    assert_eq!(cursor, 4);
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].id, rejected);
+    for id in incoming {
+        history::require_run(&paths, id)?;
+    }
+    exchange(&writer, owner, &login(owner), &service).await?;
+    for id in [older, newer] {
+        history::require_run(&writer, id)?;
+    }
+    assert!(history::find(&writer, rejected)?.is_none());
+    service.0.lock().unwrap().reject = None;
+    exchange(&profile(&dir, owner), owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_file_and_nul_stay_local_until_repaired_without_blocking_feedback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let service = Service::default();
+    let good = local(&paths)?;
+    let missing = local(&paths)?;
+    let nul = local(&paths)?;
+    let mut note = Feedback {
+        helpful: true,
+        note: r"literal \u0000".into(),
+        attachments: vec![],
+    };
+    history::submit_feedback(&paths, good, &note, history::Submission::Note)?;
+    note.note = "LOCAL_ONLY\0".into();
+    history::submit_feedback(&paths, nul, &note, history::Submission::Note)?;
+    let file = history::attach(&paths, missing, "note.txt", b"saved")?;
+    note.note = "With file".into();
+    note.attachments.push(Attachment {
+        id: file,
+        name: "note.txt".into(),
+    });
+    history::submit_feedback(&paths, missing, &note, history::Submission::Note)?;
+    let path = history::attachment(&paths, missing, file)?;
+    fs::remove_file(&path)?;
+
+    assert!(
+        exchange(&paths, owner, &login(owner), &service)
+            .await
+            .is_err()
+    );
+    assert_eq!(super::submitted(&paths, missing)?.as_ref(), Some(&note));
+    let (_, batch, deferred) = super::pending(&paths, super::Deferred::new())?;
+    assert!(batch.is_empty());
+    assert_eq!(deferred.len(), 2);
+    {
+        let store = service.0.lock().unwrap();
+        assert_eq!(store.rows.len(), 4);
+        assert!(
+            store
+                .rows
+                .iter()
+                .any(|row| row["kind"] == "feedback" && row["id"] == good.to_string())
+        );
+    }
+    fs::write(path, b"saved")?;
+    note.attachments.clear();
+    note.note = "repaired".into();
+    history::submit_feedback(&paths, nul, &note, history::Submission::Note)?;
+    exchange(&paths, owner, &login(owner), &service).await?;
+    assert!(pending(&paths)?.1.is_empty());
+    assert_eq!(service.0.lock().unwrap().rows.len(), 6);
     Ok(())
 }
 
