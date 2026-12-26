@@ -1,120 +1,146 @@
 name: Release
+run-name: Release ${{ github.sha }}
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full reviewed main SHA to sign, tag, deploy and publish
+        required: true
+        type: string
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: release
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  REVIEWED_SHA: ${{ inputs.commit }}
 
 jobs:
+  preflight:
+    if: github.repository == 'ElliotDrel/duma' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 -B .github/test_release.py
+      # Outside any environment, even a repository/organization fallback is unsafe.
+      - run: python3 .github/release.py preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_FALLBACK: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' || secrets.RELEASE_MAC_P12 != '' || secrets.RELEASE_MAC_P12_PASSWORD != '' || secrets.SUPABASE_ACCESS_TOKEN != '' || secrets.SUPABASE_DB_PASSWORD != '' }}
+
   test:
+    needs: preflight
     uses: ./.github/workflows/ci.yml
 
   build:
     needs: test
-    permissions:
-      contents: write
+    if: github.run_attempt == '1'
+    environment: signing
     strategy:
-      # Let the first build create the draft before the second looks it up.
-      max-parallel: 1
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            args: --target universal-apple-darwin
+            platform: mac
+            rust-targets: aarch64-apple-darwin x86_64-apple-darwin
           - os: windows-latest
-            args: ""
+            platform: windows
+            rust-targets: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Tag matches Cargo version
-        shell: bash
-        run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable tag like v1.2.3, got $GITHUB_REF_NAME"; exit 1; }
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml v$version"; exit 1; }
-
-      - name: Refuse to overwrite a published version
-        shell: bash
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: python .github/release.py signing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
-          if grep -Fxq "$GITHUB_REF_NAME" <<< "$published"; then echo "$GITHUB_REF_NAME already published"; exit 1; fi
-
-      # Installs the version pinned in rust-toolchain.toml, plus both Mac targets for the universal build.
-      - name: Install pinned Rust tools
-        shell: bash
-        run: |
-          rustup toolchain install
-          if [ "$RUNNER_OS" = macOS ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: pnpm/action-setup@v5
+      - uses: ./.github/actions/setup
         with:
-          package_json_file: app/package.json
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: app/pnpm-lock.yaml
+          rust-targets: ${{ matrix.rust-targets }}
       - run: pnpm install --frozen-lockfile
         working-directory: app
-
-      # Apple signing + notarization: active only when the Developer ID secrets are set.
-      - name: Enable macOS signing
-        if: matrix.os == 'macos-latest'
-        shell: bash
+      - name: Import the Mac signing identity
+        if: runner.os == 'macOS'
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          DUMA_MAC_P12: ${{ secrets.RELEASE_MAC_P12 }}
+          DUMA_MAC_P12_PASSWORD: ${{ secrets.RELEASE_MAC_P12_PASSWORD }}
         run: |
-          if [ -n "$APPLE_CERTIFICATE" ]; then
-            for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-              echo "$name=${!name}" >> "$GITHUB_ENV"
-            done
-          else
-            echo "::warning::macOS build uses ad-hoc signing (APPLE_CERTIFICATE secret not set)"
-          fi
-      # Windows signing (Azure Artifact Signing) is added here once Elliot's account exists.
-
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+          : "${DUMA_MAC_P12:?}" "${DUMA_MAC_P12_PASSWORD:?}"
+          bash .github/sign-mac.sh
+      - name: Build and sign updater packages
+        working-directory: app
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          : "${TAURI_SIGNING_PRIVATE_KEY:?}"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            pnpm tauri build --ci --target universal-apple-darwin
+          else
+            pnpm tauri build --ci
+          fi
+      - name: Verify the universal Mac app
+        if: runner.os == 'macOS'
+        run: |
+          app=target/universal-apple-darwin/release/bundle/macos/Duma.app
+          bash .github/verify-mac.sh "$app"
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/duma"
+      - run: python .github/release.py stage ${{ matrix.platform }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          projectPath: app
-          tagName: ${{ github.ref_name }}
-          releaseName: Duma ${{ github.ref_name }}
-          releaseBody: See the commits since the last release.
-          releaseDraft: true
-          # Generate the feed once from the final signatures, including on reruns.
-          includeUpdaterJson: false
-          args: ${{ matrix.args }}
+          name: ${{ matrix.platform }}-${{ github.sha }}
+          path: staged/
+          if-no-files-found: error
+          retention-days: 7
 
-  publish:
-    needs: build
+  production:
+    name: Tag, deploy and publish ${{ github.sha }}
+    needs: [preflight, test, build]
+    if: github.run_attempt == '1' && github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://github.com/${{ github.repository }}/commit/${{ github.sha }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/checkout@v5
-      - name: Install the Minisign verifier
-        run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Publish only a complete update
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: python3 .github/release.py production
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          id=$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)
-          gh api "repos/$GH_REPO/releases/$id" > release.json
-          python3 .github/update-feed.py
-          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mac-${{ github.sha }}
+          path: incoming/mac
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-${{ github.sha }}
+          path: incoming/windows
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb # v1
+        with:
+          version: 3.7.0
+      - run: python3 .github/release.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
