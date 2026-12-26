@@ -329,10 +329,11 @@ export function History({ shortcut, warning, openSettings }: {
     try {
       const count = limit.current;
       const rows = await api.recent(count + 1);
-      // A local edit to a displaced row should refresh its saved choice or note
-      // without loading every intervening page.
+      // Refresh an edited row beyond this page when possible. If unavailable,
+      // historyPage keeps the pinned copy alongside the new results.
       if (updatedId && rows.length > count && !rows.some(row => row.id === updatedId)) {
-        rows.push(await api.feedbackResult(updatedId));
+        const updated = await api.feedbackResult(updatedId).catch(() => null);
+        if (updated?.id === updatedId) rows.push(updated);
       }
       if (request !== loadId.current || count !== limit.current) return;
       setHasOlder(rows.length > count);
