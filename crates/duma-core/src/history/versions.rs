@@ -186,28 +186,6 @@ pub(super) fn variants(
     (labels, options)
 }
 
-/// Snapshot the independent Math branch once, after delivery. Restoring a
-/// saved version later never invokes today's solver on yesterday's input.
-pub(crate) fn alternate_math(original: &str, before: &str) -> Option<String> {
-    if before == original || before.strip_prefix(' ') == Some(original) {
-        return None;
-    }
-    let symbols = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_ascii_digit() || "=+-*/%(),.".contains(*c))
-            .collect::<String>()
-    };
-    if symbols(before) != symbols(original) {
-        return None;
-    }
-    let solved = crate::math::finish(
-        original.to_owned(),
-        crate::math::Mode::Inline(true),
-        &mut serde_json::Map::new(),
-    );
-    (solved != original).then_some(solved)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
