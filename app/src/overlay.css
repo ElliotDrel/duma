@@ -1,3 +1,5 @@
+@import "./dev.css";
+
 .stage {
   height: 100vh;
   display: flex;
@@ -23,8 +25,8 @@
   white-space: nowrap;
 }
 
-[data-channel=dev] .pill { --feedback-bg: #402469; background: #632ab0; color: #fff; border-color: #ffa467; }
-[data-channel=dev] .wave .bar:nth-child(odd) { background: #ffa467; }
+:root[data-channel=dev] .pill { background: #632ab0; color: var(--ink); border-color: var(--accent); }
+[data-channel=dev] .wave .bar:nth-child(odd) { background: var(--accent); }
 
 .secondary {
   pointer-events: none;
@@ -81,7 +83,7 @@
 .pill:has(.feedback-note) {
   display: block;
   padding: 10px;
-  background: var(--feedback-bg, #19191c);
+  background: #19191c;
   overflow: auto;
 }
 .pill:has(.feedback-note) :is(.dot, .result) { display: none; }

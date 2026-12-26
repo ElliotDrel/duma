@@ -451,10 +451,6 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Normal && Channel::current() == Channel::Prod {
         duma_core::platform::globe::restore();
     }
-    #[cfg(target_os = "macos")]
-    if startup == Startup::Smoke {
-        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-    }
     let handle = app.handle().clone();
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
@@ -584,6 +580,29 @@ fn startup_mode(channel: Channel) -> std::io::Result<(Startup, Option<std::fs::F
     Ok((startup, instance))
 }
 
+fn start_app(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::error::Error>> {
+    let result = setup(app, startup);
+    if startup == Startup::Normal {
+        return result;
+    }
+    // Close WebView2 controllers before the process unloads their native windows.
+    #[cfg(windows)]
+    for window in app.webview_windows().into_values() {
+        window.as_ref().close()?;
+    }
+    match result {
+        Ok(()) => {
+            println!("Duma startup smoke passed (engine, overlay, main window)");
+            app.handle().exit(0);
+        }
+        Err(error) => {
+            eprintln!("Duma startup smoke failed: {error}");
+            app.handle().exit(1);
+        }
+    }
+    Ok(())
+}
+
 /// Starts the desktop app or checks its startup path and exits.
 pub fn run() -> tauri::Result<()> {
     let channel = Channel::current();
@@ -614,33 +633,14 @@ pub fn run() -> tauri::Result<()> {
         builder = builder.plugin(login.build());
     }
     #[cfg(target_os = "macos")]
-    let builder = builder.plugin(tauri_nspanel::init());
+    let builder = builder
+        .activate_ignoring_other_apps(startup == Startup::Normal)
+        .plugin(tauri_nspanel::init());
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
-        .setup(move |app| {
-            let result = setup(app, startup);
-            if startup == Startup::Normal {
-                return result;
-            }
-            // Close WebView2 controllers before the process unloads their native windows.
-            #[cfg(windows)]
-            for window in app.webview_windows().into_values() {
-                window.as_ref().close()?;
-            }
-            match result {
-                Ok(()) => {
-                    println!("Duma startup smoke passed (engine, overlay, main window)");
-                    app.handle().exit(0);
-                }
-                Err(error) => {
-                    eprintln!("Duma startup smoke failed: {error}");
-                    app.handle().exit(1);
-                }
-            }
-            Ok(())
-        })
+        .setup(move |app| start_app(app, startup))
         .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![
             status,
@@ -667,22 +667,29 @@ pub fn run() -> tauri::Result<()> {
             set_shortcut_mode,
             cancel_active,
         ])
-        .build(context)?
-        .run(move |app, event| {
-            if let tauri::RunEvent::ExitRequested { ref api, .. } = event
-                && finish_feedback(app)
-            {
-                api.prevent_exit();
+        .build(context)?;
+    // Tao activates the app before setup, so apply the smoke policy before run.
+    #[cfg(target_os = "macos")]
+    let mut app = app;
+    #[cfg(target_os = "macos")]
+    if startup == Startup::Smoke {
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    app.run(move |app, event| {
+        if let tauri::RunEvent::ExitRequested { ref api, .. } = event
+            && finish_feedback(app)
+        {
+            api.prevent_exit();
+        }
+        #[cfg(target_os = "macos")]
+        match event {
+            tauri::RunEvent::Ready if channel == Channel::Dev && startup == Startup::Normal => {
+                duma_core::platform::set_dock_icon(include_bytes!("../icons/dev.png"));
             }
-            #[cfg(target_os = "macos")]
-            match event {
-                tauri::RunEvent::Ready if channel == Channel::Dev && startup == Startup::Normal => {
-                    duma_core::platform::set_dock_icon(include_bytes!("../icons/dev.png"));
-                }
-                tauri::RunEvent::Reopen { .. } => show_main(app),
-                tauri::RunEvent::Exit => duma_core::platform::globe::release(),
-                _ => {}
-            }
-        });
+            tauri::RunEvent::Reopen { .. } => show_main(app),
+            tauri::RunEvent::Exit => duma_core::platform::globe::release(),
+            _ => {}
+        }
+    });
     Ok(())
 }

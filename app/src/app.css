@@ -1,3 +1,5 @@
+@import "./dev.css";
+
 :root {
   --bg: #ffffff;
   --panel: #f6f6f8;
@@ -23,16 +25,6 @@
   }
 }
 
-:root[data-channel=dev] {
-  color-scheme: dark;
-  --bg: #2b174b;
-  --panel: #402469;
-  --ink: #fff;
-  --muted: #ddcef4;
-  --line: #76539b;
-  --accent: #ffa467;
-  --accent-ink: #271236;
-}
 [data-channel=dev] .brand img { content: url("../src-tauri/icons/dev.png"); }
 [data-channel=dev] .brand span::after { content: " (dev)"; }
 [data-channel=dev] .error { color: #ffb3a8; }

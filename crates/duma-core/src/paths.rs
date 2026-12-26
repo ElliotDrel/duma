@@ -94,19 +94,22 @@ impl Paths {
     /// All development worktrees share one OS identity, even with a data override.
     /// The OS releases the lock on exit, including a crash.
     pub fn lock_dev_instance() -> std::io::Result<std::fs::File> {
-        let base = dirs::data_local_dir()
-            .ok_or_else(|| std::io::Error::other("Missing user data directory"))?;
-        lock_instance(&base.join(Channel::Dev.data_folder()))
+        lock_instance(&Self::default_root(Channel::Dev))
     }
 
     pub fn for_channel(channel: Channel) -> Self {
         if let Some(root) = std::env::var_os("DUMA_DATA_DIR") {
             return Self { root: root.into() };
         }
-        let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
         Self {
-            root: base.join(channel.data_folder()),
+            root: Self::default_root(channel),
         }
+    }
+
+    fn default_root(channel: Channel) -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(channel.data_folder())
     }
 
     /// No account, including the first login, inherits the legacy channel root.
@@ -144,7 +147,7 @@ fn lock_instance(root: &std::path::Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .open(root.join("instance.lock"))?;
     file.try_lock().map_err(|err| match err {
-        std::fs::TryLockError::WouldBlock => std::io::Error::other("Duma (dev) is already running. Close it before starting another development build or smoke test."),
+        std::fs::TryLockError::WouldBlock => std::io::Error::other("Duma (dev) is already running. Quit it before starting another development build or smoke test."),
         std::fs::TryLockError::Error(err) => err,
     })?;
     Ok(file)
