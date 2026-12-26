@@ -1,3 +1,5 @@
+@import "./dev.css";
+
 .stage {
   height: 100vh;
   display: flex;
@@ -22,6 +24,10 @@
   font: 600 11px/14px system-ui, sans-serif;
   white-space: nowrap;
 }
+
+[data-channel=dev] .pill { background: #632ab0; color: var(--ink); border-color: var(--accent); }
+[data-channel=dev] .feedback-note textarea::placeholder { color: var(--muted); opacity: 1; }
+[data-channel=dev] .wave .bar:nth-child(odd) { background: var(--accent); }
 
 .secondary {
   pointer-events: none;

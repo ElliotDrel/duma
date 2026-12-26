@@ -37,6 +37,8 @@ While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show
 
 Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
+**Development builds.** The purple window, icon and recording pill identify Duma (dev). The installed app keeps its usual colors, shortcuts and data. Choose **Quit Duma** from the development tray or menu bar icon before launching another development build or startup test. Closing the window leaves Duma running.
+
 ## History and recovery
 
 **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.
