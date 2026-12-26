@@ -27,7 +27,8 @@ impl<'a> Rules<'a> {
         static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"(?s)\x60{3}.*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60?|",
-                r"\S*[=@/_\\+*^%<>(){}]\S*|[\w.-]+\.[\w.-]*\w+|",
+                r"\w+\([^()\r\n]*\)|<[^>\r\n]*>|",
+                r"\S*[=@/_\\+^%<>{}]\S*|[\w.-]+\.[\w.-]*\w+|",
                 r"([\pL\pN\pM]+)"
             ))
             .expect("dictionary token")
@@ -77,14 +78,7 @@ impl<'a> Rules<'a> {
                 }
             }
             if let Some((entry, until)) = hit {
-                let op = |c: char| "+-=*/^%−×÷".contains(c);
-                if text[..word.start()]
-                    .trim_end_matches([' ', '\t'])
-                    .ends_with(op)
-                    || text[until..]
-                        .trim_start_matches([' ', '\t'])
-                        .starts_with(op)
-                {
+                if !prose(&text[..word.start()], &text[until..]) {
                     continue;
                 }
                 result.push_str(&text[end..word.start()]);
@@ -96,4 +90,31 @@ impl<'a> Rules<'a> {
         result.push_str(&text[end..]);
         (result, fired)
     }
+}
+
+// Only a balanced pair around the entire shortcut can be punctuation.
+// Check outside it too, so e.g. 2 * (name) remains arithmetic.
+fn prose(before: &str, after: &str) -> bool {
+    // Accept a list marker or a spaced dash following words, never a
+    // hyphenated identifier, a numeric operand or a lone variable.
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[-*]|[\pL \t]*\pL\p{Ll}[ \t]+-)$").expect("prose separator")
+    });
+    let (before, after) = [("(", ")"), ("**", "**"), ("*", "*")]
+        .into_iter()
+        .find_map(|(open, close)| Some((before.strip_suffix(open)?, after.strip_prefix(close)?)))
+        .unwrap_or((before, after));
+    let op = |c: char| "+-=*/^%−×÷".contains(c);
+    let adjacent = |c: char| c.is_alphanumeric() || "_()<>".contains(c) || op(c);
+    if before.ends_with(adjacent)
+        || after.starts_with(adjacent)
+        || after.trim_start_matches([' ', '\t']).starts_with(op)
+    {
+        return false;
+    }
+    let left = before.trim_end_matches([' ', '\t']);
+    if !left.ends_with(op) {
+        return true;
+    }
+    SEPARATOR.is_match(left.rsplit('\n').next().unwrap_or_default().trim_start())
 }

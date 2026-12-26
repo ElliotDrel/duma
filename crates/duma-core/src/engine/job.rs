@@ -192,7 +192,7 @@ impl<P: Ports> Job<P> {
                     text = self.replace_shortcuts(text);
                     let spaced = text::join_with_before(before, &text);
                     self.step("Cursor spacing", &text, &spaced);
-                    text = self.finish_inline(spaced, self.snapshot.settings.math_dictation);
+                    text = self.finish_inline(spaced, action);
                 }
                 // Preserve results even if focus moved. Re-pasting never changes either slot.
                 let original = matches!(
@@ -303,14 +303,19 @@ impl<P: Ports> Job<P> {
         });
     }
 
-    fn log(&self, action: Action, outcome: &Outcome) {
+    fn math_enabled(&self, action: Action) -> bool {
         let settings = &self.snapshot.settings;
-        let enabled = match action {
+        match action {
             Action::SolveMath => true,
             Action::SpellCheck => settings.math_spell_check,
             Action::Dictate => settings.math_dictation,
             _ => false,
-        };
+        }
+    }
+
+    fn log(&self, action: Action, outcome: &Outcome) {
+        let settings = &self.snapshot.settings;
+        let enabled = self.math_enabled(action);
         let recovery = match outcome {
             Outcome::Failed {
                 stage: Stage::Delivery,
@@ -464,7 +469,7 @@ impl<P: Ports> Job<P> {
             let result = self
                 .snapshot
                 .session
-                .newest(self.ports.backend(), latest)
+                .newest(self.ports.backend(), latest, &self.dictionary)
                 .await;
             self.mark("newest_done");
             result
@@ -616,7 +621,7 @@ impl<P: Ports> Job<P> {
             .insert("input_equals".into(), json!(source.matches('=').count()));
         let result = self.polish("spellcheck", &source, &focus, None).await;
         self.evidence.insert("spell_input".into(), json!(source));
-        let solve = self.snapshot.settings.math_spell_check;
+        let solve = self.math_enabled(action);
         let result = result.and_then(|output| {
             if let Err(reason) = text::spell_guard(&source, &output) {
                 self.evidence.insert("guard_rejected".into(), json!(reason));
@@ -648,7 +653,7 @@ impl<P: Ports> Job<P> {
             }
             Err(error) => return Err(error),
         };
-        let output = self.finish_inline(output, solve);
+        let output = self.finish_inline(output, action);
         self.ready_edit(focus, source, output).await
     }
 
@@ -887,7 +892,8 @@ impl<P: Ports> Job<P> {
         }
     }
 
-    fn finish_inline(&mut self, text: String, enabled: bool) -> String {
+    fn finish_inline(&mut self, text: String, action: Action) -> String {
+        let enabled = self.math_enabled(action);
         let mode = math::Mode::Inline(enabled);
         if !enabled || !text.contains('=') {
             return math::finish(text, mode, &mut self.evidence);
@@ -916,7 +922,7 @@ impl<P: Ports> Job<P> {
             Err(_) => self.mark("polish_timeout"),
             Ok(Err(_)) => {}
         }
-        text::rules_cleanup(spoken)
+        self.dictionary.cleanup(spoken)
     }
 
     /// A retry has no live destination. Never capture the current field or paste.
@@ -1004,8 +1010,7 @@ impl<P: Ports> Job<P> {
                 self.note_cleanup(output_text.trim());
                 let output_text = self.replace_shortcuts(output_text.trim().to_owned());
                 Outcome::Retried {
-                    output_text: self
-                        .finish_inline(output_text, self.snapshot.settings.math_dictation),
+                    output_text: self.finish_inline(output_text, Action::Dictate),
                 }
             }
             other => other,

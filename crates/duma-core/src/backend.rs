@@ -621,6 +621,7 @@ impl Session {
         self: &Arc<Self>,
         backend: &impl Backend,
         latest: Latest,
+        dictionary: &crate::dictionary::Dictionary,
     ) -> Result<Option<SavedRun>, Error> {
         let path = if latest == Latest::Dictation {
             NEWEST_DICTATION
@@ -643,7 +644,7 @@ impl Session {
         if rows[0]["mode"] == "dictate" {
             transcript = Some(spoken.to_owned());
             if crate::text::dictation_guard(spoken, &text).is_err() {
-                text = crate::text::rules_cleanup(spoken);
+                text = dictionary.cleanup(spoken);
             }
         } else if crate::text::spell_guard(spoken, &text).is_err() {
             spoken.clone_into(&mut text);

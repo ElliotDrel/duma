@@ -120,7 +120,7 @@ fn fallback_shortcuts_never_bypass_the_original_selection_checks() {
         let w = rig.fake.world();
         assert_eq!(w.selection, "aky flow");
         assert_eq!(w.requests.len(), 1);
-        assert!(w.pastes.is_empty());
+        assert_eq!(w.pastes.len(), 0);
     }
 }
 
@@ -274,6 +274,53 @@ fn an_old_server_cannot_change_the_case_of_a_dictated_address() {
     assert_eq!(history_of(&rig)[0].polish, Some("rejected"));
 }
 
+#[tokio::test]
+async fn fallback_preserves_exact_saved_terms_on_delivery_and_audio_retry() {
+    let rig = Rig::new();
+    for term in ["iPhone", "eBay", "macOS", "npm"] {
+        save(&rig, term, None);
+    }
+    for (spoken, expected) in [
+        ("iPhone repair", "iPhone repair"),
+        ("eBay", "eBay"),
+        ("macOS, please", "macOS, please"),
+        ("npm install", "npm install"),
+        ("npmjs works", "Npmjs works"),
+        ("use npm", "Use npm"),
+    ] {
+        rig.fake.world().before.clear();
+        rig.fake.world().samples = Some(vec![0.25; 12_500]);
+        rig.fake.world().live.text = spoken.into();
+        rig.fake.world().model_error = Some(Error::Timeout);
+        rig.assert_pasted(&rig.dictate(), expected);
+        let id = history_of(&rig)[0].id;
+        rig.fake.world().model_error = None;
+        rig.fake.world().answer = "Change the intent.".into();
+        rig.engine
+            .retry_recording(id, RetryMode::Full)
+            .await
+            .unwrap();
+        let rows = history_of(&rig);
+        assert_eq!(rows[0].text, expected);
+        assert_eq!(rows[0].original.as_deref(), Some(spoken));
+        assert_eq!(rows[0].polish, Some("rejected"));
+    }
+    assert_eq!(rig.fake.world().pastes.len(), 6);
+}
+
+#[test]
+fn rejected_cloud_output_uses_the_same_saved_spelling() {
+    let rig = Rig::new();
+    save(&rig, "eBay", None);
+    rig.fake.world().newest = Some(Ok(cloud_dictation(
+        Uuid::now_v7(),
+        "eBay is down",
+        "eBay is working",
+    )));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "eBay is down");
+}
+
 #[test]
 fn timeout_expands_explicit_shortcut_without_a_second_request() {
     let rig = Rig::new();
@@ -328,7 +375,7 @@ async fn sign_out_revokes_dictionary_access_without_sharing_or_erasing_terms() {
     assert!(hints(&rig.client()).is_err());
     rig.login(B).await;
     rig.dictate();
-    assert!(rig.fake.world().keywords[0].is_empty());
+    assert_eq!(rig.fake.world().keywords[0].len(), 0);
     assert_eq!(hints(&rig.client()).unwrap(), Vec::<String>::new());
     assert!(hints(&a).is_err());
     rig.client().sign_out().await.unwrap();
