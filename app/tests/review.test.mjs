@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { changeStack, completed, draftAction, expiryDelay, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
+import { changeStack, completed, draftAction, expiryDelay, feedbackEdit, noticeDelay, reviewFeedback, reviewStatus, reviewTarget, viewedVersion } from "../src/review.ts";
 
 const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
 const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
@@ -16,6 +16,30 @@ test("both completion orders keep independent feedback targets and hide text", (
   assert.deepEqual(completed({ ...dictation, text: "private" }), { id: "d", label: "Dictation · Final · Paste sent" });
   assert.equal(completed(spelling).label, "Spelling pasted · Final");
   assert.equal(completed({ type: "listening" }), undefined);
+});
+
+test("live speech and primary messages take precedence over concurrent checks", () => {
+  const check = { ...spelling, working: true, run_id: null, label: "Spell check" };
+  const notice = { ...check, working: false, label: "Try again." };
+  for (const event of [{ type: "listening" }, { type: "hands_free" }, { type: "message", text: "No changes" }]) {
+    assert.equal(reviewStatus(event, check), event);
+    assert.equal(reviewStatus(event, notice), event);
+  }
+  assert.equal(reviewStatus({ type: "idle" }, notice), notice);
+  assert.equal(reviewStatus({ type: "idle" }, null), null);
+});
+
+test("the notice lifetime is independent of an older result and its hover grace", () => {
+  const result = add({ results: [] }, dictation);
+  const hover = changeStack(result, { type: "hover", id: "d" });
+  assert.equal(expiryDelay(changeStack(hover, { type: "leave" }), false), 2000);
+  assert.equal(noticeDelay({ type: "message", level: "error", text: "Check History" }), 4000);
+  assert.equal(noticeDelay({ type: "message", level: "info", text: "No changes" }), 4000);
+  assert.equal(noticeDelay({ ...spelling, run_id: null }), 2500);
+  assert.equal(noticeDelay({ ...dictation, run_id: null }), 900);
+  assert.equal(noticeDelay({ ...spelling, run_id: null, working: true }), null);
+  assert.equal(noticeDelay(spelling), null);
+  assert.equal(noticeDelay(dictation), null);
 });
 
 test("hover pauses expiry and the pointer stays over the same result", () => {

@@ -9,6 +9,22 @@ export type Change =
   | { type: "expire"; expected: Stack }
   | { type: "back" | "leave" };
 
+export function isListening(event: UiEvent) {
+  return event.type === "listening" || event.type === "hands_free";
+}
+
+export function reviewStatus(event: UiEvent, secondary: Extract<UiEvent, { type: "secondary" }> | null) {
+  if (isListening(event) || event.type === "message") return event;
+  return secondary ?? (event.type === "idle" ? null : event);
+}
+
+export function noticeDelay(event: UiEvent | null) {
+  if (event?.type === "message") return 4000;
+  if (event?.type === "done" && !event.run_id) return 900;
+  if (event?.type === "secondary" && !event.working && !event.run_id) return 2500;
+  return null;
+}
+
 export function completed(event: UiEvent): Result | undefined {
   if (event.type === "done" && event.run_id) {
     const delivery = event.paste_outcome === "Confirmed" ? "Pasted" : "Paste sent";

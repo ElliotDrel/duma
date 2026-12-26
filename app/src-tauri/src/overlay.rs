@@ -144,6 +144,7 @@ pub(super) fn feedback_editor(
     window: tauri::WebviewWindow,
     editing: bool,
     rows: u8,
+    notice: bool,
 ) -> Option<u8> {
     let mut hovered = None;
     if window.label() == LABEL {
@@ -156,6 +157,11 @@ pub(super) fn feedback_editor(
                 let height = (RESULT.1 + GAP) * f64::from(rows.min(3)) - GAP;
                 show_review(window.app_handle(), (RESULT.0, height));
                 hovered = hovered_result(window.app_handle(), rows);
+            } else if notice {
+                // A newer notice outlived the last result. React still owns its
+                // timeout, but no feedback row should intercept clicks.
+                *review() = None;
+                show(window.app_handle(), None);
             } else {
                 close(window.app_handle());
             }
