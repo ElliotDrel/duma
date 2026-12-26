@@ -69,14 +69,14 @@ test("the active preview, original, and delivered version have separate identiti
   assert.equal(viewedVersion({ variants: [] }, -1, false), undefined);
 });
 
-test("opening a note respects the fresh vote and never votes for a deleted draft", () => {
+test("opening a note prefers the local draft and never votes, even after its deletion", () => {
   const fresh = { version: 0, helpful: false, note: "Updated elsewhere" };
   const draft = { version: 0, helpful: true, note: "My draft" };
   const edit = feedbackEdit(fresh, null, 0);
   assert.equal(edit.next, fresh);
   assert.equal(edit.saveVote, false);
   assert.deepEqual(feedbackEdit(fresh, draft, 0), {
-    next: { ...draft, helpful: false }, saveVote: false,
+    next: draft, saveVote: false,
   });
   assert.deepEqual(feedbackEdit(null, null, 0), { next: null, saveVote: false });
   assert.deepEqual(feedbackEdit(null, draft, 0), { next: draft, saveVote: false });
