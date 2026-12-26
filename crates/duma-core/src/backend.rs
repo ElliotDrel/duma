@@ -323,6 +323,7 @@ pub(crate) struct Session {
     // Status must stay responsive while a token request is in flight.
     account: watch::Sender<Account>,
     cache: Mutex<Cache>,
+    realtime: Mutex<()>,
 }
 impl Session {
     pub(crate) fn new(refresh: Option<String>) -> Arc<Self> {
@@ -331,6 +332,7 @@ impl Session {
                 signed_in: refresh.is_some(),
                 email: None,
             }),
+            realtime: Mutex::new(()),
             cache: Mutex::new(Cache {
                 refresh,
                 ..Cache::default()
@@ -429,6 +431,12 @@ impl Session {
         let session = Arc::clone(self);
         let backend = backend.clone();
         tokio::spawn(async move {
+            // Only another microphone needs the pending realtime token.
+            // Spell check and recovery can use access as soon as it is valid.
+            let _realtime = match kind {
+                Credential::Realtime => Some(session.realtime.lock().await),
+                Credential::Access => None,
+            };
             let mut cache = session.cache.lock().await;
             if kind == Credential::Realtime
                 && let Some(token) = &cache.secret
@@ -440,14 +448,22 @@ impl Session {
             if kind == Credential::Access {
                 return Ok(access);
             }
-            let response = backend
-                .send(TOKEN, Some(&access), None)
-                .await
-                .inspect_err(|error| {
-                    if *error == Error::Unauthorized {
-                        cache.access = None;
-                    }
-                })?;
+            drop(cache);
+            let response = backend.send(TOKEN, Some(&access), None).await;
+            let mut cache = session.cache.lock().await;
+            // Sign-out or a credential change during fetch invalidates this reply.
+            if cache
+                .access
+                .as_ref()
+                .is_none_or(|token| token.value != access)
+            {
+                return Err(Error::Unauthorized);
+            }
+            let response = response.inspect_err(|error| {
+                if *error == Error::Unauthorized {
+                    cache.access = None;
+                }
+            })?;
             let secret: Token = serde_json::from_value(response).map_err(|_| Error::Other)?;
             let value = secret.value.clone();
             cache.secret = Some(secret);
@@ -476,7 +492,14 @@ impl Session {
         on_access();
         let result = backend.send(path, Some(&access), body).await;
         if matches!(result, Err(Error::Unauthorized)) {
-            self.cache.lock().await.access = None;
+            let mut cache = self.cache.lock().await;
+            if cache
+                .access
+                .as_ref()
+                .is_some_and(|token| token.value == access)
+            {
+                cache.access = None;
+            }
         }
         result
     }

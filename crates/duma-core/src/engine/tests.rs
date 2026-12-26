@@ -33,6 +33,7 @@ struct World {
     refresh_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     cleared: Option<mpsc::Sender<()>>,
     token_error: Option<Error>,
+    secret_wait: Option<(mpsc::Sender<()>, oneshot::Receiver<()>)>,
     first_access_ttl: Option<i64>,
     secret_ttl: Option<i64>,
     newest: Option<Result<Value, Error>>,
@@ -100,7 +101,7 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        let reply = self.wait_for_model(path).await?;
+        let reply = self.wait_for_server(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             let wait = self.world().refresh_wait.take();
             if let Some((started, resume)) = wait {
@@ -1262,6 +1263,55 @@ fn rejected_refresh_clears_session() {
 }
 
 #[test]
+fn pending_speech_token_never_blocks_spell_check_or_recovery() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let rig = Rig::configure(tempfile::tempdir().unwrap(), |w| {
+        w.secret_wait = Some((started, wait));
+        w.selection = "helo world".into();
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.press(Action::SpellCheck);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), "new text", "New text.")));
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "New text.");
+    assert_eq!(rig.fake.world().secrets, 0);
+    resume.send(()).unwrap();
+    rig.assert_pasted(&rig.dictate(), " Hello, world!");
+    assert_eq!(rig.runs().len(), 3);
+    let w = rig.fake.world();
+    assert_eq!((w.refreshes, w.secrets, w.requests.len()), (1, 1, 2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_discards_a_late_speech_token() {
+    let (started, waiting) = mpsc::channel();
+    let (resume, wait) = oneshot::channel();
+    let backend = Fake::default();
+    backend.world().secret_wait = Some((started, wait));
+    backend.world().keychain = Some("test-session".into());
+    let session = backend::Session::new(backend.load().unwrap());
+    let fetch = tokio::spawn({
+        let session = Arc::clone(&session);
+        let backend = backend.clone();
+        async move { session.secret(&backend).await }
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), session.sign_out(&backend))
+        .await
+        .unwrap()
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(fetch.await.unwrap().is_err());
+    assert!(matches!(
+        session.secret(&backend).await,
+        Err(Error::SignedOut)
+    ));
+    assert!(backend.world().keychain.is_none());
+}
+
+#[test]
 fn secret_prefetched_once_and_replaced_near_expiry() {
     for (ttl, expected) in [(600, 1), (60, 2)] {
         let (tx, rx) = mpsc::channel();
@@ -2038,7 +2088,14 @@ enum Block {
     Model,
 }
 impl Fake {
-    async fn wait_for_model(&self, path: &str) -> Result<Option<String>, Error> {
+    async fn wait_for_server(&self, path: &str) -> Result<Option<String>, Error> {
+        if path == "/functions/v1/token" {
+            let wait = self.world().secret_wait.take();
+            if let Some((started, resume)) = wait {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
+        }
         if path != "/functions/v1/polish" {
             return Ok(None);
         }
