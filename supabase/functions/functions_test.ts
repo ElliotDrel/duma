@@ -625,9 +625,9 @@ Deno.test("selection literals stay outside provider input and never persist as m
   const preserve =
     /Keep every supplied __DUMA_KEEP_n__ token exactly as written, once and in its original order/;
   assert.match(calls[2].body.instructions, preserve);
-  const math = prompt("spellcheck", "__DUMA_KEEP_0__ 2+2=", {
-    math_mode: true,
-  });
+  const literal = "__DUMA_KEEP_0__ 2+2=";
+  assert.doesNotMatch(prompt("spellcheck", literal, {}).instructions, preserve);
+  const math = prompt("spellcheck", literal, { math_mode: true }, true);
   assert.match(math.instructions, preserve);
   assert.match(math.instructions, /Never solve/);
   assert.equal(data.text, "the " + ref);

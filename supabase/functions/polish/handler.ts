@@ -124,7 +124,7 @@ export async function polish(request: Request, ctx: Context) {
   };
   const call = trace("responses", {
     model,
-    ...prompt(mode, protectedText.input, context),
+    ...prompt(mode, protectedText.input, context, protectedText.input !== text),
     reasoning: { effort: "none" },
     store: true,
   });

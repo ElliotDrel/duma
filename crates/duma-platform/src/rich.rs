@@ -152,13 +152,21 @@ fn project(bytes: &[u8], source: &str, output: &str) -> Option<Vec<u8>> {
     if rtf.len() > MAX_BYTES {
         return None;
     }
-    let bytes = rtf.to_vec();
-    let decoded = decode(&bytes)?;
-    #[cfg(test)]
-    if !decoded.isEqualToAttributedString(&result) {
-        eprintln!("Synthetic RTF changed during export: {result:?} -> {decoded:?}");
+    let mut bytes = rtf.to_vec();
+    if decode(&bytes)?.isEqualToAttributedString(&result) {
+        return Some(bytes);
     }
-    decoded.isEqualToAttributedString(&result).then_some(bytes)
+    // AppKit can add this paragraph style when none was set. Remove only
+    // that exact line and recheck every attribute on the bytes we return.
+    let paragraph = b"\n\\pard\\tx560\\tx1120\\tx1680\\tx2240\\tx2800\\tx3360\\tx3920\\tx4480\
+                      \\tx5040\\tx5600\\tx6160\\tx6720\\pardirnatural\\partightenfactor0\n";
+    let start = bytes
+        .windows(paragraph.len())
+        .position(|line| line == paragraph)?;
+    bytes.drain(start + 1..start + paragraph.len());
+    decode(&bytes)?
+        .isEqualToAttributedString(&result)
+        .then_some(bytes)
 }
 
 impl Focus {
@@ -218,6 +226,38 @@ mod tests {
                     .isEqualToAttributedString(&decode(expected).unwrap())
             );
             assert!(project(original, "other", "the world").is_none());
+        });
+    }
+
+    #[test]
+    fn preserves_underlining_and_links_with_or_without_a_paragraph_style() {
+        autoreleasepool(|_| {
+            for paragraph in ["", r"\pard\qc\li720\partightenfactor0"] {
+                let original = [
+                    r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}{\colortbl;\red255\green0\blue0;}",
+                    paragraph,
+                    r"\f0\fs24\ul\ulc1 teh\ulnone  ",
+                    r#"{\field{\*\fldinst HYPERLINK "https://example.invalid/a"}{\fldrslt link}}}"#,
+                ]
+                .concat();
+                let expected = decode(original.replace("teh", "the").as_bytes()).unwrap();
+                let mapped = project(original.as_bytes(), "teh link", "the link").unwrap();
+                assert!(
+                    decode(&mapped)
+                        .unwrap()
+                        .isEqualToAttributedString(&expected)
+                );
+                assert!(project(original.as_bytes(), "teh link", "teh lank").is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_edits_across_style_boundaries() {
+        autoreleasepool(|_| {
+            let original = br"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\f0\fs24\b te\b0\i h}";
+            assert!(project(original, "teh", "the").is_none());
+            assert!(project(original, "teh", "teach").is_none());
         });
     }
 }

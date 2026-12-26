@@ -24,10 +24,11 @@ export function prompt(
   mode: "dictate" | "spellcheck",
   text: string,
   context: PromptContext,
+  masked = false,
 ) {
   if (mode === "spellcheck") {
     let instructions = SPELL_CHECK_PROMPT;
-    if (text.includes("__DUMA_KEEP_")) {
+    if (masked) {
       instructions +=
         "\nKeep every supplied __DUMA_KEEP_n__ token exactly as written, once and in its original order. Never add tokens.";
     }
