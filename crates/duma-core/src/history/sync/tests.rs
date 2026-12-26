@@ -83,7 +83,9 @@ impl Backend for Service {
             .filter(|r| r["owner"] == owner && r["seq"].as_u64() > body["since_seq"].as_u64())
             .collect();
         rows.sort_by_key(|r| r["seq"].as_u64());
-        Ok(json!({"owner":owner,"rows":rows}))
+        let more = rows.len() > 1;
+        rows.truncate(1);
+        Ok(json!({"owner":owner,"rows":rows,"more":more}))
     }
 }
 
@@ -233,14 +235,14 @@ fn concurrent_edits_survive_old_ack_and_out_of_order_delivery() -> Result<()> {
     settings(&p, &original, &enabled, || Ok(()), || Ok(()))?;
     let older = pending(&p)?.1;
     settings(&p, &enabled, &original, || Ok(()), || Ok(()))?;
-    receive(&p, &older, &older)?;
+    receive(&p, &older, &older, true)?;
     let newer = pending(&p)?.1;
     assert_eq!(newer.len(), 1);
     let other = tempfile::tempdir()?;
     let q = profile(&other, owner);
-    receive(&q, &[], &newer)?;
-    assert!(!receive(&q, &[], &older)?);
-    assert!(!receive(&q, &[], &newer)?);
+    receive(&q, &[], &newer, true)?;
+    assert!(!receive(&q, &[], &older, true)?);
+    assert!(!receive(&q, &[], &newer, true)?);
     let mut actual = enabled;
     restore(&q, &mut actual)?;
     assert!(!actual.math_spell_check);
@@ -347,7 +349,7 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             data,
             seq: 0,
         });
-        receive(&p, &[], &rows)?;
+        receive(&p, &[], &rows, true)?;
         let reopened = profile(&dir, owner);
         for latest in [
             crate::backend::Latest::Dictation,
@@ -406,7 +408,7 @@ fn reject_incomplete_attachment_set_without_leaving_an_orphan() -> Result<()> {
         kind: "feedback".into(),
         data: json!({"feedback":{"helpful":true,"note":"","attachments":[{"id":id,"name":"a.txt"},{"id":missing,"name":"b.txt"}]},"files":{(id.to_string()):"YQ=="}}),
     };
-    assert!(receive(&paths, &[], &[row]).is_err());
+    assert!(receive(&paths, &[], &[row], true).is_err());
     assert!(history::attachment(&paths, run, id).is_err());
     assert!(super::submitted(&paths, run)?.is_none());
     Ok(())
@@ -425,5 +427,34 @@ fn rate_with_draft(writer: &Paths, id: Uuid, note: &Feedback) -> Result<()> {
     )?;
     history::submit_feedback(writer, id, note, history::Submission::Rating)?;
     assert_eq!(history::require_run(writer, id)?.draft.as_ref(), Some(note));
+    Ok(())
+}
+
+#[test]
+fn interrupted_dictionary_pages_never_enable_partial_rules() -> Result<()> {
+    use crate::dictionary::Dictionary;
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let entry = |term: &str, seq| super::Row {
+        kind: "dictionary".into(),
+        id: Uuid::now_v7(),
+        revision: Uuid::now_v7(),
+        seq,
+        data: json!({"entry":{"term":term,"alias":"localkey","learned_from":null}}),
+    };
+    receive(&paths, &[], &[entry("Alpha", 1)], false)?;
+    let reopened = profile(&dir, owner);
+    assert_eq!(
+        Dictionary::load(&reopened.root)?.apply("localkey").0,
+        "localkey"
+    );
+    assert!(pending(&reopened)?.1.is_empty());
+    receive(&reopened, &[], &[entry("Bravo", 2)], true)?;
+    assert_eq!(
+        Dictionary::load(&reopened.root)?.apply("localkey").0,
+        "localkey"
+    );
+    assert_eq!(Dictionary::sync_changes(&reopened.root)?.len(), 2);
     Ok(())
 }

@@ -43,10 +43,10 @@ begin
         select kind,id,revision,data,seq
         from public.writing_state where owner=account and channel=scope
             and seq>since_seq and kind<>'event' and
-            (kind in ('setting','dictionary') or id in (select id from recent)
+            (kind in ('setting','dictionary','choice','feedback') or id in (select id from recent)
              or (kind='run' and id in (
                 select (data->>'run')::uuid from public.writing_state
-                where owner=account and channel=scope and kind='choice' and id in (select id from recent))))
+                where owner=account and channel=scope and kind='choice')))
         order by seq limit 64
     ), sized as (
         select *,sum(octet_length(data::text)) over (order by seq) as bytes from page

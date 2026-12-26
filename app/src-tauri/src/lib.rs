@@ -109,8 +109,8 @@ async fn recent_history(
     limit: usize,
 ) -> CommandResult<Vec<history::HistoryItem>> {
     let engine = engine.scoped(epoch);
-    engine.request_history(limit);
     engine.flush_log();
+    engine.request_history(limit);
     engine
         .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
         .map_err(err)

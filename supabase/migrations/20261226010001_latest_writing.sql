@@ -11,8 +11,10 @@ with candidate as (
     where w.owner=auth.uid() and w.channel=scope and w.kind='run'
       and w.data#>>'{evidence,target,secure}' is distinct from 'true'
       and w.data#>>'{evidence,source_run_id}' is null
-      and (not dictation or (w.data#>>'{run,action}'='dictate'
-          and w.data#>>'{evidence,transcript,text}' is not null))
+      and (not dictation or w.data#>>'{run,action}'='dictate')
+      and (w.data#>>'{run,action}' <> 'dictate'
+          or nullif(btrim(w.data#>>'{evidence,transcript,text}'),'') is not null)
+      and w.data#>>'{evidence,target_at_paste,secure}' is distinct from 'true'
       and (w.data#>>'{run,outcome,status}'='completed' or (
          w.id=local_timeout and w.data#>>'{run,outcome,status}'='failed'
          and w.data#>>'{run,outcome,stage}' in ('polish','spell_check') and r.output is not null))

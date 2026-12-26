@@ -45,7 +45,7 @@ A failed check returns Duma's JSON error. Only database writes use the
 
 ## Writing sync
 
-The additive writing_state table has RLS enabled and no direct client grants. Both RPCs derive the owner from the verified JWT. sync_writing checks the expected account, separates development and production, commits each batch atomically and returns a paginated delta. Each submitted screenshot is embedded as Base64 in the private feedback row with its version, so there are no public URLs or separate object-store credentials. latest_writing requires a terminal desktop record. The original runs and openai_calls tables and RPCs remain compatible with older clients.
+The additive writing_state table has RLS enabled and no direct client grants. Both RPCs derive the owner from the verified JWT. sync_writing checks the expected account, separates development and production, commits each batch atomically and returns a paginated delta. Each approved submitted attachment (PNG screenshots and UTF-8 .txt or .md files, 8 MiB combined) is embedded as Base64 in the private feedback row with its version, so there are no public URLs or separate object-store credentials. latest_writing requires a terminal desktop record. The original runs and openai_calls tables and RPCs remain compatible with older clients.
 
 Apply the two writing migrations before enabling the new client in a release. Without them sync will report delays and recovery uses local records. Test migrations only in a disposable database with synthetic auth users using the assertions in [writing_sync.sql](tests/writing_sync.sql). No live database updates are part of this change.
 

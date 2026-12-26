@@ -107,6 +107,11 @@ pub(super) fn submit(
     purpose: super::Submission,
 ) -> Result<()> {
     let data = json!({"feedback":feedback,"version":version});
+    // Leave room for Base64, JSON escaping and the request envelope.
+    ensure!(
+        data.to_string().len() <= 1024 * 1024,
+        "Feedback is too long. Shorten the note or keep it local."
+    );
     let mut db = open(paths)?;
     let tx = db.transaction()?;
     stage(&tx, "feedback", id, Uuid::now_v7(), &data)?;
@@ -280,11 +285,11 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
 
 pub(crate) fn cache_latest(paths: &Paths, records: Vec<Value>) -> Result<()> {
     let rows: Vec<Row> = serde_json::from_value(Value::Array(records))?;
-    receive(paths, &[], &rows)?;
+    receive(paths, &[], &rows, false)?;
     Ok(())
 }
 
-fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
+fn receive(paths: &Paths, sent: &[Row], rows: &[Row], complete: bool) -> Result<bool> {
     let mut db = open(paths)?;
     let tx = db.transaction()?;
     for r in sent {
@@ -294,7 +299,7 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
     }
     let mut changed = false;
     let mut incoming = files::Incoming::default();
-    let mut terms = vec![];
+
     for row in rows {
         let id = row.id.to_string();
         let revision = row.revision.to_string();
@@ -325,23 +330,50 @@ fn receive(paths: &Paths, sent: &[Row], rows: &[Row]) -> Result<bool> {
             "setting" => ensure!(data["enabled"].is_boolean(), "invalid preference"),
             "dictionary" => {
                 ensure!(data.get("entry").is_some(), "missing term");
-                terms.push((row.id, row.revision, data["entry"].clone()));
             }
             _ => continue,
         }
         tx.execute(
-            "INSERT OR REPLACE INTO writing VALUES(?1,?2,?3,?4,0)",
+            "INSERT OR REPLACE INTO writing VALUES(?1,?2,?3,?4,CASE WHEN ?1='dictionary' THEN 2 ELSE 0 END)",
             params![row.kind, id, revision, data.to_string()],
         )?;
         changed = true;
     }
-    Dictionary::apply_sync(&paths.root, terms)?;
+    if complete && publish_dictionary(paths, &tx)? {
+        changed = true;
+    }
     if let Some(seq) = rows.iter().map(|r| r.seq).max() {
         tx.execute("INSERT INTO offsets VALUES('cursor',?1) ON CONFLICT(file) DO UPDATE SET pos=max(pos,excluded.pos)",[seq])?;
     }
     tx.commit()?;
     incoming.commit();
     Ok(changed)
+}
+
+// dirty=2 is a downloaded entry held until the last page. Survives a restart,
+// never uploads, and cannot activate a shortcut ahead of a conflicting entry.
+fn publish_dictionary(paths: &Paths, db: &Connection) -> Result<bool> {
+    let mut q =
+        db.prepare("SELECT id,revision,data FROM writing WHERE kind='dictionary' AND dirty=2")?;
+    let mut rows = q.query([])?;
+    let mut terms = vec![];
+    while let Some(row) = rows.next()? {
+        let data: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        terms.push((
+            Uuid::parse_str(&row.get::<_, String>(0)?)?,
+            Uuid::parse_str(&row.get::<_, String>(1)?)?,
+            data["entry"].clone(),
+        ));
+    }
+    if terms.is_empty() {
+        return Ok(false);
+    }
+    Dictionary::apply_sync(&paths.root, terms)?;
+    db.execute(
+        "UPDATE writing SET dirty=0 WHERE kind='dictionary' AND dirty=2",
+        [],
+    )?;
+    Ok(true)
 }
 
 const RPC: &str = "/rest/v1/rpc/sync_writing";
@@ -395,14 +427,12 @@ async fn exchange(
         if page.is_some() {
             page = rows.last().map(|r| r.seq);
         }
-        if rows.is_empty() && batch.is_empty() {
-            return Ok(());
-        }
+        ensure!(!fetch || !rows.is_empty(), "empty sync page");
         let root = paths.clone();
         let active = Arc::clone(session);
         if tokio::task::spawn_blocking(move || {
             let _lease = active.lease(Some(owner))?;
-            let changed = receive(&root, &batch, &rows)?;
+            let changed = receive(&root, &batch, &rows, !fetch)?;
             if expanded {
                 open(&root)?.execute(
                     "INSERT OR REPLACE INTO offsets VALUES('limit',?1)",

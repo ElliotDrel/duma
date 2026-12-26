@@ -10,14 +10,22 @@ import { History, Sidebar, type Page } from "./History";
 const { mac, display } = keyboard;
 
 function useLoad<T>(name: string, request: () => Promise<T>) {
-  const [value, setValue] = useState<T | null>(null);
+  const [value, assign] = useState<T | null>(null);
+  const generation = useRef(0);
+  function setValue(next: T) {
+    generation.current++;
+    assign(next);
+  }
   const [error, setError] = useState("");
   const load = useCallback(async () => {
+    const token = ++generation.current;
     try {
-      setValue(await request());
+      const data = await request();
+      if (token !== generation.current) return;
+      assign(data);
       setError("");
     } catch (reason) {
-      setError(String(reason));
+      if (token === generation.current) setError(String(reason));
     }
   }, [request]);
   useEffect(() => { void load(); }, [load]);
@@ -55,7 +63,7 @@ export function App() {
   const writes = useRef(Promise.resolve());
 
   useEffect(() => {
-    const synced = listen("duma://synced", () => { void writes.current.then(reload); });
+    const synced = listen("duma://synced", () => { const tail = writes.current; void tail.then(() => { if (tail === writes.current) return reload(); }); });
     const pages = listen<Page>("duma://page", e => setPage(e.payload));
     const preferences = (e: KeyboardEvent) => {
       if (mac && e.metaKey && e.key === ",") {
