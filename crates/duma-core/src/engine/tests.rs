@@ -997,6 +997,20 @@ fn paste_raw_keeps_text_on_clipboard_in_the_current_app() {
 }
 
 #[test]
+fn cached_paste_does_not_wait_for_unrelated_log_writes() {
+    let rig = Rig::new();
+    rig.assert_pasted(&rig.dictate(), "Hello, world!");
+    rig.engine.flush_log();
+    rig.fake.world().newest = Some(Err(Error::Offline));
+    let resume = rig.engine.log.pause();
+    rig.press(Action::PasteRaw);
+    rig.assert_pasted(&rig.finish(), "hello world");
+    rig.press(Action::PasteLast);
+    rig.assert_pasted(&rig.finish(), "Hello, world!");
+    drop(resume);
+}
+
+#[test]
 fn paste_last_uses_most_recent_result() {
     let rig = Rig::new();
     rig.dictate();
