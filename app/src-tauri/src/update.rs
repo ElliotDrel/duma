@@ -14,10 +14,14 @@ const QUIET_PERIOD: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 const RELEASES: &str = "https://github.com/ElliotDrel/duma/releases";
 
+fn release_notes_url() -> String {
+    format!("{RELEASES}/tag/v{}", duma_core::APP_VERSION)
+}
+
 #[tauri::command]
 pub(super) async fn release_notes(app: AppHandle) -> Result<(), String> {
     app.opener()
-        .open_url(RELEASES, None::<&str>)
+        .open_url(release_notes_url(), None::<&str>)
         .map_err(super::err)
 }
 
@@ -185,6 +189,17 @@ mod tests {
             );
         }
         assert_eq!(reserve_if_idle(|| Ok(false), || None::<()>).unwrap(), None);
+    }
+
+    #[test]
+    fn release_notes_target_the_running_app_tag() {
+        assert_eq!(
+            release_notes_url(),
+            concat!(
+                "https://github.com/ElliotDrel/duma/releases/tag/v",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
     }
 
     #[test]
