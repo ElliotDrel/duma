@@ -357,6 +357,24 @@ pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryI
     Ok(find(paths, id)?.filter(|item| item.paste_source == PasteSource::Local))
 }
 
+/// Only a previously eligible, in-memory result can survive a log read failure.
+/// Never substitute the cached final text for a version the writer selected.
+pub(crate) fn cached_paste(
+    paths: &Paths,
+    id: Uuid,
+    latest: Latest,
+) -> io::Result<Option<HistoryItem>> {
+    match local_paste(paths, id) {
+        Err(_)
+            if latest == Latest::Dictation
+                || !versions::choices(paths)?.contains_key(&id.to_string()) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
     // Hide cancelled selections but retain the record for exact Paste last checks.
     read(paths, limit.max(1), None, |item| {
