@@ -32,6 +32,7 @@ pub(super) struct Capture {
 pub(super) fn read(
     desktop: &impl Ports,
     settings: &Settings,
+    session: &crate::backend::Session,
     steps: &mut duma_platform::ClipboardTimings,
 ) -> Capture {
     let started = Instant::now();
@@ -42,56 +43,57 @@ pub(super) fn read(
     let mut method = "accessibility";
     let empty = "Select some text first.";
     let unreadable = "Couldn't read the selection. Select it again.";
-    let (status, source) =
-        if settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref()) {
-            (
-                "excluded",
-                Err(anyhow!(
-                    "Selection shortcuts are unavailable in excluded apps."
-                )),
-            )
-        } else if focus.info.is_secure {
-            ("secure", Err(anyhow!("Cannot check a password field.")))
-        } else if !desktop.trusted() {
-            (
-                "permission_denied",
-                Err(anyhow!("Allow Accessibility access to read selections.")),
-            )
-        } else if focus.lookup == "app_changed" {
-            ("focus_changed", Err(anyhow!(unreadable)))
-        } else if focus.lookup == "ax_cannot_complete"
-            || focus
-                .read_error
-                .as_deref()
-                .is_some_and(|s| s.contains("not responding"))
-        {
-            ("timeout", Err(anyhow!(unreadable)))
-        } else if focus.read_error.is_some() {
-            ("read_failed", Err(anyhow!(unreadable)))
-        } else if state.selection.is_some_and(|(_, n)| n == 0) {
-            ("empty", Err(anyhow!(empty)))
-        } else if let Some(text) = state
-            .selected_text
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            ("selected", Ok(text.clone()))
-        } else if let Some(text) = state.range_text().filter(|s| !s.trim().is_empty()) {
-            method = "accessibility_range";
-            ("selected", Ok(text.to_owned()))
-        } else if state.selection.is_none() {
-            ("unreadable", Err(anyhow!(unreadable)))
-        } else if text::is_terminal(&focus.app) {
-            ("copy_prohibited", Err(anyhow!(unreadable)))
-        } else {
-            method = "clipboard";
-            match desktop.copy_selection(&focus, &mut copy, steps) {
-                Ok(Some(s)) if !s.trim().is_empty() => ("selected", Ok(s)),
-                Ok(_) if state.selected_text.is_some() => ("whitespace", Err(anyhow!(empty))),
-                Ok(_) => ("copy_empty", Err(anyhow!(unreadable))),
-                Err(error) => ("copy_failed", Err(error.context(unreadable))),
-            }
-        };
+    let (status, source) = if session.account().revoked {
+        ("signed_out", Err(anyhow!(crate::backend::SIGN_IN)))
+    } else if settings.is_excluded(focus.app.app_name.as_deref(), focus.app.app_id.as_deref()) {
+        (
+            "excluded",
+            Err(anyhow!(
+                "Selection shortcuts are unavailable in excluded apps."
+            )),
+        )
+    } else if focus.info.is_secure {
+        ("secure", Err(anyhow!("Cannot check a password field.")))
+    } else if !desktop.trusted() {
+        (
+            "permission_denied",
+            Err(anyhow!("Allow Accessibility access to read selections.")),
+        )
+    } else if focus.lookup == "app_changed" {
+        ("focus_changed", Err(anyhow!(unreadable)))
+    } else if focus.lookup == "ax_cannot_complete"
+        || focus
+            .read_error
+            .as_deref()
+            .is_some_and(|s| s.contains("not responding"))
+    {
+        ("timeout", Err(anyhow!(unreadable)))
+    } else if focus.read_error.is_some() {
+        ("read_failed", Err(anyhow!(unreadable)))
+    } else if state.selection.is_some_and(|(_, n)| n == 0) {
+        ("empty", Err(anyhow!(empty)))
+    } else if let Some(text) = state
+        .selected_text
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        ("selected", Ok(text.clone()))
+    } else if let Some(text) = state.range_text().filter(|s| !s.trim().is_empty()) {
+        method = "accessibility_range";
+        ("selected", Ok(text.to_owned()))
+    } else if state.selection.is_none() {
+        ("unreadable", Err(anyhow!(unreadable)))
+    } else if text::is_terminal(&focus.app) {
+        ("copy_prohibited", Err(anyhow!(unreadable)))
+    } else {
+        method = "clipboard";
+        match desktop.copy_selection(&focus, &mut copy, steps) {
+            Ok(Some(s)) if !s.trim().is_empty() => ("selected", Ok(s)),
+            Ok(_) if state.selected_text.is_some() => ("whitespace", Err(anyhow!(empty))),
+            Ok(_) => ("copy_empty", Err(anyhow!(unreadable))),
+            Err(error) => ("copy_failed", Err(error.context(unreadable))),
+        }
+    };
     let trace = json!({"method":method,"status":status,"copy":copy,
         "placeholder":state.selected_text.as_ref().is_some_and(|s|s.trim().is_empty()&&!s.is_empty()),
         "length_utf16":source.as_deref().ok().map(duma_platform::utf16_len),
