@@ -1,6 +1,7 @@
 //! Protect document literals from edits, even with a server that ignores masking. Require an ordered,
 //! complete set of markers. A malformed response never reaches the clipboard.
 use crate::math;
+use crate::text::LITERAL;
 use anyhow::{Result, ensure};
 use regex::Regex;
 use std::fmt::Write;
@@ -8,29 +9,12 @@ use std::sync::LazyLock;
 
 pub(super) const PREFIX: &str = "__DUMA_KEEP_";
 const INVALID: &str = "A link, reference or code fragment changed. Nothing was replaced.";
-static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?x)
-    ```(?s:.*?)```|`[^`\n]+`
-    |\[[^\]\r\n]*\]\((?:\\.|[^\s()\\]|\([^()\s]*\))+\)
-    |[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+
-    |["'](?:[A-Za-z]:\\|\\\\|~?/|\.\.?/)[^"'\r\n]+["']
-    |(?:[A-Za-z]:\\|\\\\|~/|\.\.?/|\B/[A-Za-z_.]|[A-Za-z_][\w.-]*/(?:[\w.-]+/|[\w-]+\.[\w-]+))[^\s"<>]*
-    |\b[\w.+-]+@[\w.-]+\.\w+\b
-    |\b[\w-]*[_][\w-]+\b
-    |\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b
-    |\b[A-Za-z0-9_]{20,}\b
-"#,
-    )
-    .expect("literal patterns")
-});
-
 pub(super) struct Protected<'a> {
-    pub text: String,
+    text: String,
     entries: Vec<&'a str>,
 }
 
-/// Offsets refer to the original plain selection, which existing servers
+/// Offsets refer to the original plain input, which existing servers
 /// already accept. Never persist model placeholders as a user's result.
 pub(super) fn ranges(source: &str) -> Vec<(usize, usize)> {
     let mut byte = 0;
@@ -65,48 +49,10 @@ impl<'a> Protected<'a> {
     pub(super) fn corrected(&self, output: &str) -> Result<String> {
         let candidate = Protected::new(output)?;
         ensure!(candidate.entries == self.entries, INVALID);
-        layout(&self.text, &candidate.text)
+        self.restore(&layout(&self.text, &candidate.text)?)
     }
 
-    /// Expand model markers before math. A private-use mask of the same
-    /// UTF-16 length keeps History highlights aligned with restored links.
-    pub(super) fn finish(
-        &self,
-        output: &str,
-        mode: math::Mode,
-        evidence: &mut serde_json::Map<String, serde_json::Value>,
-    ) -> Result<String> {
-        const MASK: char = '\u{e000}';
-        let restored = self.restore(output)?;
-        if self.entries.is_empty() || matches!(mode, math::Mode::Inline(false)) {
-            return Ok(math::finish(restored, mode, evidence));
-        }
-        ensure!(!restored.contains(MASK), INVALID);
-        let mut masked = String::new();
-        let mut offset = 0;
-        for m in LITERAL.find_iter(&restored) {
-            masked.push_str(&restored[offset..m.start()]);
-            masked.extend(std::iter::repeat_n(MASK, m.as_str().encode_utf16().count()));
-            offset = m.end();
-        }
-        masked.push_str(&restored[offset..]);
-        let solved = math::finish(masked, mode, evidence);
-        let mut result = String::new();
-        let mut rest = solved.as_str();
-        for entry in &self.entries {
-            let (head, tail) = rest
-                .split_once(MASK)
-                .ok_or_else(|| anyhow::anyhow!(INVALID))?;
-            result.push_str(head);
-            result.push_str(entry);
-            let skip = (entry.encode_utf16().count() - 1) * MASK.len_utf8();
-            rest = tail.get(skip..).ok_or_else(|| anyhow::anyhow!(INVALID))?;
-        }
-        result.push_str(rest);
-        Ok(result)
-    }
-
-    pub(super) fn restore(&self, output: &str) -> Result<String> {
+    fn restore(&self, output: &str) -> Result<String> {
         let mut rest = output;
         let mut text = String::new();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -132,6 +78,66 @@ impl<'a> Protected<'a> {
         );
         Ok(text)
     }
+}
+
+/// The dictionary can add its own links or addresses after spelling.
+/// Mask the final text, keeping UTF-16 offsets identical for History.
+pub(super) fn finish(
+    text: String,
+    mode: math::Mode,
+    evidence: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<String> {
+    const MASK: char = '\u{e000}';
+    if !LITERAL.is_match(&text) {
+        return Ok(math::finish(text, mode, evidence));
+    }
+    ensure!(!text.contains(MASK), INVALID);
+    let mut entries = Vec::new();
+    let mut masked = String::new();
+    let mut offset = 0;
+    for m in LITERAL.find_iter(&text) {
+        let length = m.as_str().encode_utf16().count();
+        masked.push_str(&text[offset..m.start()]);
+        masked.extend(std::iter::repeat_n(MASK, length));
+        entries.push((m.as_str(), length));
+        offset = m.end();
+    }
+    masked.push_str(&text[offset..]);
+    let solved = math::finish(masked, mode, evidence);
+    let mut result = String::new();
+    let mut rest = solved.as_str();
+    for (entry, length) in entries {
+        let (head, tail) = rest
+            .split_once(MASK)
+            .ok_or_else(|| anyhow::anyhow!(INVALID))?;
+        result.push_str(head);
+        result.push_str(entry);
+        let skip = (length - 1) * MASK.len_utf8();
+        rest = tail.get(skip..).ok_or_else(|| anyhow::anyhow!(INVALID))?;
+    }
+    result.push_str(rest);
+    Ok(result)
+}
+
+/// Snapshot a branch after delivery so restoring a version never invokes
+/// today's solver or dictionary on yesterday's text.
+pub(super) fn alternate_math(original: &str, before: &str) -> Option<String> {
+    if before == original || before.strip_prefix(' ') == Some(original) {
+        return None;
+    }
+    if !math::same_written_equations(
+        &LITERAL.replace_all(before, "\u{e000}"),
+        &LITERAL.replace_all(original, "\u{e000}"),
+    ) {
+        return None;
+    }
+    let solved = finish(
+        original.to_owned(),
+        math::Mode::Inline(true),
+        &mut serde_json::Map::new(),
+    )
+    .ok()?;
+    (solved != original).then_some(solved)
 }
 
 const LAYOUT: &str = "The paragraph layout changed. Nothing was replaced.";
@@ -187,15 +193,22 @@ mod tests {
     #[test]
     fn answer_offsets_follow_the_restored_reference() {
         let source = "[same](https://a.test/3+4=) 3+4=";
-        let p = Protected::new(source).unwrap();
         let mut evidence = serde_json::Map::new();
-        let out = p
-            .finish(&p.text, math::Mode::Selection, &mut evidence)
-            .unwrap();
+        let out = finish(source.into(), math::Mode::Selection, &mut evidence).unwrap();
         assert_eq!(out, format!("{source}7"));
         let n = source.encode_utf16().count();
         assert_eq!(evidence["math_ranges"], serde_json::json!([[n, n + 1]]));
         assert_eq!(evidence["math_undo"], serde_json::json!([[[n, n + 1, ""]]]));
+    }
+    #[test]
+    fn alternate_versions_compare_equations_outside_document_literals() {
+        let before = " The [email](https://test.example/3+4=) total 2+2=";
+        assert_eq!(alternate_math("2+3=", before), None);
+        assert_eq!(alternate_math("2+2= and 1+1=", before), None);
+        assert_eq!(
+            alternate_math("teh myemail total 2+2=", before).as_deref(),
+            Some("teh myemail total 2+2=4")
+        );
     }
     #[test]
     fn references_must_survive_once_in_order() {

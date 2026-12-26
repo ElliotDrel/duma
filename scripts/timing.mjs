@@ -20,7 +20,7 @@ export async function summarize(rows) {
     if (!['dictate', 'spell_check', 'solve_math', 'paste_last', 'paste_raw'].includes(action)) continue;
     const t = row.timings ?? {};
     const e = row.evidence ?? {};
-    const retry = action === 'dictate' && e.source_run_id;
+    const retry = (action === 'dictate' || action === 'spell_check') && e.source_run_id;
     const key = retry ? 'history_retry' : action;
     if (!groups.has(key)) groups.set(key, {
       runs: 0, failed: 0, cancelled: 0, unchanged: 0, timeouts: 0, fallbacks: 0,
@@ -45,6 +45,9 @@ export async function summarize(rows) {
     add('focus', span(t.focus_started, t.focus_ready));
     add('selection', span(t.focus_ready, t.selection_ready));
     add('mic_open', span(t.mic_opening, t.mic_started ?? t.mic_open_failed));
+    if (action === 'dictate' && !retry && valid(e.pending_at_start))
+      add(e.pending_at_start === 0 ? 'press_to_mic_idle' : 'press_to_mic_overlap', t.mic_started);
+    add('polish_wait', span(t.polish_queued, t.polish_admitted));
     add('mic_stop', span(t.mic_stopping, t.mic_stopped ?? t.mic_stop_failed));
     fields('recording_', e.recording, 'open first_audio');
     fields('speech_', e.transcript, 'connect session_ready first_delta commit_sent committed final commit_to_final');

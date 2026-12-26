@@ -5,16 +5,23 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
 export type Attachment = { id: string; name: string };
-export type Rating = { helpful: boolean; note: string; attachments?: Attachment[] };
+export type Rating = { version?: number; helpful: boolean; note: string; attachments?: Attachment[] };
 
 export type HistoryItem = {
   id: string;
-  raw: boolean;
+  can_choose_retry: boolean;
+  text_retry: "polish" | "spell_check" | null;
+  source_run_id: string | null;
+  root: string;
+  stages: string[];
+  variants: (string | null)[];
+  selected: number | null;
   polish: "completed" | "timeout" | "failed" | "rejected" | null;
   feedback: Rating | null;
+  draft?: Rating | null;
   action: "dictate" | "spell_check" | "solve_math";
   original: string | null;
-  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried";
+  outcome: "confirmed" | "unverified" | "unchanged" | "not_pasted" | "failed" | "retried" | "cancelled" | "interrupted";
   failure: string | null;
   started_at: string;
   text: string;
@@ -38,6 +45,7 @@ export type Status = {
   epoch: string;
   signed_in: boolean;
   email: string | null;
+  sync_pending?: boolean;
   settings_warning: string | null;
   accessibility_trusted: boolean;
   listener_running: boolean;
@@ -55,8 +63,8 @@ export type UiEvent =
   | { type: "formatting"; run_id: string; open: boolean }
   | { type: "listening" | "hands_free" }
   | { type: "working"; label: string }
-  | { type: "secondary"; label: string; level: "info" | "warning" | "error"; working: boolean }
-  | { type: "done"; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
+  | { type: "secondary"; run_id: string | null; label: string; level: "info" | "warning" | "error"; working: boolean }
+  | { type: "done"; action: string; run_id: string | null; paste_outcome: "Confirmed" | "Unverified" }
   | { type: "message"; level: "info" | "warning" | "error"; text: string }
   | { type: "idle" };
 
@@ -92,24 +100,44 @@ export async function invoke<T>(command: string, args: Record<string, unknown> =
 }
 
 export const api = {
+  releaseNotes: () => invoke<void>("release_notes"),
   revealFolder: (folder: "logs" | "data") => invoke<void>("reveal_folder", { folder }),
   recent: (limit: number) => invoke<HistoryItem[]>("recent_history", { limit }),
-  setVersion: (id: string, version: "raw" | "polished") => invoke<void>("set_version", { id, version }),
-  attach: async (id: string, file: File): Promise<Attachment> => {
+  setVersion: (id: string, version: { edits: number }) => invoke<void>("set_version", { id, version }),
+  attach: async (id: string, file: File, version?: number): Promise<Attachment> => {
     const name = file.name || "Screenshot.png";
     const initial = epoch;
     const attachment = await nativeInvoke<string>("attach_feedback", await file.arrayBuffer(), {
-      headers: { "x-epoch": initial, "x-run-id": id, "x-file-name": encodeURIComponent(name) },
+      headers: {
+        "x-epoch": initial, "x-run-id": id, "x-file-name": encodeURIComponent(name),
+        "x-feedback-version": String(version ?? "final"),
+      },
     });
     if (epoch !== initial) throw new Error("Account changed");
     return { id: attachment, name };
   },
   openAttachment: (id: string, attachmentId: string) => invoke<void>("open_attachment", { id, attachmentId }),
-  feedback: (id: string, feedback: Rating) => invoke<void>("save_feedback", { id, feedback }),
+  feedbackPending: async (pending: boolean, orphaned: boolean) => {
+    // The native side clears both close guards before notifying us of sign-out.
+    const initial = epoch;
+    if (!initial) return;
+    try {
+      await invoke("feedback_pending", { pending, orphaned });
+    } catch (error) {
+      if (epoch === initial) throw error;
+    }
+  },
+  feedbackResult: (id: string) => invoke<HistoryItem>("feedback_result", { id }),
+  feedback: (id: string, feedback: Rating, purpose: "draft" | "rating" | "submit", expected?: Rating | null) =>
+    invoke<Rating | null>("save_feedback", { id, feedback, purpose, expected }),
+  discardDraft: async (id: string, backup?: Rating | null) => {
+    // Before the first successful backup this editor owns nothing on disk.
+    if (backup) await invoke("save_feedback", { id, feedback: backup, purpose: "discard", expected: backup });
+  },
   spellInputs: () => invoke<Record<string, string>>("missing_spell_inputs"),
-  retry: (id: string, mode: "full" | "polish") => invoke<string>("retry_recording", { id, mode }),
+  retry: (id: string, mode: "full" | NonNullable<HistoryItem["text_retry"]>) => invoke<string>("retry_recording", { id, mode }),
   audio: (id: string) => invoke<ArrayBuffer>("recording_audio", { id }),
-  copy: (id: string, side: "original" | "final", text: string) => invoke<void>("copy_result", { id, side, text }),
+  copy: (id: string, side: "original" | "final" | "version", text: string) => invoke<void>("copy_result", { id, side, text }),
   inputDevices: () => invoke<[InputDevice[], "granted" | "denied" | "prompt" | "unknown"]>("input_devices"),
   testMicrophone: (device: string | null) => invoke<InputDevice>("test_microphone", { device }),
   status: async () => {
@@ -122,7 +150,7 @@ export const api = {
   },
   cancelActive: () => invoke<void>("cancel_active"),
   settings: () => invoke<Settings>("get_settings"),
-  saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  saveSettings: (settings: Settings, mathChanges: [boolean, boolean]) => invoke<void>("save_settings", { settings, mathChanges }),
   signIn: () => invoke<void>("sign_in"),
   signOut: () => invoke<void>("sign_out"),
   setShortcutMode: (mode: "record" | "global") => invoke<void>("set_shortcut_mode", { mode }),

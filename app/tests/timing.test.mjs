@@ -80,3 +80,37 @@ test('even an exact confirmation cannot precede dispatch', async () => {
   assert.equal(g.stages_ms.verified, undefined);
   assert.equal(g.stages_ms.dispatch_to_verified, undefined);
 });
+
+test('text and audio retries stay separate from live writing and explicit paste', async () => {
+  const rows = ['spell_check', 'dictate', 'paste_last'].map(action => ({
+    event: 'run_completed', run: { action, outcome: { status: 'failed' } },
+    evidence: { source_run_id: 'original' },
+  }));
+  const report = await summarize(rows);
+  assert.equal(report.history_retry.failed, 2);
+  assert.equal(report.paste_last.failed, 1);
+  assert.equal(report.spell_check, undefined);
+  assert.equal(report.dictate, undefined);
+});
+
+test('microphone readiness splits by known backlog and excludes retries and failed opens', async () => {
+  const rows = [0, 1, 3, null, 0, 0].map((pending, i) => {
+    const row = run('dictate', 500);
+    row.evidence.pending_at_start = pending;
+    row.timings.mic_started = 10 + i;
+    return row;
+  });
+  rows[4].evidence.source_run_id = 'retry';
+  rows[5].run.outcome = { status: 'failed', stage: 'microphone', error: 'Device unavailable' };
+  rows[5].evidence = { pending_at_start: 0 };
+  rows[5].timings = { mic_opening: 5, mic_open_failed: 15 };
+  Object.assign(rows[1].timings, { polish_queued: 850, polish_admitted: 900 });
+  const report = await summarize(rows);
+  const s = report.dictate.stages_ms;
+  assert.equal(report.dictate.failed, 1);
+  assert.deepEqual(s.mic_open, { n: 1, median: 10, p95: 10 });
+  assert.deepEqual(s.press_to_mic_idle, { n: 1, median: 10, p95: 10 });
+  assert.deepEqual(s.press_to_mic_overlap, { n: 2, median: 11.5, p95: 12 });
+  assert.equal(report.history_retry.stages_ms.press_to_mic_idle, undefined);
+  assert.deepEqual(s.polish_wait, { n: 1, median: 50, p95: 50 });
+});

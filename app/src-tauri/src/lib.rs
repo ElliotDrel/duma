@@ -4,7 +4,9 @@ mod overlay;
 mod update;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
+use duma_core::dictionary::{Change, Dictionary};
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::history;
 use duma_core::paths::{Channel, Paths};
@@ -48,10 +50,11 @@ fn save_settings(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
     settings: Settings,
+    math_changes: [bool; 2],
 ) -> CommandResult<()> {
     let engine = engine.scoped(epoch);
     let visible = settings.show_menu_bar_icon;
-    engine.set_settings(settings).map_err(err)?;
+    engine.edit_settings(settings, math_changes).map_err(err)?;
     if cfg!(target_os = "macos") {
         if let Some(tray) = app.tray_by_id("duma") {
             tray.set_visible(visible).map_err(err)?;
@@ -80,6 +83,34 @@ async fn reveal_folder(
 }
 
 #[tauri::command]
+async fn request_sync(epoch: uuid::Uuid, engine: State<'_, Engine>) -> CommandResult<()> {
+    engine.scoped(epoch).request_sync();
+    Ok(())
+}
+
+#[tauri::command]
+async fn dictionary(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    revision: Option<u64>,
+    change: Option<Change>,
+) -> CommandResult<Dictionary> {
+    let engine = engine.scoped(epoch);
+    let changed = change.is_some();
+    let book = engine
+        .with_profile(|paths| match (revision, change) {
+            (Some(revision), Some(change)) => Dictionary::change(&paths.root, revision, change),
+            (None, None) => Dictionary::load(&paths.root),
+            _ => Err(std::io::Error::other("Reload your dictionary.").into()),
+        })
+        .map_err(err)?;
+    if changed {
+        engine.request_sync();
+    }
+    Ok(book)
+}
+
+#[tauri::command]
 async fn recent_history(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
@@ -87,8 +118,22 @@ async fn recent_history(
 ) -> CommandResult<Vec<history::HistoryItem>> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
+    engine.request_history(limit);
     engine
         .with_profile(|paths| history::list(paths, limit).map_err(Into::into))
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn feedback_result(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+) -> CommandResult<history::HistoryItem> {
+    let engine = engine.scoped(epoch);
+    engine.flush_log();
+    engine
+        .with_profile(|paths| history::require_run(paths, id).map_err(Into::into))
         .map_err(err)
 }
 
@@ -107,8 +152,12 @@ async fn set_version(
         "history_version",
         serde_json::json!({"source_run_id": id, "version": version}),
     );
+    engine.request_sync();
     Ok(())
 }
+
+// Both windows can back up, discard or attach to the same run.
+static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[tauri::command]
 async fn save_feedback(
@@ -117,11 +166,58 @@ async fn save_feedback(
     engine: State<'_, Engine>,
     id: uuid::Uuid,
     feedback: history::Feedback,
-) -> CommandResult<()> {
+    purpose: String,
+    expected: Option<history::Feedback>,
+) -> CommandResult<Option<history::Feedback>> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
-    engine
-        .with_profile(|paths| history::save_feedback(paths, id, &feedback).map_err(Into::into))
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
+    if purpose == "discard" {
+        let committed = engine
+            .with_profile(|paths| {
+                history::discard_draft(paths, id, expected.as_ref()).map_err(Into::into)
+            })
+            .map_err(err)?;
+        let other = if window.label() == "overlay" {
+            "main"
+        } else {
+            "overlay"
+        };
+        let _ = window.emit_to(
+            other,
+            "duma://draft-discarded",
+            serde_json::json!({"epoch":epoch,"id":id,"feedback":committed}),
+        );
+        return Ok(None);
+    }
+    if purpose == "draft" {
+        return engine
+            .with_profile(|paths| {
+                history::backup_feedback(paths, id, &feedback).map_err(Into::into)
+            })
+            .map(|()| None)
+            .map_err(err);
+    }
+    if !matches!(purpose.as_str(), "rating" | "submit") {
+        return Err("Unknown feedback action".into());
+    }
+    let feedback = engine
+        .with_profile(|paths| {
+            history::submit_feedback(
+                paths,
+                id,
+                &feedback,
+                if purpose == "rating" {
+                    history::Submission::Rating
+                } else {
+                    history::Submission::Note
+                },
+                expected.as_ref(),
+            )
+            .map_err(Into::into)
+        })
         .inspect_err(|error| {
             engine.log_event(
                 "feedback_save_failed",
@@ -131,6 +227,11 @@ async fn save_feedback(
             );
         })
         .map_err(err)?;
+    let feedback = match feedback {
+        history::FeedbackSave::Saved(feedback) => feedback,
+        history::FeedbackSave::ConfirmReplacement(previous) => return Ok(Some(previous)),
+    };
+    engine.request_sync();
     let other = if window.label() == "overlay" {
         "main"
     } else {
@@ -139,9 +240,9 @@ async fn save_feedback(
     let _ = window.emit_to(
         other,
         "duma://feedback-saved",
-        serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback }),
+        serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback, "purpose":purpose }),
     );
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command]
@@ -157,6 +258,10 @@ async fn attach_feedback(
             .ok_or_else(|| format!("Missing {name}"))
     };
     let id = uuid::Uuid::parse_str(header("x-run-id")?).map_err(err)?;
+    let version = match header("x-feedback-version")? {
+        "final" => None,
+        mask => Some(mask.parse::<usize>().map_err(err)?),
+    };
     let name = percent_encoding::percent_decode_str(header("x-file-name")?)
         .decode_utf8()
         .map_err(err)?;
@@ -165,8 +270,11 @@ async fn attach_feedback(
     };
     let engine = engine.scoped(uuid::Uuid::parse_str(header("x-epoch")?).map_err(err)?);
     engine.flush_log();
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
     engine
-        .with_profile(|paths| history::attach(paths, id, &name, bytes).map_err(Into::into))
+        .with_profile(|paths| history::attach(paths, id, version, &name, bytes).map_err(Into::into))
         .map_err(err)
 }
 
@@ -188,10 +296,13 @@ async fn open_attachment(
         .map_err(err)
 }
 
-static MAIN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERLAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SAVED: u8 = 0;
+const EDITING: u8 = 1;
+const HIDDEN_DRAFT: u8 = 2;
+static MAIN_PENDING: AtomicU8 = AtomicU8::new(SAVED);
+static OVERLAY_PENDING: AtomicU8 = AtomicU8::new(SAVED);
 
-fn pending_for(label: &str) -> &'static std::sync::atomic::AtomicBool {
+fn pending_for(label: &str) -> &'static AtomicU8 {
     if label == "overlay" {
         &OVERLAY_PENDING
     } else {
@@ -210,10 +321,18 @@ fn feedback_pending(
     engine: State<'_, Engine>,
     window: tauri::WebviewWindow,
     pending: bool,
+    orphaned: bool,
 ) {
     let engine = engine.scoped(epoch);
     let _ = engine.with_profile(|_| {
-        pending_for(window.label()).store(pending, std::sync::atomic::Ordering::SeqCst);
+        let state = if pending {
+            EDITING
+        } else if orphaned {
+            HIDDEN_DRAFT
+        } else {
+            SAVED
+        };
+        pending_for(window.label()).store(state, Ordering::SeqCst);
         Ok(())
     });
 }
@@ -221,7 +340,42 @@ fn feedback_pending(
 fn pending_feedback() -> Option<&'static str> {
     ["overlay", "main"]
         .into_iter()
-        .find(|label| pending_for(label).load(std::sync::atomic::Ordering::SeqCst))
+        .find(|label| pending_for(label).load(Ordering::SeqCst) == EDITING)
+}
+
+// Only an editor still on screen can handle a manual Quit prompt. Failed
+// saves in hidden History rows also block unattended restarts.
+fn unsaved_feedback() -> bool {
+    [&MAIN_PENDING, &OVERLAY_PENDING]
+        .iter()
+        .any(|state| state.load(Ordering::SeqCst) != SAVED)
+}
+
+// A new document has a new JS draft registry. Hiding a window or unmounting
+// a History row does not reload the document, so those drafts still count.
+fn clear_feedback_session(label: &str) {
+    pending_for(label).store(SAVED, Ordering::SeqCst);
+}
+
+#[test]
+fn hidden_drafts_block_an_update_without_prompting_an_unmounted_editor() {
+    for label in ["main", "overlay"] {
+        let draft = pending_for(label);
+        draft.store(EDITING, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), Some(label));
+        assert!(unsaved_feedback(), "visible draft");
+        draft.store(HIDDEN_DRAFT, Ordering::SeqCst);
+        assert_eq!(pending_feedback(), None);
+        assert!(unsaved_feedback(), "hidden draft");
+        draft.store(SAVED, Ordering::SeqCst);
+        assert!(!unsaved_feedback(), "saved");
+    }
+    MAIN_PENDING.store(HIDDEN_DRAFT, Ordering::SeqCst);
+    OVERLAY_PENDING.store(EDITING, Ordering::SeqCst);
+    clear_feedback_session("main");
+    assert_eq!(pending_feedback(), Some("overlay"));
+    clear_feedback_session("overlay");
+    assert!(!unsaved_feedback(), "both documents reloaded");
 }
 
 fn prompt_feedback(app: &AppHandle, label: &str) {
@@ -265,6 +419,7 @@ fn copy_result(
         let item = history::require_run(paths, id)?;
         let valid = match side {
             "final" => item.text == text,
+            "version" => item.can_copy_version(text),
             "original" => {
                 item.original.as_deref() == Some(text)
                     || (item.action == "spell_check" && item.original.is_none())
@@ -282,6 +437,7 @@ fn copy_result(
             "source_run_id": id, "side": side, "success": result.is_ok()
         }),
     );
+    engine.request_sync();
     result.map_err(err)
 }
 
@@ -403,15 +559,34 @@ fn show_main(app: &AppHandle) {
     open_page(app, "history");
 }
 
-fn open_page(app: &AppHandle, page: &str) {
-    if let Some(window) = app.get_webview_window("main") {
+// Acquire the shared guard on the UI thread, where the show actually runs.
+// A queued tray click or overlay callback cannot reopen a hidden window after
+// the updater takes its exclusive reservation.
+fn show_if_running(app: &AppHandle, show: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(engine) = handle.try_state::<Engine>() else {
+            return;
+        };
+        let Ok(_activity) = engine.settings_activity() else {
+            return;
+        };
+        show(&handle);
+    });
+}
+
+fn open_page(app: &AppHandle, page: &'static str) {
+    show_if_running(app, move |app| {
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
         let _ = window.emit("duma://page", page);
         #[cfg(target_os = "macos")]
         let _ = app.show();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-    }
+    });
 }
 
 fn build_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -455,9 +630,13 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     let ui_handle = handle.clone();
     let ui: UiSink = Arc::new(move |event: UiEvent| {
         if startup == Startup::Normal {
+            if matches!(event, UiEvent::Synced) {
+                let _ = ui_handle.emit_to("main", "duma://synced", ());
+                return;
+            }
             if matches!(event, UiEvent::AccountChanged) {
                 for label in ["main", "overlay"] {
-                    pending_for(label).store(false, std::sync::atomic::Ordering::SeqCst);
+                    clear_feedback_session(label);
                 }
                 overlay::on_event(&ui_handle, &UiEvent::Idle);
                 overlay::close(&ui_handle);
@@ -465,7 +644,8 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
                 return;
             }
             if matches!(event, UiEvent::ShowSettings) {
-                open_page(&ui_handle, "settings");
+                // A signed-out shortcut needs the same guided sign-in as a normal launch.
+                show_main(&ui_handle);
                 return;
             }
             if let UiEvent::Level { peak } = event {
@@ -545,7 +725,7 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
     // Closing the window leaves the shortcuts active.
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        if pending_for(window.label()).load(std::sync::atomic::Ordering::SeqCst) {
+        if pending_for(window.label()).load(Ordering::SeqCst) == EDITING {
             prompt_feedback(window.app_handle(), window.label());
             return;
         }
@@ -645,15 +825,27 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| start_app(app, startup))
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                clear_feedback_session(webview.label());
+                if webview.label() == "overlay" && overlay::reviewing() {
+                    overlay::close(webview.app_handle());
+                }
+            }
+        })
         .on_window_event(window_event)
         .invoke_handler(tauri::generate_handler![
             status,
             get_settings,
             save_settings,
+            dictionary,
+            request_sync,
             recent_history,
             reveal_folder,
+            update::release_notes,
             set_version,
             save_feedback,
+            feedback_result,
             attach_feedback,
             open_attachment,
             feedback_pending,

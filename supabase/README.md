@@ -8,7 +8,13 @@ A signed-in user can read their own `runs`, which is what paste last needs.
 Production uses the [`openai_calls` migration](migrations/20261214020044_openai_calls.sql)
 with `polish` version 4 and `token` version 3. The optional `context.math_mode` flag
 asks polish to preserve unfinished equations for calculation on the desktop.
-Spell checks can include optional `literal_ranges`, ordered half-open UTF-16 offsets into the original plain selection. For valid ranges the function sends temporary markers to the model and restores each literal before writing the run result or answering the client. Invalid or reordered markers fail the request. The raw provider trace can contain markers. The run input and output remain readable by installed versions. Older servers ignore the extra field, so the desktop also checks the returned literals. No attributed editor data is part of this request.
+The optional `context.vocabulary` list carries up to 32 single-line spelling
+hints of at most 128 characters each. The Responses input and its stored trace
+include these terms. Shortcut rules and pending correction evidence stay local.
+The token endpoint carries no dictionary. The desktop configures keywords
+when it opens each transcription session.
+
+Spell check and dictation can include optional `literal_ranges`, ordered half-open UTF-16 offsets into the original plain selection or transcript. For valid ranges the function sends temporary markers to the model and restores each literal before writing the run result or answering the client. Invalid or reordered markers fail the request. The raw provider trace can contain markers. The run input and output remain readable by installed versions. Older servers ignore the extra field, so the desktop also checks the returned literals. No attributed editor data is part of this request.
 
 Traces start at deployment. Earlier runs
 retain their summaries. Signed-in users can read only their own traces.
@@ -42,6 +48,16 @@ Both functions [verify the user JWT with Supabase Auth](https://supabase.com/doc
 using the default publishable key for both legacy HS256 and asymmetric sessions.
 A failed check returns Duma's JSON error. Only database writes use the
 [default secret key](https://supabase.com/docs/guides/functions/secrets).
+
+## Writing sync
+
+The private `writing_state` table has RLS enabled and no direct client grants. Both RPCs derive the owner from the verified JWT. `sync_writing` checks the account and channel, rejects the whole batch if any row falls outside the desktop projection, then commits changes and returns a paginated delta. Only duration syncs from a recording. Audio, local paths, raw field context and draft fields stay off the wire.
+
+Submitted feedback carries the version and an exact map of attachment IDs to Base64 data. The server checks names, the combined 8 MiB limit, UTF-8 text for `.txt` and `.md` files, and PNG headers, dimensions, chunk types and stream boundaries. The desktop fully decodes each PNG before upload and again before saving it. No public URLs or object-store credentials are required.
+
+`latest_writing` skips empty or whitespace-only results before selecting the newest eligible record. A completed run requires its exact desktop output. Only a matching local timeout at the polish or spell-check stage can use late model output. The original `runs` and `openai_calls` tables and RPCs remain compatible with older clients.
+
+Apply the two writing migrations before enabling the new client in a release. Without them sync will report delays and recovery uses local records. Test migrations only in a disposable database with synthetic auth users using the assertions in [writing_sync.sql](tests/writing_sync.sql). No live database updates are part of this change.
 
 ## Offline checks
 

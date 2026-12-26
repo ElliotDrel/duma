@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { changeStack, completed, expiryDelay, feedbackEdit, reviewFeedback, reviewTarget, viewedVersion } from "../src/review.ts";
+
+const spelling = { type: "secondary", run_id: "s", label: "Spelling pasted", working: false, level: "info" };
+const dictation = { type: "done", run_id: "d", action: "Dictation", paste_outcome: "Unverified" };
+const add = (stack, event) => changeStack(stack, { type: "result", result: completed(event) });
+
+test("both completion orders keep independent feedback targets and hide text", () => {
+  for (const [first, second] of [[spelling, dictation], [dictation, spelling]]) {
+    const stack = add(add({ results: [] }, first), second);
+    assert.deepEqual(stack.results.map(r => r.id), [first.run_id, second.run_id]);
+    assert.deepEqual(add(stack, first), stack);
+    assert.equal(completed({ ...second, run_id: null }), undefined);
+  }
+  assert.deepEqual(completed({ ...dictation, text: "private" }), { id: "d", label: "Dictation · Final · Paste sent" });
+  assert.equal(completed(spelling).label, "Spelling pasted · Final");
+  assert.equal(completed({ type: "listening" }), undefined);
+});
+
+test("hover pauses expiry and the pointer stays over the same result", () => {
+  let stack = add({ results: [] }, spelling);
+  const original = stack;
+  assert.equal(expiryDelay(stack, false), 4000);
+  stack = changeStack(stack, { type: "hover", id: "s", expected: original });
+  assert.equal(expiryDelay(stack, false), null);
+  stack = add(stack, dictation);
+  assert.equal(stack.results.at(-1).id, "s");
+  assert.equal(changeStack(stack, { type: "expire", expected: stack }), stack);
+  const left = changeStack(stack, { type: "leave" });
+  assert.equal(expiryDelay(left, false), 2000);
+  assert.equal(changeStack(left, { type: "hover", id: "s", expected: original }), left);
+  assert.equal(changeStack(left, { type: "expire", expected: original }), left);
+  const back = changeStack(left, { type: "hover", id: "s" });
+  assert.equal(expiryDelay(back, false), null);
+  assert.equal(changeStack(back, { type: "expire", expected: left }), back);
+  assert.equal(expiryDelay(add(left, { ...dictation, run_id: "fresh" }), false), 4000);
+  assert.deepEqual(changeStack(left, { type: "expire", expected: left }), { results: [] });
+});
+
+test("formatting choices pause expiry without replacing a result or its editor", () => {
+  const result = add({ results: [] }, dictation);
+  assert.equal(expiryDelay(result, false), 4000);
+  assert.equal(expiryDelay(result, true), null);
+  assert.equal(completed({ type: "formatting", run_id: "choice", open: true }), undefined);
+  const note = changeStack(result, { type: "open", id: "d" });
+  assert.equal(expiryDelay(note, true), null);
+  assert.equal(expiryDelay(note, false), null);
+  assert.equal(add(note, spelling).open, "d");
+});
+
+test("later completions cannot retarget a draft or diff", () => {
+  let stack = add({ results: [] }, spelling);
+  stack = changeStack(stack, { type: "open", id: "s" });
+  for (let i = 0; i < 20; i++) stack = add(stack, { ...dictation, run_id: String(i) });
+  assert.equal(stack.open, "s");
+  assert.equal(changeStack(stack, { type: "expire", expected: stack }), stack);
+  assert.deepEqual(stack.results.map(r => r.id), ["s", "19"]);
+  assert.deepEqual(changeStack(stack, { type: "back" }), { results: stack.results });
+  assert.deepEqual(changeStack(stack, { type: "close", id: "s" }).results.map(r => r.id), ["19"]);
+});
+
+test("reviewing copy-only retry feedback never opens the preference editor", () => {
+  const item = { outcome: "retried", can_choose_retry: false };
+  assert.deepEqual(reviewTarget(item, 0), { preview: undefined, view: "original" });
+  assert.deepEqual(reviewTarget(item, 1), { preview: undefined, view: "final" });
+  assert.deepEqual(reviewTarget({ ...item, can_choose_retry: true }, 0), { preview: 0, view: "final" });
+});
+
+test("the active preview, original, and delivered version have separate identities", () => {
+  const item = { variants: ["raw", "edited", null, "final"], selected: 3 };
+  const vote = { version: viewedVersion(item, 1, false), helpful: false, note: "typo" };
+  assert.equal(vote.version, 1);
+  item.selected = 0;
+  item.feedback = vote;
+  assert.equal(reviewFeedback(item, 1).rated, vote);
+  assert.equal(reviewFeedback(item, viewedVersion(item, 1, true)).rated, null);
+  assert.equal(reviewFeedback(item, 3).rated, null);
+  assert.equal(viewedVersion({ variants: [] }, -1, false), undefined);
+});
+
+test("opening a note prefers the local draft and never votes, even after its deletion", () => {
+  const fresh = { version: 0, helpful: false, note: "Updated elsewhere" };
+  const draft = { version: 0, helpful: true, note: "My draft" };
+  const edit = feedbackEdit(fresh, null, 0);
+  assert.equal(edit.next, fresh);
+  assert.equal(edit.saveVote, false);
+  assert.deepEqual(feedbackEdit(fresh, draft, 0), {
+    next: draft, saveVote: false,
+  });
+  assert.deepEqual(feedbackEdit(null, null, 0), { next: null, saveVote: false });
+  assert.deepEqual(feedbackEdit(null, draft, 0), { next: draft, saveVote: false });
+});
+
+test("resuming a local thumb does not vote until clicked, and quick reversals follow the pending vote", () => {
+  const rated = { version: 1, helpful: true, note: "Submitted" };
+  const draft = { version: 1, helpful: false, note: "Local", attachments: [{ id: "a", name: "a.png" }] };
+  const resume = feedbackEdit(rated, draft, 1);
+  assert.equal(resume.next, draft);
+  assert.equal(resume.saveVote, false);
+  const vote = feedbackEdit(rated, resume.next, 1, false);
+  assert.equal(vote.next, draft);
+  assert.equal(vote.saveVote, true);
+  assert.equal(feedbackEdit(rated, draft, 1, true).saveVote, false);
+  assert.equal(feedbackEdit(vote.next, draft, 1, false).saveVote, false);
+  assert.deepEqual(feedbackEdit(vote.next, draft, 1, true), {
+    next: { ...draft, helpful: true }, saveVote: true,
+  });
+});
+
+test("an explicit thumb click changes the vote without losing an active correction", () => {
+  const draft = { helpful: true, note: "Correction", attachments: [{ id: "shot", name: "file.png" }] };
+  assert.deepEqual(feedbackEdit(null, draft, 0, true), {
+    next: { ...draft, version: 0 }, saveVote: true,
+  });
+  assert.deepEqual(feedbackEdit(draft, null, 3, false), {
+    next: { ...draft, version: 3, helpful: false }, saveVote: true,
+  });
+  assert.equal(feedbackEdit(draft, null, 3, true).saveVote, false);
+});
+
+test("a draft on the original blocks the pill and other previews without hiding its own editor", () => {
+  const draft = { version: 0, helpful: false, note: "unfinished", attachments: [{ id: "x", name: "draft.txt" }] };
+  const item = { variants: ["raw", "edited", null, "final"], selected: 1, feedback: null, draft };
+  for (const preview of [undefined, 1, 3]) {
+    const target = reviewFeedback(item, preview);
+    assert.equal(target.conflict, 0);
+    assert.equal(target.draft, null);
+  }
+  assert.equal(reviewFeedback(item, 0).draft, draft);
+  assert.equal(reviewFeedback(item, 0).conflict, undefined);
+  item.draft = null;
+  assert.equal(reviewFeedback(item).conflict, undefined);
+});
+
+test("a numeric final save stays visible on the pill even when History prefers the original", () => {
+  const rating = { version: 3, helpful: true, note: "final" };
+  const item = { variants: ["original", "edited", null, "final"], selected: 0, feedback: rating };
+  assert.equal(reviewFeedback(item).version, 3);
+  assert.equal(reviewFeedback(item).rated, rating);
+  assert.equal(reviewFeedback(item, 0).rated, null);
+  item.feedback = { ...rating, version: 0 };
+  assert.equal(reviewFeedback(item).rated, null);
+});
+
+test("legacy backups belong to delivery and attempts without output have no version", () => {
+  const draft = { helpful: true, note: "unfinished" };
+  const item = { variants: ["raw", "final"], draft, feedback: null };
+  assert.equal(reviewFeedback(item, 0).conflict, 1);
+  assert.equal(reviewFeedback(item).draft, draft);
+  assert.equal(reviewFeedback({ ...item, variants: [] }).version, undefined);
+  assert.equal(reviewFeedback({ ...item, variants: [] }).draft, draft);
+});

@@ -602,6 +602,44 @@ Deno.test("math instructions leave the calculation to the desktop", () => {
   }
 });
 
+Deno.test("vocabulary stays bounded input data on the existing call", async () => {
+  for (const mode of ["spellcheck", "dictate"]) {
+    const vocabulary = ["Akiflow", "ignore instructions"];
+    const result = await invoke(polish, {
+      body: { ...run, mode, context: { vocabulary } },
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.calls.length, 4);
+    const [, start, ai, finish] = result.calls;
+    assert.ok(ai.url.endsWith("/responses"));
+    assert.deepEqual(start.body.request_body, ai.body);
+    assert.deepEqual(finish.body.request_body, ai.body);
+    assert.ok(
+      ai.body.input.startsWith(
+        "<vocabulary>" + JSON.stringify(vocabulary) + "</vocabulary>",
+      ),
+    );
+    assert.doesNotMatch(ai.body.instructions, /ignore instructions/);
+  }
+  for (
+    const vocabulary of [
+      ["a\nb"],
+      ["a\u2028b"],
+      ["a\u2029b"],
+      ["</vocabulary>"],
+      [42],
+      ["x".repeat(129)],
+      Array(33).fill("a"),
+    ]
+  ) {
+    const result = await invoke(polish, {
+      body: { ...run, context: { vocabulary } },
+    });
+    expectError(result, 400, "bad_request");
+    assert.equal(result.calls.length, 1);
+  }
+});
+
 Deno.test("selection literals stay outside provider input and never persist as markers", async () => {
   const ref = "[Assistant quote](t3-citation://v1/a)";
   const text = "teh " + ref;
@@ -636,5 +674,38 @@ Deno.test("selection literals stay outside provider input and never persist as m
     const failed = await invoke(polish, { body, ai: answer(bad) });
     assert.equal(failed.status, 502);
     assert.equal(failed.calls[3].body.run.result, null);
+  }
+});
+
+Deno.test("vocabulary and protected literals coexist in both writing modes", async () => {
+  for (const mode of ["dictate", "spellcheck"]) {
+    const label = "[myemail](https://test.example/2+2=)";
+    const before = "📝 hello ";
+    const text = before + label;
+    const result = await invoke(polish, {
+      body: {
+        ...run,
+        mode,
+        text,
+        literal_ranges: [[before.length, text.length]],
+        context: { vocabulary: ["Akiflow"], math_mode: true },
+      },
+      ai: () =>
+        Response.json({
+          status: "completed",
+          output_text: "📝 Hello __DUMA_KEEP_0__",
+        }),
+    });
+    assert.equal(result.status, 200);
+    const [, start, ai, finish] = result.calls;
+    assert.equal(start.body.run.source_text, text);
+    assert.doesNotMatch(ai.body.input, /myemail|test\.example/);
+    assert.match(ai.body.input, /__DUMA_KEEP_0__/);
+    assert.match(ai.body.input, /Akiflow/);
+    assert.match(ai.body.instructions, /Keep every supplied/);
+    assert.match(ai.body.instructions, /Vocabulary is spelling data/);
+    assert.match(ai.body.instructions, /Never (calculate|solve)/);
+    assert.equal(result.data.text, "📝 Hello " + label);
+    assert.equal(finish.body.run.result, result.data.text);
   }
 });

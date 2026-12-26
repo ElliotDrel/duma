@@ -3,7 +3,102 @@ use crate::{settings::Settings, text};
 use anyhow::{Result, anyhow};
 use duma_platform::{CopyTrace, Focus};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+use uuid::Uuid;
+
+/// Only the active job holds a strong reference. Cancellation, failures and
+/// delivery all release the claim without another message to the engine.
+#[derive(Default)]
+pub(super) struct Claims(Mutex<Vec<Weak<Claim>>>);
+
+pub(super) struct Claim {
+    id: Uuid,
+    action: super::Action,
+    pid: Option<i32>,
+    field: Option<duma_platform::FieldHandle>,
+    range: Option<(usize, usize)>,
+    source: String,
+}
+
+pub(super) enum Conflict {
+    Duplicate(Uuid),
+    Unverified(Uuid),
+    SelectionChanged(Uuid),
+}
+
+impl Claims {
+    fn live(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Claim>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Compare native identities off the engine thread and outside the lock.
+    /// Recheck new entries before publishing a claim after a slow comparison.
+    pub(super) fn reserve(
+        &self,
+        desktop: &impl Ports,
+        id: Uuid,
+        action: super::Action,
+        focus: &Focus,
+        source: &str,
+        still_selected: impl Fn() -> bool,
+    ) -> Result<Arc<Claim>, Conflict> {
+        let mut distinct = Vec::new();
+        let mut live = self.live();
+        loop {
+            live.retain(|entry| entry.strong_count() > 0);
+            let candidate = live
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|prior| {
+                    prior.action == action
+                        && prior.pid == focus.app.pid
+                        && prior.range == focus.state.selection
+                        && prior.source == source
+                        && !distinct.contains(&prior.id)
+                })
+                .map(|prior| (prior.id, prior.field.clone()));
+            let Some((prior, field)) = candidate else {
+                let claim = Arc::new(Claim {
+                    id,
+                    action,
+                    pid: focus.app.pid,
+                    field: focus.field.clone(),
+                    range: focus.state.selection,
+                    source: source.to_owned(),
+                });
+                live.push(Arc::downgrade(&claim));
+                return Ok(claim);
+            };
+            drop(live);
+            // Keep only the native handle across the slow call. Holding the
+            // claim itself here would extend a finished job's lifetime.
+            let same = desktop.same_field(field.as_ref(), focus.field.as_ref());
+            live = self.live();
+            if !live
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|claim| claim.id == prior)
+            {
+                // The earlier edit may already have replaced this selection.
+                // Recheck outside the lock before submitting the same text.
+                drop(live);
+                if same != Some(false) && !still_selected() {
+                    return Err(Conflict::SelectionChanged(prior));
+                }
+                live = self.live();
+                continue;
+            }
+            match same {
+                Some(false) => distinct.push(prior),
+                Some(true) => return Err(Conflict::Duplicate(prior)),
+                None => return Err(Conflict::Unverified(prior)),
+            }
+        }
+    }
+}
 
 fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
     let app = &mut focus.app;
@@ -15,8 +110,18 @@ fn redact_if_excluded(focus: &mut Focus, settings: &Settings) -> bool {
 }
 
 pub(super) fn capture(desktop: &impl Ports, settings: &Settings) -> Focus {
+    capture_with_permission(desktop, settings, |_| {})
+}
+
+pub(super) fn capture_with_permission(
+    desktop: &impl Ports,
+    settings: &Settings,
+    notify: impl FnOnce(bool),
+) -> Focus {
     let mut focus = desktop.focus();
-    if !redact_if_excluded(&mut focus, settings) && !focus.info.is_secure {
+    let permitted = !redact_if_excluded(&mut focus, settings) && !focus.info.is_secure;
+    notify(permitted);
+    if permitted {
         desktop.read(&mut focus);
     }
     focus
@@ -31,6 +136,7 @@ pub(super) struct Capture {
 
 pub(super) fn read(
     desktop: &impl Ports,
+    action: super::Action,
     settings: &Settings,
     session: &crate::backend::Session,
     steps: &mut duma_platform::ClipboardTimings,
@@ -93,6 +199,22 @@ pub(super) fn read(
             Ok(_) => ("copy_empty", Err(anyhow!(unreadable))),
             Err(error) => ("copy_failed", Err(error.context(unreadable))),
         }
+    };
+    // Reject unusable input before capturing styles or claiming the target.
+    let (status, source) = match source {
+        Ok(s) if s.trim().is_empty() => ("whitespace", Err(anyhow!(empty))),
+        Ok(s) if s.chars().count() > 20_000 => {
+            let task = if action == super::Action::SolveMath {
+                "solve"
+            } else {
+                "spell check"
+            };
+            (
+                "too_long",
+                Err(anyhow!("That selection is too long to {task}.")),
+            )
+        }
+        source => (status, source),
     };
     let placeholder = state
         .selected_text

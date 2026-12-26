@@ -1,87 +1,34 @@
 //! Local dictation and spell check history with feedback stored separately by run ID.
 
-use std::{collections::HashSet, fs, io, io::Write, path::PathBuf};
+use std::{collections::HashMap, fs, io, io::Write, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::backend::Latest;
+use crate::engine::RetryMode;
 use crate::paths::Paths;
 
 const LIMIT: usize = 100;
 
-// Only store exceptions. Both versions of the text already live in the run log.
-fn preferences(paths: &Paths) -> rusqlite::Result<rusqlite::Connection> {
-    let db = rusqlite::Connection::open(paths.root.join("history.sqlite3"))?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS raw_dictations (id TEXT PRIMARY KEY)")?;
-    Ok(db)
-}
+pub(crate) mod sync;
+mod versions;
+pub(crate) use versions::preferred;
+pub use versions::{Version, set_version};
 
-pub(crate) fn prefers_raw(paths: &Paths, id: Uuid) -> io::Result<bool> {
-    if !paths.root.join("history.sqlite3").try_exists()? {
-        return Ok(false);
-    }
-    preferences(paths)
-        .and_then(|db| {
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM raw_dictations WHERE id = ?1)",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-        })
-        .map_err(io::Error::other)
-}
-
-fn raw_ids(paths: &Paths) -> io::Result<HashSet<String>> {
-    if !paths.root.join("history.sqlite3").try_exists()? {
-        return Ok(HashSet::new());
-    }
-    let db = preferences(paths).map_err(io::Error::other)?;
-    db.prepare("SELECT id FROM raw_dictations")
-        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect())
-        .map_err(io::Error::other)
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Version {
-    Raw,
-    Polished,
-}
-
-pub fn set_version(paths: &Paths, id: Uuid, version: Version) -> io::Result<()> {
-    if !find(paths, id)?.is_some_and(|item| {
-        item.action == "dictate"
-            && item.failure.is_none()
-            && item
-                .original
-                .as_ref()
-                .is_some_and(|s| !s.trim().is_empty() && s != &item.text)
-    }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "No alternate transcript available",
-        ));
-    }
-    let statement = match version {
-        Version::Raw => "INSERT OR IGNORE INTO raw_dictations (id) VALUES (?1)",
-        Version::Polished => "DELETE FROM raw_dictations WHERE id = ?1",
-    };
-    preferences(paths)
-        .and_then(|db| db.execute(statement, [id.to_string()]))
-        .map_err(io::Error::other)?;
-    Ok(())
-}
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
+    /// Which immutable combination the writer was looking at, independent of Paste last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<usize>,
     pub helpful: bool,
     pub note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Attachment {
     pub id: Uuid,
     pub name: String,
@@ -102,8 +49,15 @@ pub fn attachment(paths: &Paths, run: Uuid, id: Uuid) -> io::Result<PathBuf> {
 }
 
 /// Isolate files by run and attachment. The original name is never a path.
-pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<Uuid> {
-    require_run(paths, run)?;
+pub fn attach(
+    paths: &Paths,
+    run: Uuid,
+    version: Option<usize>,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<Uuid> {
+    let item = require_run(paths, run)?;
+    protect_draft(&item, rated_version(&item, version)?)?;
     if std::path::Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())
@@ -172,6 +126,37 @@ pub fn save_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PasteSource {
+    Synced,
+    Local,
+    Private,
+    ServerAfterTimeout,
+}
+
+// A retry has no live field. Inherit the source's History sync policy.
+fn private_source(evidence: &Value) -> bool {
+    evidence["target"]["secure"] == true
+        || evidence["target_at_paste"]["secure"] == true
+        || evidence["field"]["is_secure"] == true
+        || evidence["excluded"] == true
+}
+
+fn paste_source(outcome: &str, stage: &Value, evidence: &Value) -> PasteSource {
+    // A model request may finish after a client timeout. Never resurrect
+    // failed delivery (including secure fields) or an unselected retry.
+    if private_source(evidence) {
+        PasteSource::Private
+    } else if outcome == "failed"
+        && evidence["source_run_id"].is_null()
+        && matches!(stage.as_str(), Some("polish" | "spell_check"))
+    {
+        PasteSource::ServerAfterTimeout
+    } else {
+        PasteSource::Local
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct HistoryItem {
     pub id: Uuid,
@@ -181,6 +166,15 @@ pub struct HistoryItem {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub math_ranges: Vec<(usize, usize)>,
     pub raw: bool,
+    pub can_choose_retry: bool,
+    pub text_retry: Option<RetryMode>,
+    #[serde(skip)]
+    paste_source: PasteSource,
+    pub source_run_id: Option<Uuid>,
+    pub(crate) root: Uuid,
+    pub stages: Vec<String>,
+    pub variants: Vec<Option<String>>,
+    pub selected: Option<usize>,
     pub polish: Option<&'static str>,
     pub text: String,
     pub outcome: String,
@@ -192,6 +186,13 @@ pub struct HistoryItem {
     pub(crate) recording_id: Uuid,
     pub failure: Option<String>,
     pub feedback: Option<Feedback>,
+    pub draft: Option<Feedback>,
+}
+
+impl HistoryItem {
+    pub(crate) fn excluded_from_sync(&self) -> bool {
+        self.paste_source == PasteSource::Private
+    }
 }
 
 // Several pipeline stages overlap. Only compare timestamps within the same stage.
@@ -254,6 +255,28 @@ fn timings(row: &Value) -> Vec<(&'static str, u64)> {
     .collect()
 }
 
+fn failure_message(action: &str, outcome: &str, result: &Value) -> Option<String> {
+    (outcome == "failed").then(|| {
+        let error = result["error"].as_str().unwrap_or_default();
+        match result["stage"].as_str() {
+            Some("microphone") => crate::engine::microphone_message(error).to_owned(),
+            Some("delivery") => "Duma couldn’t insert the text.".into(),
+            Some("polish") if error.is_empty() => "AI polish failed.".into(),
+            _ if error.is_empty() && action == "spell_check" => "Spell check failed.".into(),
+            _ if error.is_empty() => "Transcription failed.".into(),
+            _ => error.to_owned(),
+        }
+    })
+}
+
+fn linked_run(evidence: &Value, key: &str) -> Option<Uuid> {
+    Uuid::parse_str(evidence[key].as_str()?).ok()
+}
+
+fn prior_feedback(paths: &Paths, id: Uuid) -> Option<Feedback> {
+    serde_json::from_slice(&fs::read(feedback_path(paths, id)).ok()?).ok()
+}
+
 // Keep old entries with no evidence unlabeled.
 fn polish_label(row: &Value) -> Option<&'static str> {
     let evidence = &row["evidence"];
@@ -270,7 +293,117 @@ fn polish_label(row: &Value) -> Option<&'static str> {
     }
 }
 
-fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
+fn recording_info(paths: &Paths, row: &Value, id: Uuid) -> (Uuid, bool) {
+    let run = &row["run"];
+    // Each attempt has a separate run ID, but all retries share one WAV.
+    let reused = linked_run(&run["audio"], "reused");
+    let recording_id = reused.unwrap_or(id);
+    // Never use a path supplied by a log entry or the webview.
+    let has_audio = run["action"] == "dictate"
+        && (run["audio"]["saved"].is_string()
+            || reused.is_some()
+            || row["evidence"]["partial_audio_ms"].is_number())
+        && paths
+            .audio()
+            .join(format!("{recording_id}.wav"))
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file());
+    (recording_id, has_audio)
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Local,
+    Synced,
+}
+
+fn complete_transcript(result: &Value, transcript: &Value, origin: Origin) -> bool {
+    if result["stage"] == "transcription" || !transcript["error"].is_null() {
+        return false;
+    }
+    // Local cancellations retain any transcription error. Older sync payloads
+    // stripped that evidence, so only the originating device can vouch for them.
+    if !transcript["complete"].is_null() {
+        return transcript["complete"] == true;
+    }
+    match result["status"].as_str() {
+        Some("interrupted") => false,
+        Some("cancelled") => matches!(origin, Origin::Local),
+        _ => true,
+    }
+}
+
+// Both the command and its button use the same input policy. A failed
+// transcription can include incomplete speech, unlike a failed cleanup.
+fn text_retry(
+    action: &str,
+    input: Option<&str>,
+    result: &Value,
+    evidence: &Value,
+    origin: Origin,
+) -> Option<RetryMode> {
+    if input.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 20_000) {
+        return None;
+    }
+    match action {
+        "dictate"
+            if input.is_some() && complete_transcript(result, &evidence["transcript"], origin) =>
+        {
+            Some(RetryMode::Polish)
+        }
+        // The signed-in service may hold the exact selection for older checks.
+        "spell_check" if result["status"] != "cancelled" => Some(RetryMode::SpellCheck),
+        _ => None,
+    }
+}
+
+fn output<'a>(
+    action: &str,
+    result: &'a Value,
+    evidence: &'a Value,
+    original: Option<&'a str>,
+) -> Option<(&'static str, &'a str)> {
+    Some(if action != "dictate" && result == "unchanged" {
+        ("unchanged", original.unwrap_or_default())
+    } else if result["status"] == "failed"
+        && result["stage"] == "delivery"
+        && evidence["prepared_text"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        ("not_pasted", evidence["prepared_text"].as_str()?)
+    } else if result["status"] == "failed"
+        && (action == "dictate" || original.is_some_and(|s| !s.trim().is_empty()))
+    {
+        // A spell check is only listed once it has a selection worth showing.
+        ("failed", "")
+    } else if result["status"] == "cancelled" {
+        ("cancelled", "")
+    } else if action == "dictate" && result["status"] == "interrupted" {
+        ("interrupted", "")
+    } else if matches!(action, "dictate" | "spell_check") && result["status"] == "retried" {
+        (
+            "retried",
+            result["output_text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?,
+        )
+    } else if result["status"] == "completed" {
+        let status = if result["delivery"]["paste_outcome"] == "Confirmed" {
+            "confirmed"
+        } else {
+            "unverified"
+        };
+        (
+            status,
+            result["output_text"].as_str().filter(|s| !s.is_empty())?,
+        )
+    } else {
+        return None;
+    })
+}
+
+fn history_item(paths: &Paths, line: &[u8], origin: Origin) -> Option<HistoryItem> {
     // A partial final line while the logger is writing must not hide older runs.
     let row: Value = serde_json::from_slice(line).ok()?;
     if row["event"] != "run_completed" {
@@ -287,60 +420,27 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         _ => return None,
     };
     let result = &run["outcome"];
-    let (outcome, text) = if action != "dictate" && result == "unchanged" {
-        ("unchanged", original.unwrap_or_default())
-    } else if result["status"] == "failed"
-        && result["stage"] == "delivery"
-        && evidence["prepared_text"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    {
-        ("not_pasted", evidence["prepared_text"].as_str()?)
-    } else if result["status"] == "failed"
-        && (action == "dictate" || original.is_some_and(|s| !s.trim().is_empty()))
-    {
-        // A spell check is only listed once it has a selection worth showing.
-        ("failed", "")
-    } else if action == "dictate" && result["status"] == "retried" {
-        ("retried", result["output_text"].as_str()?.trim())
-    } else if result["status"] == "completed" {
-        let status = if result["delivery"]["paste_outcome"] == "Confirmed" {
-            "confirmed"
-        } else {
-            "unverified"
-        };
-        (
-            status,
-            result["output_text"].as_str().filter(|s| !s.is_empty())?,
-        )
-    } else {
-        return None;
-    };
+    let (outcome, text) = output(action, result, evidence, original)?;
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
-    let failure = (outcome == "failed").then(|| {
-        let error = result["error"].as_str().unwrap_or_default();
-        match result["stage"].as_str() {
-            Some("microphone") => crate::engine::microphone_message(error).to_owned(),
-            Some("delivery") => "Duma couldn’t insert the text.".into(),
-            _ if error.is_empty() && action == "spell_check" => "Spell check failed.".into(),
-            _ if error.is_empty() => "Transcription failed.".into(),
-            _ => error.to_owned(),
-        }
-    });
-    // Each attempt has a separate run ID, but all retries share one WAV.
-    let reused = run["audio"]["reused"]
-        .as_str()
-        .and_then(|s| Uuid::parse_str(s).ok());
-    let recording_id = reused.unwrap_or(id);
-    // Never use a path supplied by a log entry or the webview.
-    let has_audio = action == "dictate"
-        && (run["audio"]["saved"].is_string() || reused.is_some())
-        && paths
-            .audio()
-            .join(format!("{recording_id}.wav"))
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file());
+    let failure = failure_message(action, outcome, result);
+    let (recording_id, has_audio) = recording_info(paths, &row, id);
+    let source_run_id = linked_run(evidence, "source_run_id");
+    let root = linked_run(evidence, "root_run_id")
+        .or(source_run_id)
+        .unwrap_or(id);
+    let (stages, variants) = versions::variants(original, text, evidence);
     Some(HistoryItem {
+        can_choose_retry: evidence["can_choose_retry"] == true,
+        text_retry: text_retry(action, original, result, evidence, origin),
+        paste_source: match origin {
+            Origin::Synced => PasteSource::Synced,
+            Origin::Local => paste_source(outcome, &result["stage"], evidence),
+        },
+        source_run_id,
+        root,
+        stages,
+        variants,
+        selected: None,
         id,
         started_at: row["started_at"].as_str()?.to_owned(),
         action: action.to_owned(),
@@ -353,16 +453,16 @@ fn history_item(paths: &Paths, line: &[u8]) -> Option<HistoryItem> {
         text: text.to_owned(),
         outcome: outcome.to_owned(),
         timings: timings(&row),
-        duration_ms: evidence["recording"]["duration_ms"]
+        duration_ms: evidence["partial_audio_ms"]
             .as_u64()
+            .or_else(|| evidence["recording"]["duration_ms"].as_u64())
             .unwrap_or_default(),
         app: evidence["app"]["app_name"].as_str().map(str::to_owned),
         has_audio,
         recording_id,
         failure,
-        feedback: fs::read(feedback_path(paths, id))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        draft: None,
+        feedback: prior_feedback(paths, id),
     })
 }
 
@@ -372,14 +472,63 @@ pub fn recent(paths: &Paths) -> io::Result<Vec<HistoryItem>> {
 }
 
 pub(crate) fn find(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
-    Ok(read(paths, 1, Some(id))?.pop())
+    Ok(read(paths, 1, Some(id), |_| true)?.pop())
+}
+
+pub(crate) fn local_paste(paths: &Paths, id: Uuid) -> io::Result<Option<HistoryItem>> {
+    Ok(find(paths, id)?.filter(|item| item.paste_source != PasteSource::ServerAfterTimeout))
+}
+
+/// Only a previously eligible, in-memory result can survive a log read failure.
+/// Never substitute the cached final text for a version the writer selected.
+pub(crate) fn cached_paste(
+    paths: &Paths,
+    id: Uuid,
+    latest: Latest,
+) -> io::Result<Option<HistoryItem>> {
+    match local_paste(paths, id) {
+        Err(_)
+            if latest == Latest::Dictation
+                || !versions::choices(paths)?.contains_key(&id.to_string()) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 pub fn list(paths: &Paths, limit: usize) -> io::Result<Vec<HistoryItem>> {
-    read(paths, limit.max(1), None)
+    // Hide cancelled selections but retain the record for exact Paste last checks.
+    read(paths, limit.max(1), None, |item| {
+        item.action == "dictate" || item.outcome != "cancelled"
+    })
 }
 
-fn read(paths: &Paths, limit: usize, wanted: Option<Uuid>) -> io::Result<Vec<HistoryItem>> {
+/// A late provider answer needs evidence from this device, not a replicated failure.
+pub(crate) fn local_model_failure(paths: &Paths, latest: Latest) -> io::Result<Option<Uuid>> {
+    Ok(read_local(paths, 1, None, &|item| {
+        latest != Latest::Dictation || item.action == "dictate"
+    })?
+    .pop()
+    .filter(|item| item.paste_source == PasteSource::ServerAfterTimeout)
+    .map(|i| i.id))
+}
+
+pub(crate) fn latest(paths: &Paths, latest: Latest) -> io::Result<Option<HistoryItem>> {
+    Ok(read(paths, 1, None, |item| {
+        item.eligible()
+            && (latest != Latest::Dictation
+                || (item.action == "dictate" && item.original.is_some()))
+    })?
+    .pop())
+}
+
+fn read_local(
+    paths: &Paths,
+    limit: usize,
+    wanted: Option<Uuid>,
+    include: &impl Fn(&HistoryItem) -> bool,
+) -> io::Result<Vec<HistoryItem>> {
     let mut logs = Vec::new();
     for entry in fs::read_dir(paths.logs())? {
         let entry = entry?;
@@ -392,23 +541,192 @@ fn read(paths: &Paths, limit: usize, wanted: Option<Uuid>) -> io::Result<Vec<His
         }
     }
     logs.sort_unstable();
-    let raw = raw_ids(paths)?;
+    let needle = wanted.map(|id| id.to_string());
     let mut history = Vec::new();
-    for log in logs.into_iter().rev() {
+    'local: for log in logs.into_iter().rev() {
         let bytes = fs::read(log)?;
         for line in bytes.rsplit(|b| *b == b'\n') {
-            if let Some(mut item) = history_item(paths, line)
-                && wanted.is_none_or(|id| id == item.id)
+            if needle
+                .as_ref()
+                .is_some_and(|id| !std::str::from_utf8(line).is_ok_and(|s| s.contains(id)))
             {
-                item.raw = item.action == "dictate" && raw.contains(&item.id.to_string());
+                continue;
+            }
+            if let Some(item) = history_item(paths, line, Origin::Local)
+                && wanted.is_none_or(|id| id == item.id)
+                && include(&item)
+            {
                 history.push(item);
                 if history.len() == limit {
-                    return Ok(history);
+                    break 'local;
                 }
             }
         }
     }
     Ok(history)
+}
+
+fn read(
+    paths: &Paths,
+    limit: usize,
+    wanted: Option<Uuid>,
+    include: impl Fn(&HistoryItem) -> bool,
+) -> io::Result<Vec<HistoryItem>> {
+    let mut history = read_local(paths, limit, wanted, &include)?;
+    let choices = versions::choices(paths)?;
+    for item in &mut history {
+        item.select(&choices);
+    }
+    let mut remote = 0;
+    sync::remote(paths, wanted, |line| {
+        if let Some(mut item) = history_item(paths, line, Origin::Synced)
+            && wanted.is_none_or(|id| id == item.id)
+            && !history.iter().any(|local| local.id == item.id)
+            && !crate::engine::unresolved(paths, item.id)
+            && include(&item)
+        {
+            item.select(&choices);
+            history.push(item);
+            remote += 1;
+        }
+        remote < limit
+    })
+    .map_err(io::Error::other)?;
+    if remote > 0 {
+        history.sort_by_key(|item| std::cmp::Reverse(item.id));
+        history.truncate(limit);
+    }
+    sync::ratings(paths, &mut history).map_err(io::Error::other)?;
+    Ok(history)
+}
+
+pub fn discard_draft(
+    paths: &Paths,
+    id: Uuid,
+    expected: Option<&Feedback>,
+) -> io::Result<Option<Feedback>> {
+    let mut expected = expected.cloned();
+    if let Some(draft) = &mut expected {
+        let item = require_run(paths, id)?;
+        // New pill drafts acquire their exact final mask on the native side.
+        if draft.version.is_none() && item.draft.as_ref().is_some_and(|f| f.version.is_some()) {
+            draft.version = rated_version(&item, None)?;
+        }
+    }
+    sync::discard(paths, id, expected.as_ref()).map_err(io::Error::other)
+}
+
+pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
+    let item = require_run(paths, id)?;
+    let mut draft = feedback.clone();
+    draft.version = rated_version(&item, feedback.version)?;
+    protect_draft(&item, draft.version)?;
+    sync::backup(paths, id, &draft).map_err(io::Error::other)
+}
+
+fn protect_draft(item: &HistoryItem, version: Option<usize>) -> io::Result<()> {
+    if let Some(draft) = &item.draft
+        && rated_version(item, draft.version)? != version
+    {
+        return Err(io::Error::other(
+            "Finish the draft on its original version first.",
+        ));
+    }
+    Ok(())
+}
+
+// The pill rates the delivered text. Never infer its target from the current
+// History preference, which another window or device can change mid-note.
+fn rated_version(item: &HistoryItem, preview: Option<usize>) -> io::Result<Option<usize>> {
+    let mask = preview.or_else(|| item.variants.len().checked_sub(1));
+    if mask.is_some_and(|i| item.variant(i).is_none()) {
+        return Err(io::Error::other("Rated version unavailable"));
+    }
+    Ok(mask)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Submission {
+    Rating,
+    Note,
+}
+
+#[derive(Debug)]
+pub enum FeedbackSave {
+    Saved(Feedback),
+    ConfirmReplacement(Feedback),
+}
+
+pub fn submit_feedback(
+    paths: &Paths,
+    id: Uuid,
+    feedback: &Feedback,
+    purpose: Submission,
+    expected: Option<&Feedback>,
+) -> io::Result<FeedbackSave> {
+    let item = require_run(paths, id)?;
+    let version = rated_version(&item, feedback.version)?;
+    if matches!(purpose, Submission::Note) {
+        protect_draft(&item, version)?;
+    }
+    let feedback = &Feedback {
+        version,
+        ..feedback.clone()
+    };
+    let committed = sync::submitted(paths, id).map_err(io::Error::other)?;
+    // Older clients backed up unfinished notes to the same file as votes.
+    let legacy = if committed.is_none() {
+        item.feedback.as_ref()
+    } else {
+        None
+    };
+    // One revision per run. A stale editor or a different preview must not
+    // silently erase an existing correction, even when it has only files.
+    if let Some(previous) = &committed
+        && (!previous.note.is_empty() || !previous.attachments.is_empty())
+        && (previous.version != version || matches!(purpose, Submission::Note))
+        && Some(previous) != expected
+    {
+        return Ok(FeedbackSave::ConfirmReplacement(previous.clone()));
+    }
+    let mut prior = committed
+        .as_ref()
+        .filter(|rating| rating.version == version)
+        .cloned()
+        .unwrap_or(Feedback {
+            version,
+            helpful: feedback.helpful,
+            note: String::new(),
+            attachments: vec![],
+        });
+    prior.helpful = feedback.helpful;
+    let submitted = if matches!(purpose, Submission::Rating) {
+        &prior
+    } else {
+        feedback
+    };
+    for file in &submitted.attachments {
+        let path = attachment(paths, id, file.id)?;
+        if path.file_name().and_then(|n| n.to_str()) != Some(file.name.as_str()) {
+            return Err(io::Error::other("Invalid attachment"));
+        }
+    }
+    let draft = if !matches!(purpose, Submission::Rating) {
+        None
+    } else if submitted != feedback
+        && (!feedback.note.is_empty() || !feedback.attachments.is_empty())
+    {
+        protect_draft(&item, version)?;
+        Some(feedback)
+    } else {
+        item.draft
+            .as_ref()
+            .or(legacy)
+            .filter(|f| !f.note.is_empty() || !f.attachments.is_empty())
+    };
+    sync::submit(paths, id, submitted, draft, purpose, committed.as_ref())
+        .map_err(io::Error::other)?;
+    Ok(FeedbackSave::Saved(submitted.clone()))
 }
 
 /// Allow playback only for a recording exposed by the history list.
@@ -484,10 +802,10 @@ mod tests {
         let rating: Feedback = serde_json::from_str(r#"{"helpful":false,"note":"typo"}"#).unwrap();
         assert_eq!(rating.attachments, Vec::new());
         for name in ["../bad", "/", "a/b", ".", "..", ""] {
-            assert!(attach(&paths, run, name, b"").is_err());
+            assert!(attach(&paths, run, None, name, b"").is_err());
         }
         for bytes in [b"first", b"other"] {
-            let id = attach(&paths, run, "é.png", bytes).unwrap();
+            let id = attach(&paths, run, None, "é.png", bytes).unwrap();
             assert_eq!(
                 fs::read(attachment_dir(&paths, run, id).join("é.png")).unwrap(),
                 bytes
@@ -508,6 +826,7 @@ mod tests {
         let row = run(id, "private transcript").to_string();
         fs::write(&log, &row).unwrap();
         let mut feedback = Feedback {
+            version: None,
             helpful: true,
             note: String::new(),
             attachments: vec![],
@@ -542,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn dictation_keeps_exact_output_and_omits_repeats_and_cancelled_runs() {
+    fn dictation_keeps_exact_output_and_cancelled_audio_but_omits_repeats() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().into(),
@@ -558,12 +877,15 @@ mod tests {
         let log = format!("{repeat}\n{valid}\n{cancelled}\n{{");
         fs::write(paths.logs().join("duma-2026-12-12.jsonl"), log).unwrap();
         fs::write(paths.audio().join(format!("{other}.wav")), b"other").unwrap();
-        assert!(!recent(&paths).unwrap()[0].has_audio);
+        assert!(!recent(&paths).unwrap()[1].has_audio);
         assert!(audio(&paths, "../settings.json").is_err());
-        assert!(audio(&paths, &other.to_string()).is_err());
+        assert_eq!(audio(&paths, &other.to_string()).unwrap(), b"other");
         fs::write(paths.audio().join(format!("{id}.wav")), b"voice").unwrap();
         let items = recent(&paths).unwrap();
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].outcome, "cancelled");
+        assert_eq!(items[0].text, "");
+        let items = &items[1..];
         assert_eq!(items[0].action, "dictate");
         assert_eq!(items[0].original.as_deref(), Some("hello"));
         assert_eq!(items[0].text, " Hello!");
@@ -582,7 +904,8 @@ mod tests {
         let mut row = run(Uuid::now_v7(), "Final.");
         row["evidence"] = Value::Null;
         row["run"]["audio"] = json!("skipped");
-        let parse = |value: &Value| history_item(&paths, value.to_string().as_bytes());
+        let parse =
+            |value: &Value| history_item(&paths, value.to_string().as_bytes(), Origin::Local);
         assert_eq!(parse(&row).unwrap().original, None);
         row["run"]["outcome"]["output_text"] = Value::Null;
         assert!(parse(&row).is_none());
@@ -603,7 +926,8 @@ mod tests {
         spell["run"]["action"] = json!("spell_check");
         spell["run"]["outcome"]["delivery"]["paste_outcome"] = json!("Unverified");
         spell["evidence"]["field_context"] = json!("private");
-        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes()).unwrap();
+        let parse =
+            |row: &Value| history_item(&paths, row.to_string().as_bytes(), Origin::Local).unwrap();
         let old = parse(&spell);
         assert_eq!(old.action, "spell_check");
         assert_eq!(old.original, None);
@@ -635,7 +959,7 @@ mod tests {
         let mut row = run(Uuid::now_v7(), "unused");
         row["run"] = json!({"action": "spell_check", "outcome":
             {"status": "failed", "stage": "spell_check", "error": "Spell check timed out."}});
-        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes());
+        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes(), Origin::Local);
         for input in [Value::Null, json!(""), json!(" \n")] {
             row["evidence"] = json!({"spell_input": input});
             assert!(parse(&row).is_none());

@@ -1,18 +1,64 @@
 //! Only the operations that touch hardware, the desktop or the network.
+use super::Recording;
+use super::recording::Chunks;
 use anyhow::Result;
 use duma_openai::transcribe::{self, Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::backend::{Backend, Http};
 
 pub(super) type Stop = Box<dyn FnOnce() -> Result<(Vec<f32>, Value)>>;
+
+// A key release or Escape only requests a stop. Keep ownership through native
+// teardown, even if the job future is dropped before it can collect the audio.
+pub(super) struct Recorder {
+    stop: Option<Stop>,
+    _owner: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Recorder {
+    pub(super) async fn open(
+        microphone: &Arc<tokio::sync::Mutex<()>>,
+        ports: &impl Ports,
+        device: Option<String>,
+        chunks: Chunks,
+        release: &tokio::sync::watch::Receiver<Recording>,
+    ) -> Result<Self> {
+        let owner = Arc::clone(microphone).lock_owned().await;
+        // A waiting press may have ended during the previous native stop.
+        anyhow::ensure!(
+            !matches!(*release.borrow(), Recording::Stopped(_)),
+            "shortcut released before microphone ready"
+        );
+        let stop = ports.record(device, chunks)?;
+        Ok(Self {
+            stop: Some(stop),
+            _owner: owner,
+        })
+    }
+
+    pub(super) fn stop(mut self) -> Result<(Vec<f32>, Value)> {
+        self.stop.take().expect("the recorder stops once")()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop();
+        }
+    }
+}
+
 pub(super) trait Ports: Clone + Send + 'static {
-    fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop>;
+    fn record(&self, device: Option<String>, chunks: Chunks) -> Result<Stop>;
     fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> impl Future<Output = Transcript> + Send;
@@ -23,6 +69,13 @@ pub(super) trait Ports: Clone + Send + 'static {
     fn running(&self) -> bool;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;
+    fn same_field(
+        &self,
+        prior: Option<&duma_platform::FieldHandle>,
+        current: Option<&duma_platform::FieldHandle>,
+    ) -> Option<bool> {
+        prior?.same_field(current?).ok()
+    }
     fn read(&self, focus: &mut Focus);
     fn copy_selection(
         &self,
@@ -62,13 +115,13 @@ pub(super) struct Native {
 
 impl Ports for Native {
     #[cfg(not(feature = "audio"))]
-    fn record(&self, _device: Option<String>, _chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
+    fn record(&self, _device: Option<String>, _chunks: Chunks) -> Result<Stop> {
         anyhow::bail!("microphone capture is disabled in this build")
     }
 
     #[cfg(feature = "audio")]
-    fn record(&self, device: Option<String>, chunks: UnboundedSender<Vec<i16>>) -> Result<Stop> {
-        let ui = std::sync::Arc::clone(&self.ui);
+    fn record(&self, device: Option<String>, chunks: Chunks) -> Result<Stop> {
+        let ui = Arc::clone(&self.ui);
         ui(super::UiEvent::Working { label: "Starting" });
         // Bracket input with mute. Opening or closing a Bluetooth mic can
         // change which output device Core Audio exposes.
@@ -81,7 +134,7 @@ impl Ports for Native {
                 ui(super::UiEvent::Level {
                     peak: duma_platform::audio::level(samples),
                 });
-                let _ = chunks.send(transcribe::pcm16(samples).collect());
+                chunks.send(transcribe::pcm16(samples).collect());
             }),
         )?;
         Ok(Box::new(move || {
@@ -97,10 +150,11 @@ impl Ports for Native {
     async fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> Transcript {
-        let connection = match Connection::open(secret).await {
+        let connection = match Connection::open(secret, keywords).await {
             Ok(connection) => connection,
             Err(record) => return record,
         };

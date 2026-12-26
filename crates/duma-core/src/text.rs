@@ -1,6 +1,27 @@
 //! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context,
 //! UTF-16 conversions.
 
+use regex::Regex;
+use std::sync::LazyLock;
+
+// One definition for model masking, dictionary rules and local math.
+pub(crate) static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?x)
+    ```(?s:.*?)```|`[^`\n]+`
+    |\[[^\]\r\n]*\]\((?:\\.|[^\s()\\]|\([^()\s]*\))+\)
+    |[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+
+    |["'](?:[A-Za-z]:\\|\\\\|~?/|\.\.?/)[^"'\r\n]+["']
+    |(?:[A-Za-z]:\\|\\\\|~/|\.\.?/|\B/[A-Za-z_.]|[A-Za-z_][\w.-]*/(?:[\w.-]+/|[\w-]+\.[\w-]+))[^\s"<>]*
+    |\b[\w.+-]+@[\w.-]+\.\w+\b
+    |\b[\w-]*[_][\w-]+\b
+    |\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b
+    |\b[A-Za-z0-9_]{20,}\b
+"#,
+    )
+    .expect("literal patterns")
+});
+
 /// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
 pub(crate) fn is_terminal(app: &duma_platform::AppContext) -> bool {
     const TERMINALS: &str = "windowsterminal powershell pwsh cmd wezterm alacritty kitty terminal iterm ghostty warp mintty conemu cmder";
@@ -110,7 +131,6 @@ fn amount(words: &[String]) -> Option<(usize, usize)> {
 }
 
 fn arithmetic(text: &str) -> bool {
-    use std::sync::LazyLock;
     static BARE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"[0-9)]\s*(?:[-+*/×÷−]\s*[-+0-9(]|%)").expect("bare arithmetic")
     });
@@ -118,7 +138,6 @@ fn arithmetic(text: &str) -> bool {
 }
 
 fn expand_symbols(text: &str) -> String {
-    use std::sync::LazyLock;
     static GROUPED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\b[0-9]{1,3}(?:,[0-9]{3})+\b").expect("grouped number")
     });
@@ -485,6 +504,23 @@ fn natural_cleanup(input: &[String], mut target: &[String], output: &str) -> boo
 }
 
 pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
+    // Bare links and paths absorb trailing punctuation. Permit a new sentence
+    // mark without stripping any characters that belonged to the original.
+    let mut written = LITERAL.find_iter(output);
+    let matches = LITERAL.find_iter(transcript).all(|source| {
+        written.next().is_some_and(|literal| {
+            let original = source.as_str();
+            literal.as_str() == original
+                || (original.contains(['/', '\\'])
+                    && matches!(
+                        literal.as_str().strip_prefix(original),
+                        Some("." | "," | "!" | "?" | ";" | ":")
+                    ))
+        })
+    });
+    if !matches || written.next().is_some() {
+        return Err("output changed a link, reference or code fragment".into());
+    }
     meaning_guard(transcript, output, Input::Dictation)
 }
 
@@ -494,11 +530,11 @@ pub(crate) fn spell_guard(selection: &str, output: &str) -> Result<(), String> {
 
 /// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
 pub(crate) fn rules_cleanup(transcript: &str) -> String {
-    // Capitalization can rename a variable in a supplied equation.
-    if transcript.contains('=') {
+    // Capitalization can rename a variable, path or address.
+    let text = transcript.trim();
+    if transcript.contains('=') || LITERAL.find(text).is_some_and(|m| m.start() == 0) {
         return transcript.to_owned();
     }
-    let text = transcript.trim();
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -837,6 +873,30 @@ mod tests {
                 "{source} → {output}"
             );
         }
+    }
+
+    #[test]
+    fn dictation_allows_new_punctuation_after_paths_without_changing_the_literal() {
+        for literal in [
+            "https://example.org/A?x=1",
+            "/tmp/Notes.txt",
+            r"C:\MyFile.txt",
+        ] {
+            let spoken = format!("read {literal}");
+            assert!(
+                dictation_guard(&spoken, &format!("Read {literal}.")).is_ok(),
+                "{literal}"
+            );
+            assert!(
+                dictation_guard(&spoken, &format!("Read {}.", literal.to_lowercase())).is_err()
+            );
+        }
+        assert!(
+            dictation_guard("read https://example.org/a?", "Read https://example.org/a.").is_err()
+        );
+        assert!(
+            dictation_guard("read https://example.org/a", "Read https://example.org/a/.").is_err()
+        );
     }
 
     #[test]
