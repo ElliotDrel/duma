@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, HANDLE, 
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
@@ -187,8 +187,8 @@ impl LocalField {
             // SAFETY: The pattern is a live interface in this COM apartment.
             if let Ok(ranges) = unsafe { pattern.GetSelection() } {
                 // SAFETY: ranges is the live array returned by this apartment's pattern.
-                if unsafe { ranges.Length() }.unwrap_or(0) > 0 {
-                    // SAFETY: The array has at least one element.
+                if unsafe { ranges.Length() }? == 1 {
+                    // SAFETY: The array has exactly one element.
                     let selection = unsafe { ranges.GetElement(0)? };
                     // SAFETY: selection is a live range; -1 requests the entire text.
                     let selected = unsafe { selection.GetText(-1)? }.to_string();
@@ -339,6 +339,12 @@ fn control_type_name(id: i32) -> String {
     name.to_string()
 }
 
+/// Windows build independent of the application compatibility manifest.
+pub fn os_version() -> String {
+    let v = windows_version::OsVersion::current();
+    format!("Windows {}.{}.{}", v.major, v.minor, v.build)
+}
+
 pub(crate) fn modifiers_down() -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
         .iter()
@@ -450,7 +456,7 @@ impl Drop for ClipboardGuard {
 /// Every byte-based clipboard format the user had.
 pub(crate) struct ClipboardSnapshot {
     formats: Vec<(u32, Vec<u8>)>,
-    sequence: u64,
+    pub(crate) sequence: u64,
 }
 
 impl std::fmt::Debug for ClipboardSnapshot {
@@ -516,6 +522,13 @@ impl ClipboardSnapshot {
     /// Number of saved clipboard formats.
     pub(crate) fn format_count(&self) -> usize {
         self.formats.len()
+    }
+
+    pub(crate) fn format_types(&self) -> std::collections::BTreeSet<&'static str> {
+        self.formats
+            .iter()
+            .map(|(id, _)| format_type(*id))
+            .collect()
     }
 
     /// Writes the saved contents to the clipboard.
@@ -628,8 +641,64 @@ pub(crate) fn clipboard_sequence() -> u64 {
     u64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-pub(crate) fn clipboard_text() -> Option<String> {
+#[cfg(test)]
+fn clipboard_text() -> Option<String> {
     let _guard = ClipboardGuard::open(None).ok()?;
+    read_text_locked()
+}
+
+fn owner_pid() -> Option<i32> {
+    // SAFETY: This query has no arguments and returns a borrowed window.
+    let owner = unsafe { GetClipboardOwner() }.ok()?;
+    let mut pid = 0;
+    // SAFETY: pid is writable. A destroyed window leaves the PID unknown.
+    unsafe { GetWindowThreadProcessId(owner, Some(&raw mut pid)) };
+    i32::try_from(pid).ok().filter(|p| *p > 0)
+}
+
+fn format_type(id: u32) -> &'static str {
+    match id {
+        1 | 7 => "text",
+        13 => "unicode_text",
+        2 | 8 | 17 => "bitmap",
+        15 => "files",
+        16 => "locale",
+        0xc000..=0xffff => "registered",
+        _ => "other",
+    }
+}
+
+// Publishing several formats and rendering delayed data can each advance
+// the generation. Only adopt a later generation while holding OpenClipboard.
+pub(crate) fn read_copy(
+    pid: Option<i32>,
+    before: u64,
+    trace: &mut crate::CopyTrace,
+) -> Result<Option<(Option<String>, u64)>> {
+    let _guard = ClipboardGuard::open(None)?;
+    let owner = owner_pid();
+    if pid.is_none() || pid != owner || clipboard_sequence() == before {
+        return Ok(None);
+    }
+    let mut format = 0;
+    loop {
+        // SAFETY: The clipboard is open and format is zero or the previous entry.
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            // SAFETY: Read the last error immediately after enumeration.
+            if unsafe { GetLastError() }.is_err() {
+                // Diagnostics must never bypass restoration of an owned copy.
+                trace.copied_types.insert("enumeration_failed");
+            }
+            break;
+        }
+        trace.copied_types.insert(format_type(format));
+    }
+    let text = read_text_locked();
+    Ok((owner_pid() == owner).then(|| (text, clipboard_sequence())))
+}
+
+fn read_text_locked() -> Option<String> {
     // SAFETY: The guard keeps the clipboard open and CF_UNICODETEXT uses an HGLOBAL.
     let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
     // SAFETY: handle is the CF_UNICODETEXT HGLOBAL and the open guard is still held.
@@ -683,6 +752,18 @@ pub(crate) fn set_clipboard_text(text: &str, backup: &ClipboardSnapshot) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{ClipboardSnapshot, clipboard_text};
+
+    #[test]
+    fn clipboard_trace_uses_categories_even_for_custom_formats() {
+        let snapshot = ClipboardSnapshot {
+            formats: vec![(13, vec![]), (0xc001, vec![]), (0xc002, vec![])],
+            sequence: 1,
+        };
+        assert_eq!(
+            snapshot.format_types(),
+            ["registered", "unicode_text"].into()
+        );
+    }
 
     /// Touches the real clipboard (and restores it); run with `cargo test -- --ignored`.
     #[test]

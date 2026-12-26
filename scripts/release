@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Prepare a version PR only.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/release <patch|minor|major|X.Y.Z>
+
+Bumps the version from current origin/main on a new branch release/vX.Y.Z, commits,
+pushes and opens a PR whose body previews the changelog. Merging never releases.
+Release requires separate dispatch and Elliot's approval of the exact main SHA.
+Needs a clean working tree, cargo and an authenticated gh.
+USAGE
+}
+
+case "${1:-}" in
+  "" | -h | --help | help) usage; exit 0 ;;
+  patch | minor | major) ;;
+  *)
+    part='(0|[1-9][0-9]*)'
+    [[ "$1" =~ ^$part\.$part\.$part$ ]] || { echo "Not a stable version: $1" >&2; exit 2; }
+    ;;
+esac
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+[ -z "$(git status --porcelain)" ] || { echo "Commit or set aside your changes first." >&2; exit 1; }
+
+git fetch -q origin main --tags
+current=$(git show origin/main:Cargo.toml | grep -m1 '^version' | cut -d'"' -f2)
+IFS=. read -r major minor patch <<< "$current"
+case "$1" in
+  patch) next="$major.$minor.$((patch + 1))" ;;
+  minor) next="$major.$((minor + 1)).0" ;;
+  major) next="$((major + 1)).0.0" ;;
+  *) next=$1 ;;
+esac
+if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
+  echo "v$next is already tagged." >&2
+  exit 1
+fi
+[ "$(printf '%s\n%s\n' "$current" "$next" | sort -V | tail -1)" = "$next" ] && [ "$next" != "$current" ] ||
+  { echo "v$next must be higher than v$current." >&2; exit 1; }
+
+branch="release/v$next"
+if git rev-parse -q --verify "refs/heads/$branch" >/dev/null || git ls-remote --exit-code -q --heads origin "$branch" >/dev/null; then
+  echo "$branch already exists from an earlier attempt. Delete it locally and on origin, or open its PR." >&2
+  exit 1
+fi
+git switch -q -c "$branch" origin/main
+sed -i.bak -E "s/^version = \"$current\"/version = \"$next\"/" Cargo.toml && rm Cargo.toml.bak
+sed -i.bak -E "s/\"version\": \"$current\"/\"version\": \"$next\"/" app/package.json && rm app/package.json.bak
+cargo update --workspace --offline -q 2>/dev/null || cargo update --workspace -q
+git diff --stat
+git commit -qam "Release v$next"
+repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+notes=$(gh api "repos/$repo/releases/generate-notes" -f tag_name="v$next" -f target_commitish="$(git rev-parse origin/main)" --jq .body)
+git push -q -u origin "$branch"
+gh pr create --head "$branch" --title "Release v$next" --body "$(cat <<BODY
+**Prepare v$next only.** Merging grants no release approval. Tagging, backend deployment and publication require Elliot's approval of the exact main commit in a separate run. See [release safeguards](https://github.com/$repo/blob/main/docs/releasing.md).
+
+## Changelog preview
+
+$notes
+BODY
+)"
