@@ -342,7 +342,7 @@ impl<P: Ports> Job<P> {
                 // The just-cancelled run may still be queued on the log writer.
                 // A failed lookup cannot establish that a remote result is safe.
                 // Keep the previous eligible paste in memory instead.
-                if self.snapshot.log.flush().recv().is_ok()
+                if self.snapshot.log.terminal_readable(run.id)
                     && let Ok(local) = history::find(&self.snapshot.paths, run.id)
                     && !local.as_ref().is_some_and(|item| {
                         matches!(

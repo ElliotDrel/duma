@@ -18,6 +18,7 @@ pub const SCHEMA_VERSION: u32 = 4;
 enum WriteRequest {
     Line(PathBuf, Value, Option<PathBuf>),
     Flush(Sender<()>),
+    CheckTerminal(PathBuf, uuid::Uuid, Sender<bool>),
 }
 
 #[derive(Clone, Debug)]
@@ -66,8 +67,12 @@ impl EventLog {
         std::thread::Builder::new()
             .name("duma-log".into())
             .spawn(move || {
+                let mut failed = std::collections::HashSet::new();
                 for request in rx {
                     match request {
+                        WriteRequest::CheckTerminal(dir, id, done) => {
+                            let _ = done.send(!failed.contains(&(dir, id)));
+                        }
                         WriteRequest::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -84,6 +89,13 @@ impl EventLog {
                                 Ok(())
                             });
                             if let Err(error) = written {
+                                if line["event"] == "run_completed"
+                                    && let Some(id) = line["run_id"]
+                                        .as_str()
+                                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                                {
+                                    failed.insert((dir, id));
+                                }
                                 // Not log::error!: the logger writes through this thread.
                                 eprintln!("writing {}: {error}", path.display());
                             } else if let Some(marker) = pending {
@@ -112,6 +124,16 @@ impl EventLog {
         let (tx, rx) = mpsc::channel();
         let _ = self.tx.send(WriteRequest::Flush(tx));
         rx
+    }
+
+    /// Fence earlier writes and reject a missing outcome if this worker lost it.
+    /// Ordinary log failures and other profiles cannot disqualify this run.
+    pub(crate) fn terminal_readable(&self, id: uuid::Uuid) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(WriteRequest::CheckTerminal(self.dir.clone(), id, tx))
+            .is_ok()
+            && rx.recv().unwrap_or(false)
     }
 
     /// Writes one event. `data` must be a JSON object; its fields are merged into the line.
