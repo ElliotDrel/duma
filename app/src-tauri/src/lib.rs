@@ -5,6 +5,7 @@ mod update;
 
 use std::sync::Arc;
 
+use duma_core::dictionary::{Change, Dictionary};
 use duma_core::engine::{Engine, ShortcutMode, Startup, Status, UiEvent, UiSink};
 use duma_core::history;
 use duma_core::paths::{Channel, Paths};
@@ -75,6 +76,23 @@ async fn reveal_folder(
             "logs" => status.logs_dir,
             "data" => status.data_dir,
             _ => return Err("Unknown folder".into()),
+        })
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn dictionary(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    revision: Option<u64>,
+    change: Option<Change>,
+) -> CommandResult<Dictionary> {
+    let engine = engine.scoped(epoch);
+    engine
+        .with_profile(|paths| match (revision, change) {
+            (Some(revision), Some(change)) => Dictionary::change(&paths.root, revision, change),
+            (None, None) => Dictionary::load(&paths.root),
+            _ => Err(std::io::Error::other("Reload your dictionary.").into()),
         })
         .map_err(err)
 }
@@ -652,6 +670,7 @@ pub fn run() -> tauri::Result<()> {
             status,
             get_settings,
             save_settings,
+            dictionary,
             recent_history,
             reveal_folder,
             set_version,

@@ -35,6 +35,16 @@ While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show
 
 Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
+## Personal dictionary
+
+Open **Dictionary** after signing in. Save the spelling and capitalization you want, or choose **Import** and paste one term per line. Search entries to edit or remove them. Changes apply to your next action, including spell check on text you typed yourself. Your dictionary starts empty and stays with this account on this computer.
+
+- **Spelling hints** help the speech and writing models recognize names and jargon. Duma sends a short list of relevant hints with each request. The backend saves the writing request with those hints. Recognition can vary.
+- **Shortcuts** always replace matching words or phrases locally. Enter `aky flow` as the shortcut and `Akiflow` as the expansion. Matching ignores case and skips links, code spans and equation tokens. For overlapping shortcuts, the longest match wins. A shortcut still works if cleanup times out. Duma keeps expansion rules out of model hints.
+- **Record correction** twice with the same pair to teach Duma a spelling hint. For example, enter `Superbase` and `Supabase`. Learned entries show the original spelling. Choose **Dismiss** to prevent the same suggestion from returning. Duma does not watch your typing.
+
+Open **Versions** in History to undo the dictionary step without another model request. Editing your dictionary later leaves earlier versions unchanged. Standalone selection math skips the dictionary.
+
 ## History and recovery
 
 **History** opens with up to 100 recent dictations, spell checks and Math Mode results on this Mac. Choose **Load older** for earlier entries. Compare the original transcript or selection with the final text. Deletions are struck through and additions are underlined. Choose **Side by side**, **Original** or **Final text** on a changed entry.
@@ -104,11 +114,11 @@ The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_T
 
 Installed builds check [GitHub Releases](https://github.com/ElliotDrel/duma/releases) in the background at launch and every four hours. Duma verifies the package and signed version, then waits for ten quiet seconds after activity or leaving Settings. Active sign-in, microphone tests and Settings changes also delay installation. Once installation starts, Duma ignores new shortcuts until it restarts or the installation fails. A failed check or download leaves the running app usable until the next check. Dev builds never auto-update.
 
-**Hold releases until [#53](https://github.com/ElliotDrel/duma/issues/53) enforces approval.** The current workflow can publish automatically on a matching tag. Elliot’s explicit approval of the exact release commit is a manual requirement. Never push a release tag, deploy or publish without that approval.
+**Production remains on hold.** Complete the [release setup and disposable rehearsal](releasing.md) with separate authorization before rollout. Public launch is a separate decision.
 
-To prepare an update, choose a higher version than the installed build. Bump the workspace version and lockfile together, then push a matching stable tag such as `v0.2.0` from the tested commit. [Release CI](../.github/workflows/release.yml) runs tests and startup checks, then stages both platforms in one draft. Publication requires a disk image and signed update entries for Apple Silicon, Intel Mac and x64 Windows. If packaging fails, rerun the failed jobs. CI verifies the final packages and signed versions against the app’s embedded public key and rebuilds the feed. Never move a published tag. For a faulty published build, ship the corrected code with a higher version.
+Use `scripts/release patch` to prepare a version PR. Merging, editing the version or pushing a tag cannot trigger [Release](../.github/workflows/release.yml). Dispatch a fresh run for the full reviewed SHA at the tip of `main`. Mac and Windows must both pass CI and produce signed updater packages. The Windows installer itself lacks Windows code signing.
 
-Keep the Tauri signing key backed up privately. GitHub Actions uses `TAURI_SIGNING_PRIVATE_KEY` and the app embeds its public key. This authenticates updates. Initial installer trust and macOS permission continuity require separate OS signing setup. Verify microphone and Accessibility access after an actual Mac upgrade.
+Elliot’s production approval covers the tag, draft, backend deployment and publication together for that exact commit. Signing approval cannot authorize production. A changed commit needs fresh approval. Follow the [recovery steps](releasing.md#rehearsal-and-recovery) after a failure. Never move a tag or reuse a draft.
 
 ## License
 

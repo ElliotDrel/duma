@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, onUiEvent, type Settings, type Status } from "./api";
 import { core, labels, Shortcut, type CoreAction } from "./Shortcut";
 import { keyboard } from "./keyboard";
+import { Dictionary } from "./Dictionary";
 import { History, Sidebar, type Page } from "./History";
 
 const { mac, display } = keyboard;
@@ -201,7 +202,7 @@ export function App() {
         <button onClick={() => void api.cancelActive().catch(reason => setCancelError(String(reason)))}>Cancel current action</button>
         {cancelError && <span role="alert" className="error">{cancelError}</span>}
       </div>}
-      {current === "history" ? (
+      {current === "dictionary" ? <Dictionary /> : current === "history" ? (
         <History shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
           openSettings={() => setPage("settings")} />
       ) : <main className="settings">

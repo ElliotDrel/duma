@@ -5,9 +5,10 @@ import { listen } from "@tauri-apps/api/event";
 import logo from "../src-tauri/icons/128x128.png";
 import { api, onUiEvent, type HistoryItem } from "./api";
 
-export type Page = "history" | "settings";
+export type Page = "history" | "dictionary" | "settings";
 
 const paths = {
+  dictionary: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14M5 9l4 .5M5 13l4 .5",
   history: "M3 10v4m4.5-8v12M12 3v18m4.5-15v12M21 10v4",
   settings: "M10 2h4l.6 2.5 2 .8 2.2-1.2 2.9 2.9-1.3 2.3.8 1.9 2 .6v3.5l-2 .6-.8 1.9 1.3 2.2-2.9 2.9-2.2-1.2-2 .8-.6 2h-4l-.6-2-2-.8-2.2 1.2L2.3 20l1.3-2.2-.8-1.9-2-.6v-3.5l2-.6.8-1.9L2.3 7l2.9-2.9 2.2 1.2 2-.8Z M15.7 13.3a3.7 3.7 0 1 1-7.4 0 3.7 3.7 0 1 1 7.4 0",
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2",
@@ -28,10 +29,10 @@ export function Sidebar({ page, change, disabled, signedIn }: {
 }) {
   return <nav aria-label="Duma">
     <div className="brand"><img src={logo} alt="" width="30" height="30" /><span>Duma</span></div>
-    {(["history", "settings"] as const).map(key => {
-      const label = key === "settings" ? "Settings" : "History";
+    {(["history", "dictionary", "settings"] as const).map(key => {
+      const label = key[0].toUpperCase() + key.slice(1);
       return <button key={key} aria-label={label} title={label} aria-current={page === key ? "page" : undefined}
-        disabled={disabled || (!signedIn && key === "history")} onClick={() => change(key)}>
+        disabled={disabled || (!signedIn && key !== "settings")} onClick={() => change(key)}>
         <Icon name={key} /><span>{label}</span>
       </button>;
     })}

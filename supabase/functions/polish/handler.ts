@@ -14,6 +14,12 @@ const limits = { app_name: 200, window_title: 300, before_cursor: 600 };
 
 function isContext(value: unknown): value is PromptContext {
   return isObject(value) &&
+    (value.vocabulary === undefined ||
+      (Array.isArray(value.vocabulary) && value.vocabulary.length <= 32 &&
+        value.vocabulary.every((word: unknown) =>
+          typeof word === "string" && word.trim() && [...word].length <= 128 &&
+          !/[<>\p{Cc}]/u.test(word)
+        ))) &&
     (value.math_mode === undefined || typeof value.math_mode === "boolean") &&
     Object.entries(limits).every(([field, limit]) =>
       value[field] === undefined ||

@@ -8,6 +8,11 @@ A signed-in user can read their own `runs`, which is what paste last needs.
 Production uses the [`openai_calls` migration](migrations/20261214020044_openai_calls.sql)
 with `polish` version 4 and `token` version 3. The optional `context.math_mode` flag
 asks polish to preserve unfinished equations for calculation on the desktop.
+The optional `context.vocabulary` list carries up to 32 single-line spelling
+hints of at most 128 characters each. The Responses input and its stored trace
+include these terms. Shortcut rules and pending correction evidence stay local.
+The token endpoint carries no dictionary. The desktop configures keywords
+when it opens each transcription session.
 Traces start at deployment. Earlier runs
 retain their summaries. Signed-in users can read only their own traces.
 Pushing desktop changes to `main` does not deploy these functions.

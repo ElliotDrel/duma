@@ -74,6 +74,7 @@ struct World {
     backup_failure: bool,
     blocked: Option<(Block, mpsc::Sender<()>)>,
     live: Transcript,
+    keywords: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -246,10 +247,12 @@ impl Ports for Fake {
     async fn live(
         &self,
         secret: &str,
+        keywords: &[String],
         mut audio: UnboundedReceiver<Vec<i16>>,
         source: duma_openai::transcribe::AudioSource,
     ) -> Transcript {
         assert_eq!(secret, format!("fake-secret-{}", self.world().secrets));
+        self.world().keywords.push(keywords.to_vec());
         let first = audio.recv().await.expect("recorded chunk");
         if source == duma_openai::transcribe::AudioSource::Recording {
             assert_eq!(first.len(), 12_000);
@@ -3384,3 +3387,5 @@ fn stalled_sync_does_not_gate_release_or_selection_replacement() {
     eprintln!("Simulated dispatch with sync blocked. Release {release} ms, selection {press} ms");
     finish.send(()).unwrap();
 }
+
+mod dictionary;
