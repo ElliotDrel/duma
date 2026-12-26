@@ -52,7 +52,7 @@ function Overlay() {
   const result = review ?? (event.type === "done" ? event : null);
   const status = secondary ?? (event === review ? null : event);
   if (!review && event.type === "idle") return null;
-  const tone = (shown: UiEvent | null) => shown?.type === "message" || shown?.type === "secondary" ? shown.level : shown?.type ?? "idle";
+  const tone = (shown: UiEvent) => shown.type === "message" || shown.type === "secondary" ? shown.level : shown.type;
   return (
     <div className="stage">
       {secondary && !review && !result && <div className={`pill secondary ${tone(secondary)}`} role="status">

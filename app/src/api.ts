@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type InputDevice = { id: string; name: string; is_default: boolean };
 
-export type Attachment = { id: string; name: string };
+type Attachment = { id: string; name: string };
 export type Rating = { helpful: boolean; note: string; attachments?: Attachment[] };
 
 export type HistoryItem = {

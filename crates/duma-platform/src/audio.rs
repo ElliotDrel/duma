@@ -144,7 +144,6 @@ impl Sink for StreamSink {
     }
 }
 
-/// An active microphone recording.
 pub struct Recording {
     recorder: Recorder<StreamSink>,
     started: Instant,
@@ -162,22 +161,17 @@ impl fmt::Debug for Recording {
     }
 }
 
-/// Timing and device information collected during a recording.
 #[derive(Debug, Serialize)]
 pub struct RecordingStats {
-    /// Name of the recording device.
     pub device_name: String,
     /// Sample rate in hertz.
     pub sample_rate: u32,
-    /// Time to open the input device, in milliseconds.
     pub open_ms: u64,
     /// From start to the first audio chunk.
     pub first_audio_ms: Option<u64>,
     /// Time from the start request to the stopped recording.
     pub duration_ms: u64,
-    /// Frames lost during capture.
     pub dropped_frames: u64,
-    /// Recorder's reason for ending capture.
     pub end_reason: String,
 }
 

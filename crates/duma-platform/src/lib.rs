@@ -2,7 +2,7 @@
 //! UI Automation, `SendInput` and the Win32 clipboard on Windows;
 //! Accessibility (AX), `CGEvent` and `NSPasteboard` on macOS.
 //!
-//! Public API is identical on both platforms; `native` holds the per-OS code.
+//! `native` holds the per-OS code.
 
 #[cfg(feature = "audio")]
 pub mod audio;
@@ -47,16 +47,14 @@ pub struct AppContext {
     pub app_name: Option<String>,
     /// Executable path on Windows, bundle identifier on macOS.
     pub app_id: Option<String>,
-    /// Process identifier of the foreground application.
     pub pid: Option<i32>,
-    /// Title of the foreground window, when available.
     pub window_title: Option<String>,
     /// The target runs elevated and Duma does not, so Windows silently drops injected keys (UIPI).
     pub is_elevated: bool,
 }
 
 /// What a text field reported at one moment.
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldState {
     /// Full field text, when the OS exposes it.
     pub text: Option<String>,
@@ -81,17 +79,13 @@ pub struct Focus {
     /// How the field was identified, without recording its contents.
     pub lookup: &'static str,
     pub read_error: Option<String>,
-    /// Foreground application details.
     pub app: AppContext,
-    /// Handle for reading text in the captured field.
     pub field: Option<FieldHandle>,
-    /// Accessibility role and input protection.
     pub info: FieldInfo,
     /// Text and selection at capture time.
     pub state: FieldState,
 }
 
-/// Replaces the clipboard contents with plain text.
 pub fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
     let backup = save_clipboard()?;
     native::set_clipboard_text(text, &backup)?;

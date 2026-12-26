@@ -126,7 +126,6 @@ pub fn focus() -> Focus {
 }
 
 impl FieldHandle {
-    /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         LocalField(self.element.resolve()?).read()
     }
@@ -513,7 +512,6 @@ impl ClipboardSnapshot {
         })
     }
 
-    /// Number of saved clipboard formats.
     pub(crate) fn format_count(&self) -> usize {
         self.formats.len()
     }

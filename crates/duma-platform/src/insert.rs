@@ -42,7 +42,6 @@ pub(crate) enum Shortcut {
 
 /// What the field exposed after Duma sent the paste shortcut.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[non_exhaustive]
 pub enum PasteOutcome {
     /// The field exposed the expected replacement at the original UTF-16 range.
     Confirmed,
@@ -56,16 +55,13 @@ pub enum PasteOutcome {
 pub struct InsertReport {
     /// Insertion method used.
     pub method: &'static str,
-    /// Whether the field's text was observed to change.
     pub paste_outcome: PasteOutcome,
     pub observation: &'static str,
     /// Time spent waiting for another Duma clipboard operation to finish.
     pub clipboard_wait_ms: u64,
     /// Time spent waiting for modifier keys to be released.
     pub modifier_wait_ms: u64,
-    /// Time spent saving the previous clipboard contents.
     pub backup_ms: u64,
-    /// Time spent writing the text to the clipboard.
     pub clipboard_write_ms: u64,
     /// Time spent waiting for the clipboard write to be published.
     pub settle_ms: u64,
@@ -73,13 +69,10 @@ pub struct InsertReport {
     pub send_shortcut_ms: u64,
     /// Time spent on the clipboard restoration attempt; zero if the text was kept.
     pub restore_ms: u64,
-    /// Number of clipboard formats saved before the paste.
     pub clipboard_formats_backed_up: usize,
     /// Legacy field. A failed backup now returns an error from the insertion.
     pub clipboard_backup_error: Option<String>,
-    /// Whether the previous clipboard contents were restored.
     pub restored_clipboard: bool,
-    /// Reason the previous contents could not be restored, if restoration failed.
     pub restore_error: Option<String>,
     /// Something else wrote the clipboard during the paste window, so the backup was not restored.
     pub clipboard_changed_by_other: bool,

@@ -1,4 +1,4 @@
-//! Only an explicit feedback click should give the floating status pill focus.
+//! The floating status pill. Only an explicit feedback click should give it focus:
 //! a non-activating `NSPanel` on macOS, a `WS_EX_NOACTIVATE` window shown with `SW_SHOWNOACTIVATE` on Windows.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

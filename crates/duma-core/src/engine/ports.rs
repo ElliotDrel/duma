@@ -18,8 +18,8 @@ pub(super) trait Ports: Clone + Send + 'static {
     ) -> impl Future<Output = Transcript> + Send;
     fn backend(&self) -> &impl Backend;
     fn bind(&self, bindings: &[(String, String)]) -> Vec<(String, String)>;
-    fn connect_keys(&mut self) {}
-    fn disconnect_keys(&mut self) {}
+    fn connect_keys(&mut self);
+    fn disconnect_keys(&mut self);
     fn running(&self) -> bool;
     fn trusted(&self) -> bool;
     fn focus(&self) -> Focus;

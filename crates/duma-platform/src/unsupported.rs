@@ -5,31 +5,25 @@ use anyhow::{Result, bail};
 use crate::insert::Shortcut;
 use crate::{FieldState, Focus};
 
-/// Stub field handle on unsupported systems.
 #[derive(Clone, Debug)]
 pub struct FieldHandle;
 
 impl FieldHandle {
-    /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         bail!("unsupported platform")
     }
-    /// Whether the field still has keyboard focus.
     pub fn is_focused(&self) -> Result<bool> {
         bail!("unsupported platform")
     }
 }
 
-/// Stub clipboard snapshot on unsupported systems.
 #[derive(Debug)]
 pub(crate) struct ClipboardSnapshot;
 
 impl ClipboardSnapshot {
-    /// Saves the clipboard contents.
     pub(crate) fn capture() -> Result<Self> {
         bail!("unsupported platform")
     }
-    /// Number of saved clipboard formats.
     pub(crate) fn format_count(&self) -> usize {
         0
     }
@@ -38,13 +32,10 @@ impl ClipboardSnapshot {
     }
 }
 
-/// Whether the platform has granted accessibility access.
 pub fn accessibility_trusted() -> bool {
     false
 }
-/// Requests accessibility access where supported.
 pub fn request_accessibility() {}
-/// Captures identity and input protection without reading text or selection.
 pub fn focus() -> Focus {
     Focus::default()
 }

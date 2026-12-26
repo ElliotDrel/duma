@@ -178,7 +178,7 @@ export function App() {
       {current === "history" ? (
         <History shortcut={display(hotkeys.dictate)} warning={setup || !!status.settings_warning}
           openSettings={() => setPage("settings")} />
-      ) : <main className="settings">
+      ) : <main>
       <header className="row">
         <h1>{setup ? "Set up Duma" : "Settings"}{status.channel === "dev" && <span className="badge">dev</span>}</h1>
         <small className={notice && notice !== "Saved" ? "error" : ""} role="status">{notice}</small>

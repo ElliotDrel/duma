@@ -292,7 +292,6 @@ impl FieldHandle {
         })
     }
 
-    /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         self.with_element(Element::read)
     }
@@ -400,12 +399,10 @@ impl AxWorker {
             return focus;
         }
         focus.info = element.info();
-        if let Some(next_id) = self.next_id.checked_add(1) {
-            let id = self.next_id;
-            self.next_id = next_id;
-            self.elements.insert(id, element);
-            focus.field = Some(FieldHandle(Arc::new(ElementId { id, jobs })));
-        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.elements.insert(id, element);
+        focus.field = Some(FieldHandle(Arc::new(ElementId { id, jobs })));
         focus
     }
 }
@@ -592,7 +589,6 @@ impl std::fmt::Debug for ClipboardSnapshot {
 }
 
 impl ClipboardSnapshot {
-    /// Saves the data for each pasteboard item.
     pub(crate) fn capture() -> Result<Self> {
         autoreleasepool(|_| {
             let started = std::time::Instant::now();
@@ -634,7 +630,6 @@ impl ClipboardSnapshot {
         })
     }
 
-    /// Number of saved clipboard formats.
     pub(crate) fn format_count(&self) -> usize {
         self.items.iter().map(Vec::len).sum()
     }

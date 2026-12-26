@@ -15,7 +15,6 @@ use handy_keys::{BlockingHotkeys, Error, Hotkey, KeyEvent, KeyboardListener};
 pub struct HotkeyEvent {
     /// Logical action name assigned in the bindings.
     pub name: String,
-    /// Whether the shortcut was pressed.
     pub pressed: bool,
     /// When the hotkey worker received the event, before it forwards it to the application.
     pub at: Instant,
@@ -186,9 +185,6 @@ impl State {
                     } else if let Some((key, Some(pid))) = self.option_key.take() {
                         crate::native::return_option_key(pid, key);
                     }
-                    continue;
-                }
-                if name == "latch" && !pressed {
                     continue;
                 }
                 self.events.send(HotkeyEvent {

@@ -26,7 +26,7 @@ use crate::settings::Settings;
 use job::Job;
 use ports::{Native, Ports};
 
-/// Logical shortcuts. Only the platform adapter deals with names.
+/// Logical shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
@@ -302,7 +302,6 @@ impl UiEvent {
     }
 }
 
-/// Severity of a user-facing message.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -313,7 +312,6 @@ pub enum Level {
 
 pub type UiSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
-/// Public readiness information.
 #[derive(Debug, Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -525,7 +523,6 @@ impl Engine {
             .context("Duma is restarting for an update.")
     }
 
-    /// Current saved preferences.
     pub fn settings(&self) -> Result<Settings> {
         self.request(Event::Settings)
     }
@@ -566,7 +563,6 @@ impl Engine {
         inputs
     }
 
-    /// Saves and applies preferences.
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         let _activity = self.settings_activity()?;
         self.request(|reply| Event::Configure(settings, reply))?
@@ -619,7 +615,6 @@ impl Engine {
         self.request(|reply| Event::RecordShortcut(mode, reply))?
     }
 
-    /// Reports readiness to the shell.
     pub fn status(&self) -> Result<Status> {
         self.request(Event::Status)
     }

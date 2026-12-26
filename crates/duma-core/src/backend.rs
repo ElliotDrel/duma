@@ -298,7 +298,6 @@ pub(crate) struct Polished {
     pub text: String,
     pub model: String,
     // Older functions return only text and model.
-    #[serde(default)]
     pub server_timings: Option<Value>,
 }
 

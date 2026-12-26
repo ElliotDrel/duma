@@ -1,5 +1,4 @@
-//! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context,
-//! UTF-16 conversions.
+//! Pure text helpers: model-output guards, spacing against the text before the cursor, bounded context.
 
 /// Ctrl+C interrupts a terminal process, so selection capture must avoid it.
 pub(crate) fn is_terminal(app: &duma_platform::AppContext) -> bool {

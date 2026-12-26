@@ -85,8 +85,6 @@ impl EventLog {
         line.insert("pid".into(), json!(std::process::id()));
         if let Value::Object(fields) = data {
             line.extend(fields);
-        } else if !data.is_null() {
-            line.insert("data".into(), data);
         }
         let _ = self.tx.send(WriteRequest::Line(Value::Object(line)));
     }
