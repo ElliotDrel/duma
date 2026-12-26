@@ -25,7 +25,8 @@
   white-space: nowrap;
 }
 
-:root[data-channel=dev] .pill { background: #632ab0; color: var(--ink); border-color: var(--accent); }
+[data-channel=dev] .pill { background: #632ab0; color: var(--ink); border-color: var(--accent); }
+[data-channel=dev] .feedback-note textarea::placeholder { color: var(--muted); opacity: 1; }
 [data-channel=dev] .wave .bar:nth-child(odd) { background: var(--accent); }
 
 .secondary {

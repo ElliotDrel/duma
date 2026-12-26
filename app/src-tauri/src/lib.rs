@@ -519,9 +519,7 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
     if startup == Startup::Smoke {
         return Ok(());
     }
-    let interactive =
-        cfg!(target_os = "macos") && !std::env::args_os().any(|arg| arg == "--background");
-    if interactive
+    if interactive_launch(startup)
         || needs_mic
         || !status.signed_in
         || !status.accessibility_trusted
@@ -559,6 +557,12 @@ fn window_event(window: &tauri::Window, event: &WindowEvent) {
         let _ = window.emit("duma://close", ());
         let _ = window.hide();
     }
+}
+
+fn interactive_launch(startup: Startup) -> bool {
+    cfg!(target_os = "macos")
+        && startup == Startup::Normal
+        && !std::env::args_os().any(|arg| arg == "--background")
 }
 
 fn startup_mode(channel: Channel) -> std::io::Result<(Startup, Option<std::fs::File>)> {
@@ -634,7 +638,7 @@ pub fn run() -> tauri::Result<()> {
     }
     #[cfg(target_os = "macos")]
     let builder = builder
-        .activate_ignoring_other_apps(startup == Startup::Normal)
+        .activate_ignoring_other_apps(interactive_launch(startup))
         .plugin(tauri_nspanel::init());
 
     let app = builder
