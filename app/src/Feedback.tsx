@@ -1,7 +1,8 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, currentEpoch, invoke, type Rating } from "./api";
+import { api, currentEpoch, type Rating } from "./api";
 import { keyboard } from "./keyboard";
+import { draftAction, feedbackEdit, reviewFeedback, type QueuedFeedback } from "./review";
 import "./feedback.css";
 
 // Each webview has one native close guard, even if several History rows are open.
@@ -11,9 +12,7 @@ function guard(id: string, dirty: boolean) {
   if (dirty) pending.add(id);
   else pending.delete(id);
   const isDirty = pending.size > 0;
-  if (wasDirty !== isDirty) {
-    void invoke("feedback_pending", { pending: isDirty, orphaned: orphans.size > 0 });
-  }
+  if (wasDirty !== isDirty) void api.feedbackPending(isDirty, orphans.size > 0);
 }
 
 // Drafts whose row unmounted before a save succeeded. The row gives up its
@@ -35,16 +34,24 @@ void listen<Saved>("duma://feedback-saved", ({ payload }) => {
 type Props = {
   id: string;
   initial: Rating | null;
+  version?: number;
   backupNote?: Rating | null;
   compact?: boolean;
   onEditing?: (editing: boolean) => void;
+  onViewDraft?: (mask: number) => void;
 };
 
-export function Feedback({ id, initial, backupNote, compact = false, onEditing }: Props) {
-  const orphan = orphans.get(id);
+type Opening = "loading" | "unavailable" | { mask: number; text: string | null; show?: boolean };
+
+export function Feedback({ id, version, initial, backupNote, compact = false, onEditing, onViewDraft }: Props) {
+  const orphanKey = id + ":" + (version ?? "final");
+  const orphan = orphans.get(orphanKey);
+  const [shortcut, setShortcut] = useState("");
   const [rating, setRating] = useState(orphan ?? initial);
+  const [opening, setOpening] = useState<Opening>();
   const [editing, setEditing] = useState(!!orphan);
   const [prompt, setPrompt] = useState(false);
+  const [replacement, setReplacement] = useState<{ prior: Rating; purpose: "rating" | "submit" }>();
   const [status, setStatus] = useState(orphan ? "Save failed" : "Saved");
   const [fileError, setFileError] = useState("");
   const [attaching, setAttaching] = useState(false);
@@ -55,7 +62,8 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   const saved = useRef(initial);
   const committed = useRef(initial);
   const submitted = useRef(false);
-  const queued = useRef<Rating | null>(null);
+  const queued = useRef<QueuedFeedback | null>(null);
+  const needsDecision = useRef(false);
   const writes = useRef<Promise<void> | null>(null);
   const chooser = useRef<HTMLInputElement>(null);
   const choosing = useRef(false);
@@ -73,19 +81,28 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   function change(next: Rating) {
     draft.current = next;
     setRating(next);
-    setStatus("Unsaved");
+    if (!needsDecision.current) setStatus("Unsaved");
     guard(id, true);
   }
 
-  function save(purpose: "draft" | "rating" | "submit" = "draft") {
+  async function save(purpose: "draft" | "rating" | "submit" = "draft", confirmed?: Rating): Promise<void> {
     const next = draft.current;
-    const backedUp = purpose === "draft" || (purpose === "rating" && !!next && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
-    if (!next || (purpose === "draft" && (next === saved.current || next === queued.current))) return writes.current;
+    if (!next || !currentEpoch()) return;
+    if (purpose === "draft") {
+      const action = draftAction(next, saved.current, queued.current, needsDecision.current, mounted.current);
+      if (action === "skip") return writes.current ?? undefined;
+      if (action === "wait") {
+        await writes.current;
+        return save();
+      }
+    } else needsDecision.current = false;
+    const backedUp = purpose === "draft" || (purpose === "rating" && (next.note !== (saved.current?.note ?? "") || next.attachments !== saved.current?.attachments || !!local.current));
     if (purpose === "submit") submitted.current = false;
-    queued.current = next;
+    queued.current = { next, localOnly: purpose === "draft" };
     setStatus("Saving…");
     // Invoke immediately on a thumb click. Serialize only overlapping writes.
-    const write = () => api.feedback(id, next, purpose);
+    const write = () => api.feedback(id, next, purpose,
+      purpose === "draft" ? undefined : confirmed ?? committed.current);
     const request = writes.current ? writes.current.then(write) : write();
     const finish = (ok: boolean) => {
       if (ok) {
@@ -94,40 +111,100 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
           committed.current = next;
           submitted.current = true;
         }
-        if (purpose === "rating") committed.current = { note: "", ...committed.current, helpful: next.helpful };
+        if (purpose === "rating") committed.current = { note: "", ...committed.current, version: next.version, helpful: next.helpful };
         if (backedUp) rememberBackup(next);
         saved.current = next;
-        orphans.delete(id);
+        orphans.delete(orphanKey);
       }
-      if (queued.current !== next || writes.current !== active) return;
+      if (writes.current !== active) return;
       queued.current = null;
       writes.current = null;
-      if (draft.current !== next) return;
+      needsDecision.current = !ok && purpose !== "draft";
+      if (draft.current !== next && !needsDecision.current) return;
       if (ok && !uploading.current && (purpose === "submit" || (purpose === "rating" && !local.current && !next.note && !next.attachments?.length))) guard(id, false);
       setStatus(ok ? (backedUp ? "Draft saved locally" : "Saved") : "Save failed");
     };
-    const active = request.then(() => finish(true), () => finish(false));
+    const active = request.then(prior => {
+      if (!prior || purpose === "draft") return finish(true);
+      if (writes.current !== active) return;
+      queued.current = null;
+      writes.current = null;
+      needsDecision.current = true;
+      setPrompt(false);
+      setReplacement({ prior, purpose });
+      setStatus("Unsaved");
+    }, () => finish(false));
     writes.current = active;
     return writes.current;
   }
 
-  function edit(helpful?: boolean) {
-    if (!editing && local.current) change(local.current);
-    if (helpful !== undefined && (committed.current?.helpful !== helpful || draft.current?.helpful !== helpful)) {
-      change({ note: "", ...draft.current, helpful });
-      void save("rating");
+  async function edit(vote?: boolean) {
+    let mask = draft.current?.version ?? version;
+    if (!editing) {
+      // Pin the row while checking for a backup created in the other window.
+      // Never fetch the result on the delivery path or expose a second editor.
+      setOpening("loading");
+      onEditing?.(true);
+      try {
+        const item = await api.feedbackResult(id);
+        if (!mounted.current) return;
+        if (item.id !== id) throw new Error("Result unavailable");
+        const target = reviewFeedback(item, version);
+        if (target.version === null) throw new Error("Version unavailable");
+        if (target.conflict !== undefined) {
+          setOpening({ mask: target.conflict, text: item.variants[target.conflict] });
+          return;
+        }
+        mask = target.version;
+        rememberBackup(target.draft);
+        draft.current = saved.current = committed.current = target.rated;
+        setRating(target.rated);
+        setOpening(undefined);
+      } catch {
+        if (mounted.current) setOpening("unavailable");
+        return;
+      }
     }
+    // A resumed draft is not a vote. A pending vote does count, so a quick
+    // reversal queues behind it even when it matches the last saved rating.
+    const rated = queued.current && !queued.current.localOnly ? queued.current.next : committed.current;
+    const { next, saveVote } = feedbackEdit(rated, editing ? draft.current : local.current, mask, vote);
+    if (!next) { close(); return; }
+    if (next !== draft.current) change(next);
+    if (saveVote) void save("rating");
+    if (!next.helpful) void api.settings().then(settings => {
+      setShortcut(keyboard.display(settings.hotkeys.dictate));
+    }).catch(() => setShortcut(""));
     setEditing(true);
-    onEditing?.(true);
     setPrompt(false);
     textarea.current?.focus();
   }
 
-  async function done() {
+  async function done(confirmed?: Rating) {
     if (uploading.current) return;
-    await save("submit");
+    // Closing an untouched rating does not submit an empty note or clear a draft.
+    if (!draft.current?.note && !draft.current?.attachments?.length && !local.current) {
+      await writes.current;
+      if (saved.current === draft.current) { close(); return; }
+    }
+    await save("submit", confirmed);
     if (!submitted.current || saved.current !== draft.current || queued.current) return;
     close();
+  }
+
+  async function keepLocal() {
+    if (status === "Save failed") needsDecision.current = false;
+    await save();
+    if (mounted.current && !needsDecision.current && !writes.current && saved.current === draft.current) close();
+  }
+
+  function cancelReplacement() {
+    needsDecision.current = false;
+    setReplacement(undefined);
+    if (draft.current?.note || draft.current?.attachments?.length || local.current) {
+      // React enables the textarea when it removes the confirmation.
+      requestAnimationFrame(() => textarea.current?.focus());
+    } else close();
   }
 
   async function discard() {
@@ -135,7 +212,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     if (!current || uploading.current) return;
     await writes.current;
     try {
-      await api.feedback(id, current, "discard", local.current ?? null);
+      await api.discardDraft(id, local.current);
       if (draft.current !== current) return;
       rememberBackup(null);
       saved.current = committed.current;
@@ -144,40 +221,51 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   }
 
   function close() {
+    needsDecision.current = false;
     draft.current = saved.current;
     setRating(saved.current);
     setStatus("Saved");
     setFileError("");
-    orphans.delete(id);
+    orphans.delete(orphanKey);
     guard(id, false);
     setPrompt(false);
+    setReplacement(undefined);
+    setOpening(undefined);
     setEditing(false);
     onEditing?.(false);
   }
 
+  const backup = useEffectEvent(() => {
+    // A pending vote or submission can still ask for confirmation. A timer
+    // or blur must not enqueue a newer write that supersedes its reply.
+    if (!replacement && !writes.current) void save();
+  });
   const leave = useEffectEvent(() => {
-    if (choosing.current) return;
+    if (choosing.current || replacement) return;
     if (pending.has(id)) {
       setPrompt(true);
-      void save();
+      backup();
     } else if (compact) close();
   });
-  const backup = useEffectEvent(() => { void save(); });
 
   // After unmount no editor can retry or discard, so hand the draft to
   // `orphans` and drop the guard once the last save and upload have settled.
   function release() {
-    if (mounted.current || uploading.current) return;
-    if (draft.current && draft.current !== saved.current) orphans.set(id, draft.current);
+    if (!currentEpoch() || mounted.current || uploading.current) return;
+    if (draft.current && draft.current !== saved.current) orphans.set(orphanKey, draft.current);
     guard(id, false);
   }
   const adopt = useEffectEvent(() => {
-    if (!orphans.delete(id)) return;
+    if (!orphans.delete(orphanKey)) return;
     guard(id, true);
     onEditing?.(true);
   });
   const abandon = useEffectEvent(() => {
-    if (pending.has(id)) void Promise.resolve(save()).then(release);
+    if (!currentEpoch()) {
+      // Sign-out cleared both native guards. Never retain this profile's drafts.
+      pending.clear();
+      orphans.clear();
+    } else if (pending.has(id)) void save().then(release);
   });
 
   useEffect(() => {
@@ -190,15 +278,28 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
   }, [id]);
 
   useLayoutEffect(() => {
-    if (editing || pending.has(id)) return;
+    if (opening || editing || pending.has(id)) return;
     rememberBackup(backupNote);
     draft.current = committed.current = saved.current = initial;
     setRating(initial);
   }, [initial, backupNote]);
 
   useEffect(() => {
-    receive.set(id, (next, purpose) => {
-      if (editing && purpose !== "discard") return;
+    let revision = 0;
+    receive.set(id, async (next, purpose) => {
+      if (opening || (editing && purpose !== "discard")) return;
+      const request = ++revision;
+      if (compact && !editing && next) {
+        // Native saves resolve the pill's implicit final version to a number.
+        // Refresh only on an actual edit, and ignore out-of-order responses.
+        try {
+          const item = await api.feedbackResult(id);
+          if (request !== revision || item.id !== id) return;
+          next = reviewFeedback(item).rated;
+        } catch { return; }
+      } else if (next && next.version !== (version ?? draft.current?.version)) {
+        next = null;
+      }
       if (purpose === "discard") {
         const previous = local.current;
         const matchesBackup = previous && draft.current && previous.helpful === draft.current.helpful &&
@@ -217,8 +318,8 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       draft.current = committed.current = saved.current = next;
       setRating(next);
     });
-    return () => { receive.delete(id); };
-  }, [id, editing]);
+    return () => { revision++; receive.delete(id); };
+  }, [id, opening, editing, compact, version]);
 
   useEffect(() => {
     if (!editing) return;
@@ -233,25 +334,29 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       if (pending.has(id)) textarea.current?.scrollIntoView({ block: "center" });
       leave();
     });
+    return () => {
+      clearInterval(timer);
+      input?.removeEventListener("cancel", cancelled);
+      void closing.then(off => off());
+      backup();
+    };
+  }, [editing, id]);
+
+  const dismissible = editing || (compact && !!opening && opening !== "loading");
+  useEffect(() => {
+    if (!dismissible) return;
     const outside = (event: MouseEvent) => {
       if (root.current?.contains(event.target as Node)) return;
-      if (pending.has(id)) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
+      if (compact && event.target instanceof Element && event.target.closest(".pill.formatting")) return;
       leave();
     };
     window.addEventListener("blur", leave);
     document.addEventListener("click", outside, true);
     return () => {
-      clearInterval(timer);
-      input?.removeEventListener("cancel", cancelled);
-      void closing.then(off => off());
       window.removeEventListener("blur", leave);
       document.removeEventListener("click", outside, true);
-      backup();
     };
-  }, [editing, id]);
+  }, [dismissible, compact]);
 
   async function attach(files: File[]) {
     if (!files.length || uploading.current) return;
@@ -261,7 +366,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     setFileError("");
     for (const file of files) {
       try {
-        const attachment = await api.attach(id, file);
+        const attachment = await api.attach(id, file, draft.current?.version);
         const current = draft.current!;
         change({ ...current, attachments: [...current.attachments ?? [], attachment] });
         await save();
@@ -276,16 +381,35 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
     textarea.current?.focus();
   }
 
-  const note = rating ?? resumable;
+  if (opening) return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
+    <div className="feedback-note" role="status">
+      {opening === "loading" ? "Checking draft…" : <>
+        <div className="feedback-actions">
+          <button autoFocus onClick={close}>Close</button>
+          {typeof opening === "object" && !opening.show && <button onClick={() => {
+            if (!onViewDraft) setOpening({ ...opening, show: true });
+            else { close(); onViewDraft(opening.mask); }
+          }}>View draft version</button>}
+        </div>
+        {opening === "unavailable" ? "Result unavailable. Check History." :
+          <div className="result-comparison">
+            {opening.show ? <><strong>Draft version</strong><p>{opening.text ?? "Version unavailable."}</p></> :
+              "This result has a draft on another version. "}
+            Finish the draft in History first.
+          </div>}
+      </>}
+    </div>
+  </div>;
+
   return <div ref={root} className={compact ? "feedback-compact" : "feedback-history"}>
     <div className="feedback" role="group" aria-label="Rate this result">
-      {note && !editing && !compact && <button onClick={() => edit()}>
-        {resumable ? "Resume draft" : note.note || note.attachments?.length ? "Edit note" : "Add note"}
+      {(rating || resumable) && !editing && !compact && <button onClick={() => edit()}>
+        {resumable ? "Resume draft" : rating?.note || rating?.attachments?.length ? "Edit note" : "Add note"}
       </button>}
       {[true, false].map(helpful => {
         const label = helpful ? "Helpful" : "Needs work";
         return <button key={String(helpful)} title={label} aria-label={label}
-          aria-pressed={rating?.helpful === helpful} onClick={() => edit(helpful)}>
+          disabled={!!replacement} aria-pressed={rating?.helpful === helpful} onClick={() => edit(helpful)}>
           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none"
             stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
             <path d={helpful
@@ -297,8 +421,11 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
       })}
     </div>
     {editing && rating && <div className="feedback-note">
-      <textarea autoFocus ref={textarea} rows={3} aria-label="Feedback note" value={rating.note}
-        placeholder={rating.helpful ? "What did Duma get right?" : "What should Duma have written?"}
+      {!rating.helpful && <label className="correction-hint">
+        Optional correction or explanation{shortcut && <> · Hold <kbd>{shortcut}</kbd> to dictate</>}
+      </label>}
+      <textarea autoFocus disabled={!!replacement} ref={textarea} rows={3} aria-label="Feedback note" value={rating.note}
+        placeholder={rating.helpful ? "What did Duma get right?" : "What should Duma have written, or what went wrong?"}
         onChange={event => change({ ...rating, note: event.target.value })}
         onPaste={event => {
           const images = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));
@@ -329,7 +456,7 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
           event.currentTarget.value = "";
         }} />
       <div className="feedback-actions">
-        <button title="Attach files" aria-label="Attach files" disabled={attaching}
+        <button title="Attach files" aria-label="Attach files" disabled={attaching || !!replacement}
           onClick={() => { choosing.current = true; chooser.current?.click(); }}>
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
             stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
@@ -339,15 +466,28 @@ export function Feedback({ id, initial, backupNote, compact = false, onEditing }
         <small role="status" className={status === "Save failed" ? "feedback-error" : ""}>
           {attaching ? "Attaching…" : status}
         </small>
-        <button disabled={attaching} onClick={done}>{status === "Save failed" ? "Retry" : "Done"}</button>
+        <button disabled={attaching || !!replacement} onClick={() => void done()}>{status === "Save failed" ? "Retry" : "Done"}</button>
       </div>
+      {replacement && <div className="feedback-prompt" role="alertdialog" aria-label="Replace saved feedback?"
+        onKeyDown={event => { if (event.key === "Escape") cancelReplacement(); }}>
+        <strong>Replace saved feedback?</strong>
+        <span>This result already has a {replacement.prior.helpful ? "positive" : "negative"} rating. Replacing it removes the saved note and any attachments.</span>
+        <div className="feedback-actions">
+          <button autoFocus onClick={cancelReplacement}>Keep saved</button>
+          <button disabled={attaching} onClick={() => {
+            setReplacement(undefined);
+            if (replacement.purpose === "submit") void done(replacement.prior);
+            else void save("rating", replacement.prior);
+          }}>Replace</button>
+        </div>
+      </div>}
       {prompt && <div className="feedback-prompt" role="alertdialog" aria-label="Finish feedback?">
         <strong>{status === "Save failed" ? "Couldn’t save feedback" : "Finish feedback?"}</strong>
         <div className="feedback-actions">
           {status === "Save failed" && <button onClick={discard}>Discard</button>}
           <button onClick={() => { setPrompt(false); textarea.current?.focus(); }}>Keep editing</button>
-          <button onClick={async () => { await save(); if (saved.current === draft.current) close(); }}>Keep local</button>
-          <button onClick={done} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
+          <button onClick={keepLocal} disabled={attaching}>Keep local</button>
+          <button onClick={() => void done()} disabled={attaching}>{status === "Save failed" ? "Retry" : "Done"}</button>
         </div>
       </div>}
     </div>}

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use accessibility_sys::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElementCopyAttributeValue,
@@ -364,6 +365,18 @@ pub fn running_pid(bundle: &str) -> Option<i32> {
 
 /// Captures identity and input protection without reading text or selection.
 pub fn focus() -> Focus {
+    // AX still points to the app behind a nonactivating key panel. Never
+    // use its context, selection or field to verify a paste into the note.
+    if crate::insert::feedback_focus().key {
+        return Focus {
+            lookup: "feedback_editor",
+            info: FieldInfo {
+                is_secure: secure_input_active(),
+                ..FieldInfo::default()
+            },
+            ..Focus::default()
+        };
+    }
     ax_jobs()
         .and_then(|jobs| on_ax_worker(jobs, move |worker| Ok(worker.focus(jobs))))
         .unwrap_or_else(|error| {
@@ -546,37 +559,33 @@ pub(crate) fn modifiers_down() -> bool {
     flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
 }
 
-/// Sends Cmd+V or Cmd+C. Fails without Accessibility trust, where macOS would drop it silently.
-pub(crate) fn send_shortcut(shortcut: Shortcut) -> Result<()> {
+/// Selection shortcuts stay pinned to the verified original process. Dictation
+/// and explicit paste shortcuts follow the cursor.
+pub(crate) fn send_shortcut(
+    shortcut: Shortcut,
+    original: Option<&Focus>,
+    pressed_at: Instant,
+) -> Result<()> {
     if secure_input_active() {
         bail!("Secure input is active.");
     }
     if !accessibility_trusted() {
         bail!("Duma needs Accessibility permission to paste");
     }
+    let target = if let Some(original) = original {
+        let pid = original.app.pid.context("missing original process")?;
+        if frontmost_pid() != Some(pid) || modifiers_down() {
+            bail!("original process unavailable or protected");
+        }
+        Some(pid)
+    } else {
+        None
+    };
     let key = match shortcut {
         Shortcut::Paste => KEY_V,
         Shortcut::Copy => KEY_C,
     };
-    post_key(key, FLAG_COMMAND, None)
-}
-
-/// Restrict selection shortcuts to the original process even if the
-/// frontmost app changes while the events are being queued.
-pub(crate) fn send_to_original(shortcut: Shortcut, pid: Option<i32>) -> Result<()> {
-    let pid = pid.context("missing original process")?;
-    if !accessibility_trusted()
-        || secure_input_active()
-        || frontmost_pid() != Some(pid)
-        || modifiers_down()
-    {
-        bail!("original process unavailable or protected");
-    }
-    let key = match shortcut {
-        Shortcut::Paste => KEY_V,
-        Shortcut::Copy => KEY_C,
-    };
-    post_key(key, FLAG_COMMAND, Some(pid))
+    post_key(key, FLAG_COMMAND, target, Some(pressed_at))
 }
 
 /// Return an unpaired Right Option + Space or period to its original app.
@@ -588,13 +597,13 @@ pub(crate) fn return_option_key(pid: i32, key: handy_keys::Key) {
         _ => return,
     };
     if frontmost_pid() == Some(pid)
-        && let Err(error) = post_key(code, FLAG_OPTION, Some(pid))
+        && let Err(error) = post_key(code, FLAG_OPTION, Some(pid), None)
     {
         log::warn!("returning Option key: {error}");
     }
 }
 
-fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
+fn post_key(key: u16, flags: u64, target: Option<i32>, pressed_at: Option<Instant>) -> Result<()> {
     // SAFETY: HID_SYSTEM_STATE is a valid CGEventSourceStateID.
     let source = unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) };
     let source = CgObject(source);
@@ -618,6 +627,17 @@ fn post_key(key: u16, flags: u64, target: Option<i32>) -> Result<()> {
     };
     // A failed allocation must never leave a key down or report an already-sent paste as blocked.
     let events = [make_event(true)?, make_event(false)?];
+    // Check after clipboard, permission and event setup. Once key down has
+    // been posted, always post its matching key up.
+    // Keep the panel activation fence through key-up. Otherwise opening
+    // a note could change the target between the check and key-down.
+    let _focus = if let Some(at) = pressed_at {
+        let focus = crate::insert::feedback_focus();
+        focus.check(at, target)?;
+        Some(focus)
+    } else {
+        None
+    };
     for (index, event) in events.into_iter().enumerate() {
         if let Some(pid) = target {
             // SAFETY: The event is live and pid identifies the original app.

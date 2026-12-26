@@ -55,6 +55,7 @@
 
 .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .done .dot { background: #7cc49a; }
+.stage:not(.reviewing) .pill.done { width: fit-content; padding: 0 10px; }
 .warning .dot { background: #f4bd69; }
 .error .dot { background: #f07a6a; }
 
@@ -74,21 +75,46 @@
   .bar { transition: none; }
 }
 
-.pill:has(.feedback-compact) {
+.reviewing .pill {
   width: 100%;
-  height: 100%;
-  border-radius: 13px;
-  justify-content: space-between;
+  height: 28px;
+  flex: none;
   padding: 2px 3px 2px 10px;
 }
-.pill:has(.feedback-note) {
+.reviewing .pill[hidden] { display: none; }
+.reviewing .done { justify-content: space-between; }
+/* Keep buttons under the pointer when a wider formatting prompt opens above. */
+.reviewing .done:not(:has(.feedback-note, .result-comparison)) { max-width: 256px; }
+.reviewing .live-status { overflow: hidden; padding: 0 8px; pointer-events: none; }
+.reviewing .live-status .message { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+button.result, .result-comparison button {
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+  padding: 3px 5px;
+  text-align: left;
+}
+button.result { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+button.result:hover, .result-comparison button:hover { background: #ffffff1a; }
+.reviewing .pill:has(.feedback-note, .result-comparison) {
   display: block;
+  position: relative;
+  min-height: 0;
+  flex: 1;
   padding: 10px;
   background: #19191c;
   overflow: auto;
 }
-.pill:has(.feedback-note) :is(.dot, .result) { display: none; }
 .feedback-compact .feedback-note { margin-top: 7px; }
+.result-comparison { font: 13px/1.5 system-ui; text-align: left; }
+.result-comparison button { color: #ffad80; margin-right: 10px; }
+.result-comparison p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.result-comparison del { color: #ffaba2; }
+.result-comparison ins { color: #83ebba; }
+.result-comparison del + ins { margin-inline-start: .25em; }
 
 .pill.formatting {
   width: 100%;

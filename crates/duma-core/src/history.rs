@@ -19,6 +19,9 @@ pub use versions::{Version, set_version};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Feedback {
+    /// Which immutable combination the writer was looking at, independent of Paste last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<usize>,
     pub helpful: bool,
     pub note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -90,8 +93,15 @@ fn named_attachment(paths: &Paths, run: Uuid, file: &Attachment) -> io::Result<P
 }
 
 /// Isolate files by run and attachment. The original name is never a path.
-pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<Uuid> {
-    require_run(paths, run)?;
+pub fn attach(
+    paths: &Paths,
+    run: Uuid,
+    version: Option<usize>,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<Uuid> {
+    let item = require_run(paths, run)?;
+    protect_draft(&item, rated_version(&item, version)?)?;
     if desktop_index(name.as_ref())
         || std::path::Path::new(name)
             .file_name()
@@ -670,12 +680,44 @@ pub fn discard_draft(
     id: Uuid,
     expected: Option<&Feedback>,
 ) -> io::Result<Option<Feedback>> {
-    sync::discard(paths, id, expected).map_err(io::Error::other)
+    let mut expected = expected.cloned();
+    if let Some(draft) = &mut expected {
+        let item = require_run(paths, id)?;
+        // New pill drafts acquire their exact final mask on the native side.
+        if draft.version.is_none() && item.draft.as_ref().is_some_and(|f| f.version.is_some()) {
+            draft.version = rated_version(&item, None)?;
+        }
+    }
+    sync::discard(paths, id, expected.as_ref()).map_err(io::Error::other)
 }
 
 pub fn backup_feedback(paths: &Paths, id: Uuid, feedback: &Feedback) -> io::Result<()> {
-    require_run(paths, id)?;
-    sync::backup(paths, id, feedback).map_err(io::Error::other)
+    let item = require_run(paths, id)?;
+    let mut draft = feedback.clone();
+    draft.version = rated_version(&item, feedback.version)?;
+    protect_draft(&item, draft.version)?;
+    sync::backup(paths, id, &draft).map_err(io::Error::other)
+}
+
+fn protect_draft(item: &HistoryItem, version: Option<usize>) -> io::Result<()> {
+    if let Some(draft) = &item.draft
+        && rated_version(item, draft.version)? != version
+    {
+        return Err(io::Error::other(
+            "Finish the draft on its original version first.",
+        ));
+    }
+    Ok(())
+}
+
+// The pill rates the delivered text. Never infer its target from the current
+// History preference, which another window or device can change mid-note.
+fn rated_version(item: &HistoryItem, preview: Option<usize>) -> io::Result<Option<usize>> {
+    let mask = preview.or_else(|| item.variants.len().checked_sub(1));
+    if mask.is_some_and(|i| item.variant(i).is_none_or(|text| text.trim().is_empty())) {
+        return Err(io::Error::other("Rated version unavailable"));
+    }
+    Ok(mask)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -684,13 +726,28 @@ pub enum Submission {
     Note,
 }
 
+#[derive(Debug)]
+pub enum FeedbackSave {
+    Saved(Feedback),
+    ConfirmReplacement(Feedback),
+}
+
 pub fn submit_feedback(
     paths: &Paths,
     id: Uuid,
     feedback: &Feedback,
     purpose: Submission,
-) -> io::Result<Feedback> {
+    expected: Option<&Feedback>,
+) -> io::Result<FeedbackSave> {
     let item = require_run(paths, id)?;
+    let version = rated_version(&item, feedback.version)?;
+    if matches!(purpose, Submission::Note) {
+        protect_draft(&item, version)?;
+    }
+    let feedback = &Feedback {
+        version,
+        ..feedback.clone()
+    };
     let committed = sync::submitted(paths, id).map_err(io::Error::other)?;
     // Older clients backed up unfinished notes to the same file as votes.
     let legacy = if committed.is_none() {
@@ -698,11 +755,25 @@ pub fn submit_feedback(
     } else {
         None
     };
-    let mut prior = committed.unwrap_or(Feedback {
-        helpful: feedback.helpful,
-        note: String::new(),
-        attachments: vec![],
-    });
+    // One revision per run. A stale editor or a different preview must not
+    // silently erase an existing correction, even when it has only files.
+    if let Some(previous) = committed.as_ref().or(legacy)
+        && (!previous.note.is_empty() || !previous.attachments.is_empty())
+        && (previous.version != version || matches!(purpose, Submission::Note))
+        && Some(previous) != expected
+    {
+        return Ok(FeedbackSave::ConfirmReplacement(previous.clone()));
+    }
+    let mut prior = committed
+        .as_ref()
+        .filter(|rating| rating.version == version)
+        .cloned()
+        .unwrap_or(Feedback {
+            version,
+            helpful: feedback.helpful,
+            note: String::new(),
+            attachments: vec![],
+        });
     prior.helpful = feedback.helpful;
     let submitted = if matches!(purpose, Submission::Rating) {
         &prior
@@ -714,7 +785,10 @@ pub fn submit_feedback(
     }
     let draft = if !matches!(purpose, Submission::Rating) {
         None
-    } else if submitted != feedback {
+    } else if submitted != feedback
+        && (!feedback.note.is_empty() || !feedback.attachments.is_empty())
+    {
+        protect_draft(&item, version)?;
         Some(feedback)
     } else {
         item.draft
@@ -722,16 +796,9 @@ pub fn submit_feedback(
             .or(legacy)
             .filter(|f| !f.note.is_empty() || !f.attachments.is_empty())
     };
-    sync::submit(
-        paths,
-        id,
-        submitted,
-        item.selected.or_else(|| item.variants.len().checked_sub(1)),
-        draft,
-        purpose,
-    )
-    .map_err(io::Error::other)?;
-    Ok(submitted.clone())
+    sync::submit(paths, id, submitted, draft, purpose, committed.as_ref())
+        .map_err(io::Error::other)?;
+    Ok(FeedbackSave::Saved(submitted.clone()))
 }
 
 /// Allow playback only for a recording exposed by the history list.
@@ -838,10 +905,10 @@ mod tests {
             ".DS_Store",
             "Thumbs.db",
         ] {
-            assert!(attach(&paths, run, name, b"").is_err());
+            assert!(attach(&paths, run, None, name, b"").is_err());
         }
         for bytes in [b"first", b"other"] {
-            let id = attach(&paths, run, "é.png", bytes).unwrap();
+            let id = attach(&paths, run, None, "é.png", bytes).unwrap();
             assert_eq!(
                 fs::read(attachment_dir(&paths, run, id).join("é.png")).unwrap(),
                 bytes
@@ -862,6 +929,7 @@ mod tests {
         let row = run(id, "private transcript").to_string();
         fs::write(&log, &row).unwrap();
         let mut feedback = Feedback {
+            version: None,
             helpful: true,
             note: String::new(),
             attachments: vec![],

@@ -125,6 +125,19 @@ async fn recent_history(
 }
 
 #[tauri::command]
+async fn feedback_result(
+    epoch: uuid::Uuid,
+    engine: State<'_, Engine>,
+    id: uuid::Uuid,
+) -> CommandResult<history::HistoryItem> {
+    let engine = engine.scoped(epoch);
+    engine.flush_log();
+    engine
+        .with_profile(|paths| history::require_run(paths, id).map_err(Into::into))
+        .map_err(err)
+}
+
+#[tauri::command]
 async fn set_version(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
@@ -143,6 +156,9 @@ async fn set_version(
     Ok(())
 }
 
+// Both windows can back up, discard or attach to the same run.
+static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[tauri::command]
 async fn save_feedback(
     window: tauri::WebviewWindow,
@@ -152,9 +168,7 @@ async fn save_feedback(
     feedback: history::Feedback,
     purpose: String,
     expected: Option<history::Feedback>,
-) -> CommandResult<()> {
-    // Serialize attachment checks and discard cleanup across the two webviews.
-    static FEEDBACK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+) -> CommandResult<Option<history::Feedback>> {
     let engine = engine.scoped(epoch);
     engine.flush_log();
     let _writer = FEEDBACK_WRITES
@@ -176,13 +190,14 @@ async fn save_feedback(
             "duma://draft-discarded",
             serde_json::json!({"epoch":epoch,"id":id,"feedback":committed}),
         );
-        return Ok(());
+        return Ok(None);
     }
     if purpose == "draft" {
         return engine
             .with_profile(|paths| {
                 history::backup_feedback(paths, id, &feedback).map_err(Into::into)
             })
+            .map(|()| None)
             .map_err(err);
     }
     if !matches!(purpose.as_str(), "rating" | "submit") {
@@ -199,6 +214,7 @@ async fn save_feedback(
                 } else {
                     history::Submission::Note
                 },
+                expected.as_ref(),
             )
             .map_err(Into::into)
         })
@@ -211,6 +227,10 @@ async fn save_feedback(
             );
         })
         .map_err(err)?;
+    let feedback = match feedback {
+        history::FeedbackSave::Saved(feedback) => feedback,
+        history::FeedbackSave::ConfirmReplacement(previous) => return Ok(Some(previous)),
+    };
     engine.request_sync();
     let other = if window.label() == "overlay" {
         "main"
@@ -222,7 +242,7 @@ async fn save_feedback(
         "duma://feedback-saved",
         serde_json::json!({ "epoch":epoch, "id":id, "feedback":feedback, "purpose":purpose }),
     );
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command]
@@ -238,6 +258,10 @@ async fn attach_feedback(
             .ok_or_else(|| format!("Missing {name}"))
     };
     let id = uuid::Uuid::parse_str(header("x-run-id")?).map_err(err)?;
+    let version = match header("x-feedback-version")? {
+        "final" => None,
+        mask => Some(mask.parse::<usize>().map_err(err)?),
+    };
     let name = percent_encoding::percent_decode_str(header("x-file-name")?)
         .decode_utf8()
         .map_err(err)?;
@@ -246,8 +270,11 @@ async fn attach_feedback(
     };
     let engine = engine.scoped(uuid::Uuid::parse_str(header("x-epoch")?).map_err(err)?);
     engine.flush_log();
+    let _writer = FEEDBACK_WRITES
+        .lock()
+        .map_err(|_| "Feedback unavailable".to_owned())?;
     engine
-        .with_profile(|paths| history::attach(paths, id, &name, bytes).map_err(Into::into))
+        .with_profile(|paths| history::attach(paths, id, version, &name, bytes).map_err(Into::into))
         .map_err(err)
 }
 
@@ -800,7 +827,7 @@ pub fn run() -> tauri::Result<()> {
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 clear_feedback_session(webview.label());
-                if webview.label() == "overlay" && overlay::editing() {
+                if webview.label() == "overlay" && overlay::reviewing() {
                     overlay::close(webview.app_handle());
                 }
             }
@@ -817,6 +844,7 @@ pub fn run() -> tauri::Result<()> {
             update::release_notes,
             set_version,
             save_feedback,
+            feedback_result,
             attach_feedback,
             open_attachment,
             feedback_pending,

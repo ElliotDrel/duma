@@ -137,7 +137,7 @@ fn check(app: &AppHandle, next_check: Instant) -> Result<(), Value> {
     let busy = || {
         if main.is_visible()?
             || main.is_minimized()?
-            || super::overlay::editing()
+            || super::overlay::reviewing()
             || super::unsaved_feedback()
         {
             return Ok(true);

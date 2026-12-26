@@ -2,21 +2,24 @@
 //! a non-activating `NSPanel` on macOS, a `WS_EX_NOACTIVATE` window shown with `SW_SHOWNOACTIVATE` on Windows.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use duma_core::engine::UiEvent;
 use duma_core::paths::Channel;
+#[cfg(target_os = "macos")]
+use duma_core::platform::FeedbackEvent;
 use tauri::{AppHandle, Manager, WebviewUrl};
 
 const LABEL: &str = "overlay";
 const WIDTH: f64 = 460.0;
 const HEIGHT: f64 = 120.0;
-const RESULT: (f64, f64) = (144.0, 26.0);
-const EDITOR: (f64, f64) = (340.0, 212.0);
-static CHOICES: AtomicU64 = AtomicU64::new(0);
+const RESULT: (f64, f64) = (256.0, 28.0);
+const EDITOR: (f64, f64) = (364.0, 248.0);
 const CHOICE: (f64, f64) = (430.0, 42.0);
-const EDITOR_WITH_CHOICE: (f64, f64) = (430.0, 258.0);
-static EDITING: AtomicBool = AtomicBool::new(false);
+const GAP: f64 = 4.0;
+static CHOICES: AtomicU64 = AtomicU64::new(0);
+static REVIEW: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 // Closing a note during a recording must restore the live, click-through pill.
 static BUSY: AtomicBool = AtomicBool::new(false);
 const BOTTOM_MARGIN: f64 = 72.0;
@@ -34,15 +37,47 @@ tauri_nspanel::tauri_panel! {
     })
 }
 
-fn position(app: &AppHandle, (width, height): (f64, f64)) -> Option<(f64, f64)> {
-    let monitor = app.primary_monitor().ok().flatten()?;
+fn position(app: &AppHandle, size: (f64, f64)) -> Option<(f64, f64)> {
+    Some(origin(&app.primary_monitor().ok().flatten()?, size))
+}
+
+fn origin(monitor: &tauri::Monitor, (width, height): (f64, f64)) -> (f64, f64) {
     let scale = monitor.scale_factor();
     let size = monitor.work_area().size.to_logical::<f64>(scale);
     let origin = monitor.work_area().position.to_logical::<f64>(scale);
-    Some((
+    (
         origin.x + (size.width - width) / 2.0,
         origin.y + size.height - height - BOTTOM_MARGIN,
-    ))
+    )
+}
+
+// The panel grows upwards. Only return a row counted from the bottom,
+// never the desktop coordinates or any position outside the result area.
+fn hovered_result(app: &AppHandle, rows: u8) -> Option<u8> {
+    let monitor = app.primary_monitor().ok().flatten()?;
+    let (left, top) = origin(&monitor, RESULT);
+    let point = app
+        .cursor_position()
+        .ok()?
+        .to_logical::<f64>(monitor.scale_factor());
+    result_row(rows, point.x - left, point.y - top)
+}
+
+fn result_row(rows: u8, x: f64, y: f64) -> Option<u8> {
+    if !(0.0..RESULT.0).contains(&x) {
+        return None;
+    }
+    (0..rows.min(2)).find(|&row| (0.0..RESULT.1).contains(&(y + f64::from(row) * (RESULT.1 + GAP))))
+}
+
+#[test]
+fn stationary_pointer_targets_only_the_visible_result_rows() {
+    assert_eq!(result_row(1, 100.0, 12.0), Some(0));
+    assert_eq!(result_row(2, 100.0, -20.0), Some(1));
+    assert_eq!(result_row(1, 100.0, -20.0), None);
+    assert_eq!(result_row(2, 100.0, -2.0), None);
+    assert_eq!(result_row(3, 100.0, -50.0), None);
+    assert_eq!(result_row(2, RESULT.0, 12.0), None);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -96,6 +131,15 @@ pub(super) fn create(app: &AppHandle) -> tauri::Result<()> {
         )
         .build()?;
     panel.hide();
+    // Tao forwards windowDidBecomeKey and windowDidResignKey as focus
+    // events. Keep its delegate so window close and focus still work.
+    if let Some(window) = app.get_webview_window(LABEL) {
+        window.on_window_event(|event| {
+            if let tauri::WindowEvent::Focused(key) = event {
+                FeedbackEvent::Focused(*key).notify();
+            }
+        });
+    }
     Ok(())
 }
 
@@ -110,45 +154,97 @@ pub(super) fn feedback_editor(
     engine: tauri::State<'_, duma_core::engine::Engine>,
     window: tauri::WebviewWindow,
     editing: bool,
-) {
+    rows: u8,
+    notice: bool,
+) -> Option<u8> {
+    let mut hovered = None;
     if window.label() == LABEL {
         let _ = engine.scoped(epoch).with_profile(|_| {
             if editing {
+                // Switching notes can reuse a panel that already has the key.
+                #[cfg(target_os = "macos")]
+                FeedbackEvent::Opened.notify();
                 show_editor(window.app_handle());
+            } else if rows > 0 {
+                // At most two rated results and a live status. Keep the native
+                // hit area tight and never focus a window just for a result.
+                let height = (RESULT.1 + GAP) * f64::from(rows.min(3)) - GAP;
+                show_review(window.app_handle(), (RESULT.0, height));
+                hovered = hovered_result(window.app_handle(), rows);
+            } else if notice {
+                // A newer notice outlived the last result. React still owns its
+                // timeout, but no feedback row should intercept clicks.
+                *review() = None;
+                show(window.app_handle(), None);
             } else {
                 close(window.app_handle());
             }
             Ok(())
         });
     }
+    hovered
 }
 
-pub(super) fn editing() -> bool {
-    EDITING.load(Ordering::SeqCst)
+fn review() -> MutexGuard<'static, Option<(f64, f64)>> {
+    REVIEW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn show_review(app: &AppHandle, size: (f64, f64)) {
+    *review() = Some(size);
+    show(app, Some(size));
+}
+
+// A hovered result, comparison or note remains active until React releases it.
+pub(super) fn reviewing() -> bool {
+    review().is_some()
+}
+
+#[test]
+fn compact_results_and_open_notes_both_defer_updates_until_closed() {
+    for size in [RESULT, EDITOR] {
+        *review() = Some(size);
+        assert!(reviewing());
+        *review() = None;
+        assert!(!reviewing());
+    }
 }
 
 pub(super) fn show_editor(app: &AppHandle) {
-    EDITING.store(true, Ordering::SeqCst);
-    show(app, Some(EDITOR));
+    show_review(app, EDITOR);
 }
 
 pub(super) fn close(app: &AppHandle) {
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    EDITING.store(false, Ordering::SeqCst);
-    if CHOICES.load(Ordering::SeqCst) > 0 {
-        show(app, Some(CHOICE));
-    } else if BUSY.load(Ordering::SeqCst) {
-        show(app, None);
+    *review() = None;
+    restore(app);
+}
+
+fn restore(app: &AppHandle) {
+    let panel = *review();
+    let pending = CHOICES.load(Ordering::SeqCst) > 0;
+    if panel == Some(EDITOR) {
+        // Never resign key focus or steal it back if the user switched apps.
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let size = if pending { with_choice(EDITOR) } else { EDITOR };
+            resize(app, &window, size);
+        }
+    } else if panel.is_some() || pending || BUSY.load(Ordering::SeqCst) {
+        show(app, panel);
     } else {
         hide_after(app, Duration::ZERO);
     }
 }
 
-// A formatting decision changes only the size of an existing feedback panel.
-// Never resign key focus or steal it back if the user has switched apps.
-fn resize_editor(app: &AppHandle, (width, height): (f64, f64)) {
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+fn with_choice((width, height): (f64, f64)) -> (f64, f64) {
+    (width.max(CHOICE.0), height + GAP + CHOICE.1)
+}
+
+fn resize(app: &AppHandle, window: &tauri::WebviewWindow, (width, height): (f64, f64)) {
+    let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    if let Some((x, y)) = position(app, (width, height)) {
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
     }
 }
 
@@ -161,12 +257,16 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
         let Some(window) = handle.get_webview_window(LABEL) else {
             return;
         };
-        let (width, height) = interactive.unwrap_or((WIDTH, HEIGHT));
-        let _ = window.set_ignore_cursor_events(interactive.is_none());
-        let _ = window.set_size(tauri::LogicalSize::new(width, height));
-        if let Some((x, y)) = position(handle, (width, height)) {
-            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
-        }
+        let pending = CHOICES.load(Ordering::SeqCst) > 0;
+        let size = if pending {
+            interactive.map_or(CHOICE, with_choice)
+        } else {
+            interactive.unwrap_or((WIDTH, HEIGHT))
+        };
+        let _ = window.set_ignore_cursor_events(!pending && interactive.is_none());
+        #[cfg(windows)]
+        let _ = window.set_focusable(interactive == Some(EDITOR));
+        resize(handle, &window, size);
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             use windows::Win32::Foundation::HWND;
@@ -189,6 +289,9 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
             };
+            if interactive == Some(EDITOR) {
+                let _ = window.set_focus();
+            }
             return;
         }
         #[cfg(target_os = "macos")]
@@ -196,13 +299,17 @@ fn show(app: &AppHandle, interactive: Option<(f64, f64)>) {
             use tauri_nspanel::ManagerExt;
             if let Ok(panel) = handle.get_webview_panel(LABEL) {
                 if interactive == Some(EDITOR) {
+                    // Fence pending deliveries before AppKit changes the target,
+                    // then reconcile a failed activation or a successful resign.
+                    FeedbackEvent::Focused(true).notify();
                     panel.make_key_and_order_front();
                 } else {
-                    if window.is_focused().unwrap_or(false) {
+                    if panel.as_panel().isKeyWindow() {
                         panel.resign_key_window();
                     }
                     panel.show();
                 }
+                FeedbackEvent::Focused(panel.as_panel().isKeyWindow()).notify();
                 return;
             }
         }
@@ -228,6 +335,7 @@ fn hide_after(app: &AppHandle, delay: Duration) {
                 use tauri_nspanel::ManagerExt;
                 if let Ok(panel) = inner.get_webview_panel(LABEL) {
                     panel.hide();
+                    FeedbackEvent::Focused(false).notify();
                     return;
                 }
             }
@@ -257,28 +365,18 @@ pub(super) fn formatting_choice(
 
 /// Shows or hides the pill for an engine event. The pill's content is rendered by `overlay.html`.
 pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
-    // Pin a choice independently of progress and keep a feedback draft mounted.
     if let UiEvent::Formatting { open, .. } = event {
-        if *open {
-            CHOICES.fetch_add(1, Ordering::SeqCst);
-            if EDITING.load(Ordering::SeqCst) {
-                resize_editor(app, EDITOR_WITH_CHOICE);
-            } else {
-                show(app, Some(CHOICE));
-            }
-        } else if CHOICES.fetch_sub(1, Ordering::SeqCst) == 1 {
-            if EDITING.load(Ordering::SeqCst) {
-                resize_editor(app, EDITOR);
-            } else if BUSY.load(Ordering::SeqCst) {
-                show(app, None);
-            } else {
-                hide_after(app, Duration::ZERO);
-            }
+        let changed = if *open {
+            CHOICES.fetch_add(1, Ordering::SeqCst) == 0
+        } else {
+            CHOICES.fetch_sub(1, Ordering::SeqCst) == 1
+        };
+        if changed {
+            restore(app);
         }
         return;
     }
-    // Secondary status fits inside the existing click-through recording window.
-    // It must never resize, hide or take focus from the primary action.
+    // The webview combines secondary results with live status without taking focus.
     if matches!(event, UiEvent::Secondary { .. }) {
         return;
     }
@@ -289,8 +387,8 @@ pub(super) fn on_event(app: &AppHandle, event: &UiEvent) {
         ),
         Ordering::SeqCst,
     );
-    // React still receives the event and shows it inside the open editor.
-    if EDITING.load(Ordering::SeqCst) || CHOICES.load(Ordering::SeqCst) > 0 {
+    // React owns the lifetime of the interactive stack, including hover and drafts.
+    if reviewing() || CHOICES.load(Ordering::SeqCst) > 0 {
         return;
     }
     match event {

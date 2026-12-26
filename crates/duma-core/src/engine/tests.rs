@@ -80,6 +80,7 @@ struct World {
     held_focus: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pasted: Option<mpsc::Sender<()>>,
     held_paste: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    feedback_changed_at: Option<Instant>,
     app: String,
     secure: bool,
     switch_to: Option<String>,
@@ -356,6 +357,7 @@ impl Ports for Fake {
         text: &str,
         original: &Focus,
         source: &str,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let mut current = self.focus();
@@ -368,6 +370,7 @@ impl Ports for Fake {
             text,
             original,
             duma_platform::ClipboardAfter::Restore,
+            pressed_at,
             steps,
         )
     }
@@ -469,6 +472,7 @@ impl Ports for Fake {
         text: &str,
         target: &Focus,
         after: duma_platform::ClipboardAfter,
+        pressed_at: Instant,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
         let hold = self.world().held_paste.take();
@@ -477,6 +481,9 @@ impl Ports for Fake {
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         let mut w = self.world();
+        if w.feedback_changed_at.is_some_and(|at| at >= pressed_at) {
+            anyhow::bail!("Feedback focus changed. Use Paste last.");
+        }
         if w.backup_failure {
             steps.insert("backup_ms", 7);
             anyhow::bail!("The clipboard could not be saved, so Duma left it untouched");
@@ -1093,7 +1100,14 @@ fn paste_raw_skips_spell_checks_and_leaves_them_available_for_paste_last() {
     rig.fake.world().selection = "fixd".into();
     rig.fake.world().answer = "fixed".into();
     rig.press(Action::SpellCheck);
-    rig.finish();
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Done {
+            action: "Spelling",
+            run_id: Some(_),
+            ..
+        }
+    ));
     let id = serde_json::from_value(rig.runs()[1]["run_id"].clone()).unwrap();
     let paths = Paths {
         root: rig.profile(),
@@ -1166,6 +1180,32 @@ fn only_dictation_and_explicit_paste_follow_the_cursor_to_another_app() {
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "fixed");
     assert_eq!(rig.fake.world().clipboard, "fixed");
+}
+
+#[test]
+fn feedback_opened_after_key_down_blocks_older_work_but_allows_explicit_recovery() {
+    for shortcut in [DICTATE, SPELL_CHECK] {
+        let rig = Rig::new();
+        let pressed = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        if shortcut == SPELL_CHECK {
+            rig.fake.world().selection = "helo world".into();
+        }
+        // Even a queued key press can predate the editor. AX still sees Editor.
+        rig.fake.world().feedback_changed_at = Some(pressed + Duration::from_millis(1));
+        rig.pulse(shortcut, pressed);
+        if shortcut == DICTATE {
+            assert!(matches!(rig.next(), UiEvent::Listening));
+            rig.release();
+        }
+        assert!(
+            matches!(rig.finish(), UiEvent::Message { text, .. } if text.contains("Paste last"))
+        );
+        assert_eq!(rig.fake.world().pastes.len(), 0);
+        assert_eq!(history_of(&rig)[0].outcome, "not_pasted");
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), "Hello, world!");
+        assert_eq!(rig.fake.world().requests.len(), 1);
+    }
 }
 
 #[test]
@@ -2099,6 +2139,37 @@ impl Rig {
 }
 
 #[test]
+fn completed_check_leaves_the_pending_action_visible() {
+    for (action, expected) in [
+        (Action::PasteLast, "Paste last"),
+        (Action::PasteRaw, "Paste raw"),
+        (Action::SolveMath, "Math"),
+    ] {
+        let mut queue = Queue::new();
+        let at = Instant::now();
+        queue.active.push(Active {
+            id: A,
+            action,
+            at,
+            control: watch::channel(Recording::Stopped(Some(at))).0,
+        });
+        let (tx, rx) = mpsc::channel();
+        let ui: UiSink = Arc::new(move |event| tx.send(event).unwrap());
+        let done = UiEvent::Done {
+            action: "Spelling",
+            run_id: Some(B),
+            paste_outcome: PasteOutcome::Confirmed,
+        };
+        queue.show_result(&ui, Action::SpellCheck, done);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Working { label }) if label == expected));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::Secondary { run_id, .. }) if run_id == Some(B)
+        ));
+    }
+}
+
+#[test]
 fn spell_check_starts_and_pastes_while_fn_is_held() {
     let rig = Rig::new();
     rig.press(Action::Dictate);
@@ -2110,6 +2181,8 @@ fn spell_check_starts_and_pastes_while_fn_is_held() {
         matches!(&seen[0], UiEvent::Secondary { working: true, label, .. } if label == "Spell check")
     );
     assert_eq!(secondary(seen.last().unwrap()), Some("Spelling pasted"));
+    let spelling = serde_json::to_value(seen.last().unwrap()).unwrap();
+    assert_eq!(spelling["run_id"], rig.runs()[0]["run_id"]);
     assert!(seen.iter().all(|e| secondary(e).is_some()), "{seen:?}");
     {
         let w = rig.fake.world();
@@ -2160,6 +2233,8 @@ fn dictation_starts_and_finishes_while_a_spell_check_runs() {
         }
     ));
     assert_eq!(secondary(seen.last().unwrap()), Some("Dictation pasted"));
+    let dictation = serde_json::to_value(seen.last().unwrap()).unwrap();
+    assert_eq!(dictation["run_id"], rig.runs()[0]["run_id"]);
     assert_eq!(rig.fake.world().pastes.len(), 1);
     // The check still runs, so the engine is busy and Escape stays bound.
     assert!(rig.engine.status().unwrap().busy);
@@ -2284,6 +2359,8 @@ fn a_stalled_copy_never_blocks_the_microphone_shortcut() {
     resume.send(()).unwrap();
     let seen = rig.until(secondary_result);
     assert_eq!(secondary(seen.last().unwrap()), Some("Spelling pasted"));
+    let spelling = serde_json::to_value(seen.last().unwrap()).unwrap();
+    assert_eq!(spelling["run_id"], rig.runs()[0]["run_id"]);
     rig.release();
     assert!(matches!(rig.finish(), UiEvent::Done { .. }));
     assert_eq!(rig.fake.world().pastes.len(), 2);
@@ -2799,7 +2876,7 @@ fn late_focus_after_cancel_preserves_only_permitted_audio_without_delaying_paste
         // Hold the original focus reply beyond the old post-stop cutoff.
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(std::fs::read_dir(paths.audio()).unwrap().count(), 1);
-        assert_eq!(secondary(&rig.finish()), Some("Text pasted"));
+        assert_eq!(secondary(&rig.finish()), Some("Paste last · Pasted"));
         assert_eq!(rig.fake.world().pastes[1].1, "Hello, world!");
         release.send(()).unwrap();
         assert!(matches!(rig.finish(), UiEvent::Idle));
@@ -3128,7 +3205,7 @@ fn completion_reports_verification_without_exposing_text_or_timing() {
         assert_eq!(report["restored_clipboard"], true);
         assert_eq!(
             ui,
-            json!({"type":"done", "paste_outcome":expected, "run_id":rig.runs()[0]["run_id"]})
+            json!({"type":"done", "action":"Dictation", "paste_outcome":expected, "run_id":run["run_id"]})
         );
         if expected == "Unverified" {
             rig.fake.world().newest = Some(Ok(cloud_dictation(
@@ -4171,7 +4248,14 @@ fn local_math_outranks_an_older_cloud_result() {
     )));
     rig.fake.world().selection = "3+4=".into();
     rig.press(Action::SolveMath);
-    assert!(matches!(rig.finish(), UiEvent::Done { run_id: None, .. }));
+    assert!(matches!(
+        rig.finish(),
+        UiEvent::Done {
+            action: "Math",
+            run_id: None,
+            ..
+        }
+    ));
     rig.press(Action::PasteLast);
     rig.assert_pasted(&rig.finish(), "3+4=7");
 }
@@ -4252,6 +4336,7 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
             "edit",
             &original,
             "typo",
+            Instant::now(),
             &mut duma_platform::ClipboardTimings::new()
         )
         .is_err()
@@ -4262,6 +4347,7 @@ fn fake_dispatch_rejects_wrong_source_and_stale_focus() {
             "edit",
             &original,
             "test",
+            Instant::now(),
             &mut duma_platform::ClipboardTimings::new()
         )
         .is_err()
@@ -4386,8 +4472,9 @@ async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
     a.flush_log();
     let paths = a.protected_paths().unwrap();
     let wav = history::audio(&paths, &id.to_string()).unwrap();
-    let file = history::attach(&paths, id, "note.png", b"synthetic").unwrap();
+    let file = history::attach(&paths, id, None, "note.png", b"synthetic").unwrap();
     let feedback = history::Feedback {
+        version: None,
         helpful: true,
         note: "private".into(),
         attachments: vec![history::Attachment {
@@ -4417,7 +4504,7 @@ async fn profiles_survive_offline_restart_without_sharing_files_or_commands() {
     b.flush_log();
     assert!(history::recent(&other).unwrap().is_empty());
     assert!(history::require_run(&other, id).is_err());
-    assert!(history::attach(&other, id, "note.png", b"x").is_err());
+    assert!(history::attach(&other, id, None, "note.png", b"x").is_err());
     assert!(history::save_feedback(&other, id, &feedback).is_err());
     assert!(!other.root.join("pending").exists());
     assert!(history::audio(&other, &id.to_string()).is_err());
@@ -4727,6 +4814,7 @@ fn versions_undo_independent_steps_and_survive_offline_beyond_the_first_page() {
     assert_eq!(item.stages, ["AI polish", "Cursor spacing", "Math"]);
     let paths = rig.client().protected_paths().unwrap();
     let rating = history::Feedback {
+        version: None,
         helpful: true,
         note: "keep".into(),
         attachments: vec![],

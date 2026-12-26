@@ -409,6 +409,14 @@ impl<P: Ports> Job<P> {
             }
             (Outcome::Cancelled | Outcome::Retried { .. }, _) => UiEvent::Idle,
             (Outcome::Completed { delivery, .. }, _) => UiEvent::Done {
+                action: match action {
+                    Action::Dictate => "Dictation",
+                    Action::SpellCheck => "Spelling",
+                    Action::SolveMath => "Math",
+                    Action::PasteLast => "Paste last",
+                    Action::PasteRaw => "Paste raw",
+                    Action::Cancel => "Cancel",
+                },
                 run_id: matches!(action, Action::Dictate | Action::SpellCheck).then_some(self.id),
                 paste_outcome: delivery.paste_outcome,
             },
@@ -1469,7 +1477,7 @@ impl<P: Ports> Job<P> {
                 Err(anyhow!(reason))
             } else {
                 self.ports
-                    .replace(text, &original, &source, &mut steps)
+                    .replace(text, &original, &source, self.at, &mut steps)
                     .inspect_err(|_| {
                         self.evidence
                             .insert("failed_paste_timings".into(), json!(steps));
@@ -1507,7 +1515,7 @@ impl<P: Ports> Job<P> {
         };
         self.mark("paste_started");
         let mut steps = duma_platform::ClipboardTimings::new();
-        let report = self.ports.paste(text, target, after, &mut steps);
+        let report = self.ports.paste(text, target, after, self.at, &mut steps);
         self.mark("paste_finished");
         let report = report.inspect_err(|_| {
             self.evidence
