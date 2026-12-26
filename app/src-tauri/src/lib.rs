@@ -400,9 +400,10 @@ fn finish_feedback(app: &AppHandle) -> bool {
 async fn missing_spell_inputs(
     epoch: uuid::Uuid,
     engine: State<'_, Engine>,
+    ids: Vec<uuid::Uuid>,
 ) -> CommandResult<std::collections::HashMap<String, String>> {
     let engine = engine.scoped(epoch);
-    engine.missing_spell_inputs().await.map_err(err)
+    engine.missing_spell_inputs(ids).await.map_err(err)
 }
 
 #[tauri::command]
@@ -644,7 +645,8 @@ fn setup(app: &mut tauri::App, startup: Startup) -> Result<(), Box<dyn std::erro
                 return;
             }
             if matches!(event, UiEvent::ShowSettings) {
-                open_page(&ui_handle, "settings");
+                // A signed-out shortcut needs the same guided sign-in as a normal launch.
+                show_main(&ui_handle);
                 return;
             }
             if let UiEvent::Level { peak } = event {

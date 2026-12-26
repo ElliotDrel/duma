@@ -37,16 +37,18 @@ type Props = {
   version?: number;
   backupNote?: Rating | null;
   compact?: boolean;
+  shortcut?: string;
   onEditing?: (editing: boolean) => void;
   onViewDraft?: (mask: number) => void;
 };
 
 type Opening = "loading" | "unavailable" | { mask: number; text: string | null; show?: boolean };
 
-export function Feedback({ id, version, initial, backupNote, compact = false, onEditing, onViewDraft }: Props) {
+export function Feedback({ id, version, initial, backupNote, compact = false, shortcut: suppliedShortcut, onEditing, onViewDraft }: Props) {
   const orphanKey = id + ":" + (version ?? "final");
   const orphan = orphans.get(orphanKey);
-  const [shortcut, setShortcut] = useState("");
+  const [pillShortcut, setPillShortcut] = useState("");
+  const shortcut = suppliedShortcut ?? pillShortcut;
   const [rating, setRating] = useState(orphan ?? initial);
   const [opening, setOpening] = useState<Opening>();
   const [editing, setEditing] = useState(!!orphan);
@@ -172,9 +174,9 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     if (!next) { close(); return; }
     if (next !== draft.current) change(next);
     if (saveVote) void save("rating");
-    if (!next.helpful) void api.settings().then(settings => {
-      setShortcut(keyboard.display(settings.hotkeys.dictate));
-    }).catch(() => setShortcut(""));
+    if (!next.helpful && compact) void api.settings().then(settings => {
+      setPillShortcut(keyboard.display(settings.hotkeys.dictate));
+    }).catch(() => setPillShortcut(""));
     setEditing(true);
     setPrompt(false);
     textarea.current?.focus();

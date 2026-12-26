@@ -133,7 +133,7 @@ function Overlay() {
         {current && status && <div className={`live ${tone(status)}`} role="status"><Status event={status} levels={levels} /></div>}
         {!current && <button className="result" title="Show changes" onClick={() => dispatch({ type: "compare", id })}>{label}</button>}
         {current && stack.compare ? <Comparison id={id} label={label} close={() => dispatch({ type: "back" })} /> :
-          <Feedback id={id} initial={null} compact onEditing={open => {
+          <Feedback id={id} initial={null} compact shortcut={isListening(event) ? "" : undefined} onEditing={open => {
             if (open) dispatch({ type: "open", id });
             else dispatch({ type: "close", id });
           }} />}
