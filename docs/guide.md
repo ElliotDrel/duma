@@ -31,7 +31,7 @@ During dictation, Duma follows Mac output changes and mutes supported devices. I
 
 While Duma owns **Fn**, it temporarily changes the Mac’s Globe tap from **Show Emoji & Symbols** to **Do Nothing** across all apps. **⌃⌘Space** still opens emoji. Duma restores the original preference on quit or rebind, unless you changed it yourself. After a forced quit, restoration runs at the next launch.
 
-Settings save automatically. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
+Settings save automatically. If Duma cannot read your settings, writing pauses. Check your recording and app exclusions, then save a change in Settings to resume. Installed builds start at login by default. Turn off **Start Duma when I log in** to opt out. Development builds and `--startup-smoke` never register a login item.
 
 ## History and recovery
 

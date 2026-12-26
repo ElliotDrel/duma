@@ -2071,6 +2071,11 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     };
     let bad = b"{broken";
     std::fs::write(&path, bad).unwrap();
+    std::fs::write(
+        dir.path().join("device.json"),
+        br#"{"capture":{"save_audio":false,"excluded_apps":["Private"]}}"#,
+    )
+    .unwrap();
     let rig = Rig::start(dir);
     let status = json!(rig.engine.status().unwrap());
     assert!(
@@ -2080,6 +2085,8 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), bad);
     let mut edited = rig.engine.settings().unwrap();
+    assert!(!edited.capture.save_audio);
+    assert!(edited.is_excluded(Some("Private"), None));
     edited.hotkeys.dictate = "Ctrl+T".into();
     rig.engine.set_settings(edited).unwrap();
     assert!(json!(rig.engine.status().unwrap())["settings_warning"].is_null());
@@ -2087,6 +2094,28 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
         std::fs::read(path.with_extension("invalid.json")).unwrap(),
         bad
     );
+}
+
+#[test]
+fn damaged_device_settings_stop_capture_until_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("device.json"), b"{broken").unwrap();
+    let rig = Rig::start(dir);
+    let settings = rig.engine.settings().unwrap();
+    assert!(!settings.capture.save_audio);
+    for action in [Action::Dictate, Action::SpellCheck, Action::SolveMath] {
+        rig.press(action);
+        assert!(matches!(rig.next(), UiEvent::Message { .. }));
+    }
+    assert_eq!(rig.fake.world().requests.len(), 0);
+    assert_eq!(
+        std::fs::read_dir(rig.profile().join("audio"))
+            .unwrap()
+            .count(),
+        0
+    );
+    rig.engine.set_settings(settings).unwrap();
+    assert!(rig.engine.status().unwrap().settings_warning.is_none());
 }
 
 #[test]
