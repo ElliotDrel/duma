@@ -607,14 +607,26 @@ fn each_polish_slot_returns_on_cancellation() {
 fn a_press_during_delivery_survives_the_transition_to_idle() {
     let rig = editor();
     let first = hold(&rig, "hello world");
-    let during = Instant::now();
+    let (entered, pasting) = mpsc::channel();
+    let (resume, held) = mpsc::channel();
+    rig.fake.world().held_paste = Some((entered, held));
     first.reply("Hello, world!");
-    completed(&rig);
-    rig.pulse(PASTE_LAST, during);
-    completed(&rig);
+    pasting.recv_timeout(Duration::from_secs(3)).unwrap();
+    rig.pulse(PASTE_LAST, Instant::now());
+    // The engine acknowledged the press while the first delivery held the clipboard.
+    assert!(rig.engine.status().unwrap().busy);
+    resume.send(()).unwrap();
+    let events = rig.until(|e| matches!(e, UiEvent::Done { .. }));
+    assert_eq!(events.iter().filter(|e| secondary_result(e)).count(), 1);
+    let rows = rig.runs();
+    assert_eq!(rows.len(), 2);
+    let replay = rows
+        .iter()
+        .find(|row| row["run"]["action"] == "paste_last")
+        .unwrap();
+    assert_eq!(replay["evidence"]["pending_at_start"], 1);
     assert_eq!(rig.fake.world().pastes.len(), 2);
     assert_eq!(rig.fake.world().model_started, 1);
-    assert_eq!(rig.runs().len(), 2);
 }
 
 fn compare_next_selection(rig: &Rig) -> mpsc::Sender<Option<bool>> {
@@ -627,43 +639,44 @@ fn compare_next_selection(rig: &Rig) -> mpsc::Sender<Option<bool>> {
 }
 
 #[test]
-fn ambiguous_field_has_an_actionable_warning_in_either_completion_order() {
-    for original_first in [true, false] {
+fn ambiguous_field_warning_survives_the_original_completion() {
+    let rig = editor();
+    let first = hold_action(&rig, Action::SpellCheck, "helo world");
+    let identity = compare_next_selection(&rig);
+    identity.send(None).unwrap();
+    let seen = rig.until(secondary_result);
+    assert!(matches!(seen.last(), Some(UiEvent::Secondary {
+        level: Level::Warning, label, run_id: None, ..
+    }) if label.contains("Try again after the other check finishes")));
+    first.reply("Hello world.");
+    completed(&rig);
+    let warning = rig.ui.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(
+        matches!(&warning,UiEvent::Message {level:Level::Warning,text}
+        if text.contains("Try again after the other check finishes")),
+        "{warning:?}"
+    );
+    assert_eq!(rig.fake.world().model_started, 1);
+    assert_eq!(rig.runs().len(), 1);
+}
+
+#[test]
+fn a_slow_identity_check_cannot_keep_a_completed_claim_alive() {
+    for comparison in [None, Some(true)] {
         let rig = editor();
         let first = hold_action(&rig, Action::SpellCheck, "helo world");
         let identity = compare_next_selection(&rig);
-        if original_first {
-            first.reply("Hello world.");
-            let delivery = rig.until(secondary_result);
-            assert!(matches!(
-                delivery.last(),
-                Some(UiEvent::Secondary {
-                    run_id: Some(_),
-                    ..
-                })
-            ));
-            // A stalled native comparison cannot hold up unrelated selection claims.
-            rig.fake.world().selection = "2+2=".into();
-            rig.press(Action::SolveMath);
-            rig.until(|e| secondary(e) == Some("Math pasted"));
-            identity.send(None).unwrap();
-        } else {
-            identity.send(None).unwrap();
-            let seen = rig.until(secondary_result);
-            assert!(matches!(seen.last(), Some(UiEvent::Secondary {
-                level: Level::Warning, label, run_id: None, ..
-            }) if label.contains("Try again after the other check finishes")));
-            first.reply("Hello world.");
-            completed(&rig);
-        }
-        let warning = rig.ui.recv_timeout(Duration::from_secs(6)).unwrap();
-        assert!(
-            matches!(&warning,UiEvent::Message {level:Level::Warning,text}
-            if text.contains("Try again after the other check finishes")),
-            "{warning:?}"
-        );
-        assert_eq!(rig.fake.world().model_started, 1);
-        assert_eq!(rig.runs().len(), 1 + usize::from(original_first));
+        // End the earlier check without changing the selected text.
+        first.reply("helo world");
+        rig.until(|e| secondary(e) == Some("Spell check: no changes needed."));
+        // Native identity comparisons must not hold the claims lock.
+        rig.press(Action::SolveMath);
+        rig.until(|e| secondary(e) == Some("No unfinished equations found."));
+        identity.send(comparison).unwrap();
+        completed(&rig);
+        assert_eq!(rig.fake.world().model_started, 2);
+        assert_eq!(rig.runs().len(), 3);
+        check_editor(&rig, "Notes:\nHello, world!", 1, CLIPBOARD);
     }
 }
 
@@ -786,11 +799,9 @@ fn polish_timing() {
     }
 }
 
-#[test]
-fn overlapping_formatting_answers_only_authorize_their_own_selection() {
-    let rig = editor();
+fn open_two_checks(rig: &Rig) -> Uuid {
     rig.fake.world().change = TargetChange::NeedsPlain;
-    hold_action(&rig, Action::SpellCheck, "helo world").reply("Hello world.");
+    hold_action(rig, Action::SpellCheck, "helo world").reply("Hello world.");
     let UiEvent::Formatting {
         run_id: first,
         open: true,
@@ -801,34 +812,73 @@ fn overlapping_formatting_answers_only_authorize_their_own_selection() {
 
     // The next check can finish polish and reject a duplicate while the
     // first prompt is open. Its own prompt (and timer) must still wait.
-    hold_action(&rig, Action::SpellCheck, "helo there").reply("Hello there.");
+    hold_action(rig, Action::SpellCheck, "helo there").reply("Hello there.");
     rig.press(Action::SpellCheck);
     assert_eq!(
         secondary(&rig.next()),
         Some("Spell check already requested")
     );
     assert_eq!(rig.fake.world().model_started, 2);
+    first
+}
 
-    // Editing the selection invalidates the first approval. Delivery and
-    // opening the next prompt can race, but both follow the first close.
+fn next_prompt(rig: &Rig, first: Uuid) -> (Uuid, UiEvent) {
+    // Delivery and the next prompt can race. Both follow the first close.
+    assert!(matches!(rig.finish(),UiEvent::Formatting{run_id,open:false} if run_id==first));
+    let (one, two) = (rig.finish(), rig.finish());
+    let (prompt, result) = if secondary_result(&one) {
+        (two, one)
+    } else {
+        (one, two)
+    };
+    let UiEvent::Formatting {
+        run_id: second,
+        open: true,
+    } = prompt
+    else {
+        panic!("missing second formatting choice")
+    };
+    assert_ne!(first, second);
+    (second, result)
+}
+
+#[test]
+fn escape_cancels_the_visible_prompt_before_a_waiting_check_or_dictation() {
+    for dictate in [false, true] {
+        let rig = editor();
+        let first = open_two_checks(&rig);
+        let pending = dictate.then(|| hold(&rig, "another sentence"));
+        rig.press(Action::Cancel);
+        let (second, result) = next_prompt(&rig, first);
+        assert_eq!(secondary(&result), Some("Spelling cancelled"));
+        answer_formatting(second, FormattingChoice::Plain);
+        assert!(matches!(rig.next(),UiEvent::Formatting{run_id,open:false} if run_id==second));
+        if let Some(speech) = pending {
+            rig.until(|e| secondary(e) == Some("Spelling pasted"));
+            speech.reply("Another sentence.");
+            completed(&rig);
+            check_editor(&rig, "Notes:\nHello there. Another sentence.", 2, CLIPBOARD);
+        } else {
+            completed(&rig);
+            check_editor(&rig, "Notes:\nHello there.", 1, CLIPBOARD);
+        }
+    }
+}
+
+#[test]
+fn overlapping_formatting_answers_only_authorize_their_own_selection() {
+    let rig = editor();
+    let first = open_two_checks(&rig);
+    // Editing the selection invalidates the first approval.
     answer_formatting(first, FormattingChoice::Plain);
-    assert!(matches!(rig.next(),UiEvent::Formatting{run_id,open:false} if run_id==first));
-    let events = [rig.next(), rig.next()];
-    assert!(events.iter().any(|event| matches!(
-        event,
+    let (second, result) = next_prompt(&rig, first);
+    assert!(matches!(
+        result,
         UiEvent::Secondary {
             level: Level::Error,
             ..
         }
-    )));
-    let second = events
-        .iter()
-        .find_map(|event| match event {
-            UiEvent::Formatting { run_id, open: true } => Some(*run_id),
-            _ => None,
-        })
-        .expect("missing second formatting choice");
-    assert_ne!(first, second);
+    ));
     assert_eq!(rig.fake.world().pastes.len(), 0);
     // A stale click must not answer the currently visible prompt.
     answer_formatting(first, FormattingChoice::Cancel);
@@ -874,4 +924,33 @@ fn cancelled_recording_waits_for_permission_without_blocking_the_next_dictation(
             .any(|row| row.id != *id && row.outcome == "cancelled")
     );
     assert_eq!(rig.fake.world().model_started, 1);
+}
+
+#[tokio::test]
+async fn the_next_capture_waits_for_cancellation_to_stop_the_recorder() {
+    let mic = Arc::default();
+    let fake = Fake::default();
+    let (send, mut audio) = tokio::sync::mpsc::unbounded_channel();
+    let first = ports::Recorder::open(&mic, &fake, None, recording::Chunks::live(send.clone()))
+        .await
+        .unwrap();
+    let mut second = std::pin::pin!(ports::Recorder::open(
+        &mic,
+        &fake,
+        None,
+        recording::Chunks::live(send)
+    ));
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    assert_eq!(fake.world().recordings, 1);
+    // Dropping the cancelled future must invoke Stop and flush its samples.
+    drop(first);
+    let recorder = tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fake.world().recordings, 2);
+    assert_eq!(audio.try_recv().unwrap().len(), 2);
+    recorder.stop().unwrap();
+    assert_eq!(audio.try_recv().unwrap().len(), 2);
+    assert!(audio.try_recv().is_err());
 }

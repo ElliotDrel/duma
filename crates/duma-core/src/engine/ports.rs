@@ -4,11 +4,48 @@ use anyhow::Result;
 use duma_openai::transcribe::{self, Connection, Transcript};
 use duma_platform::{Focus, InsertReport, hotkeys::Hotkeys};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::backend::{Backend, Http};
 
 pub(super) type Stop = Box<dyn FnOnce() -> Result<(Vec<f32>, Value)>>;
+
+// A key release or Escape only requests a stop. Keep ownership through native
+// teardown, even if the job future is dropped before it can collect the audio.
+pub(super) struct Recorder {
+    stop: Option<Stop>,
+    _owner: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Recorder {
+    pub(super) async fn open(
+        microphone: &Arc<tokio::sync::Mutex<()>>,
+        ports: &impl Ports,
+        device: Option<String>,
+        chunks: Chunks,
+    ) -> Result<Self> {
+        let owner = Arc::clone(microphone).lock_owned().await;
+        let stop = ports.record(device, chunks)?;
+        Ok(Self {
+            stop: Some(stop),
+            _owner: owner,
+        })
+    }
+
+    pub(super) fn stop(mut self) -> Result<(Vec<f32>, Value)> {
+        self.stop.take().expect("the recorder stops once")()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop();
+        }
+    }
+}
+
 pub(super) trait Ports: Clone + Send + 'static {
     fn record(&self, device: Option<String>, chunks: Chunks) -> Result<Stop>;
     fn live(
@@ -76,7 +113,7 @@ impl Ports for Native {
 
     #[cfg(feature = "audio")]
     fn record(&self, device: Option<String>, chunks: Chunks) -> Result<Stop> {
-        let ui = std::sync::Arc::clone(&self.ui);
+        let ui = Arc::clone(&self.ui);
         ui(super::UiEvent::Working { label: "Starting" });
         // Bracket input with mute. Opening or closing a Bluetooth mic can
         // change which output device Core Audio exposes.

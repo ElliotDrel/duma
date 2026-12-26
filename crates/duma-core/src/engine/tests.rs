@@ -76,6 +76,7 @@ struct World {
     held_identity: Option<(mpsc::Sender<()>, mpsc::Receiver<Option<bool>>)>,
     held_focus: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     pasted: Option<mpsc::Sender<()>>,
+    held_paste: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     app: String,
     secure: bool,
     switch_to: Option<String>,
@@ -424,6 +425,11 @@ impl Ports for Fake {
         after: duma_platform::ClipboardAfter,
         steps: &mut duma_platform::ClipboardTimings,
     ) -> Result<InsertReport> {
+        let hold = self.world().held_paste.take();
+        if let Some((entered, resume)) = hold {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         let mut w = self.world();
         if w.backup_failure {
             steps.insert("backup_ms", 7);

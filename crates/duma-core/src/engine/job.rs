@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::ports::Ports;
+use super::ports::{Ports, Recorder};
 use super::recording::{self, Capture, Chunks};
 use super::selection::{self, capture};
 use super::{Action, Level, Recording, State, UiEvent};
@@ -693,11 +693,15 @@ impl<P: Ports> Job<P> {
             json!(self.snapshot.settings.microphone.is_some()),
         );
         self.mark("mic_opening");
-        let stop = self
-            .ports
-            .record(self.snapshot.settings.microphone.take(), chunks)
-            .inspect_err(|_| self.mark("mic_open_failed"))
-            .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
+        let recorder = Recorder::open(
+            &self.snapshot.microphone,
+            &self.ports,
+            self.snapshot.settings.microphone.take(),
+            chunks,
+        )
+        .await
+        .inspect_err(|_| self.mark("mic_open_failed"))
+        .map_err(|e| anyhow!("Couldn't open the microphone: {e}"))?;
         self.mark("mic_started");
         let ready = Instant::now();
         let mut live = self.start_live(rx);
@@ -707,7 +711,9 @@ impl<P: Ports> Job<P> {
                 .insert("key_released", at.duration_since(self.at).as_millis());
         }
         self.mark("mic_stopping");
-        let (samples, stats) = stop().inspect_err(|_| self.mark("mic_stop_failed"))?;
+        let (samples, stats) = recorder
+            .stop()
+            .inspect_err(|_| self.mark("mic_stop_failed"))?;
         self.mark("mic_stopped");
         self.evidence.insert("recording".into(), stats);
         let at = released.ok_or_else(|| anyhow!("cancelled"))?;

@@ -18,6 +18,14 @@ static DISPLAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Reply = (Uuid, oneshot::Sender<FormattingChoice>);
 static PENDING: Mutex<Option<Reply>> = Mutex::new(None);
 
+pub(super) fn visible() -> Option<Uuid> {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|(id, _)| *id)
+}
+
 pub fn answer_formatting(run_id: Uuid, choice: FormattingChoice) {
     if let Some((_, send)) = PENDING
         .lock()

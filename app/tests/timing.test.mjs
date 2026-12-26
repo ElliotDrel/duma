@@ -89,10 +89,14 @@ test('microphone readiness splits by known backlog and excludes retries and fail
     return row;
   });
   rows[4].evidence.source_run_id = 'retry';
-  delete rows[5].timings.mic_started;
+  rows[5].run.outcome = { status: 'failed', stage: 'microphone', error: 'Device unavailable' };
+  rows[5].evidence = { pending_at_start: 0 };
+  rows[5].timings = { mic_opening: 5, mic_open_failed: 15 };
   Object.assign(rows[1].timings, { polish_queued: 850, polish_admitted: 900 });
   const report = await summarize(rows);
   const s = report.dictate.stages_ms;
+  assert.equal(report.dictate.failed, 1);
+  assert.deepEqual(s.mic_open, { n: 1, median: 10, p95: 10 });
   assert.deepEqual(s.press_to_mic_idle, { n: 1, median: 10, p95: 10 });
   assert.deepEqual(s.press_to_mic_overlap, { n: 2, median: 11.5, p95: 12 });
   assert.equal(report.history_retry.stages_ms.press_to_mic_idle, undefined);

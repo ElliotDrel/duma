@@ -27,6 +27,12 @@ pub(super) enum Conflict {
 }
 
 impl Claims {
+    fn live(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Claim>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Compare native identities off the engine thread and outside the lock.
     /// Recheck new entries before publishing a claim after a slow comparison.
     pub(super) fn reserve(
@@ -38,20 +44,21 @@ impl Claims {
         source: &str,
     ) -> Result<Arc<Claim>, Conflict> {
         let mut distinct = Vec::new();
+        let mut live = self.live();
         loop {
-            let mut live = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             live.retain(|entry| entry.strong_count() > 0);
-            let candidate = live.iter().filter_map(Weak::upgrade).find(|prior| {
-                prior.action == action
-                    && prior.pid == focus.app.pid
-                    && prior.range == focus.state.selection
-                    && prior.source == source
-                    && !distinct.contains(&prior.id)
-            });
-            let Some(prior) = candidate else {
+            let candidate = live
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|prior| {
+                    prior.action == action
+                        && prior.pid == focus.app.pid
+                        && prior.range == focus.state.selection
+                        && prior.source == source
+                        && !distinct.contains(&prior.id)
+                })
+                .map(|prior| (prior.id, prior.field.clone()));
+            let Some((prior, field)) = candidate else {
                 let claim = Arc::new(Claim {
                     id,
                     action,
@@ -64,10 +71,21 @@ impl Claims {
                 return Ok(claim);
             };
             drop(live);
-            match desktop.same_field(prior.field.as_ref(), focus.field.as_ref()) {
-                Some(false) => distinct.push(prior.id),
-                Some(true) => return Err(Conflict::Duplicate(prior.id)),
-                None => return Err(Conflict::Unverified(prior.id)),
+            // Keep only the native handle across the slow call. Holding the
+            // claim itself here would extend a finished job's lifetime.
+            let same = desktop.same_field(field.as_ref(), focus.field.as_ref());
+            live = self.live();
+            if !live
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|claim| claim.id == prior)
+            {
+                continue;
+            }
+            match same {
+                Some(false) => distinct.push(prior),
+                Some(true) => return Err(Conflict::Duplicate(prior)),
+                None => return Err(Conflict::Unverified(prior)),
             }
         }
     }

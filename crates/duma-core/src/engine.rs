@@ -427,6 +427,7 @@ pub struct Engine {
 #[derive(Clone)]
 struct State {
     claims: Arc<selection::Claims>,
+    microphone: Arc<tokio::sync::Mutex<()>>,
     polish_slots: Arc<tokio::sync::Semaphore>,
     device: Paths,
     epoch: uuid::Uuid,
@@ -523,6 +524,7 @@ impl Engine {
         profile.ensure()?;
         let mut state = State {
             claims: Arc::default(),
+            microphone: Arc::default(),
             polish_slots: Arc::new(tokio::sync::Semaphore::new(MAX_POLISH)),
             device: paths,
             epoch: uuid::Uuid::now_v7(),
@@ -1058,7 +1060,9 @@ impl State {
 
     fn control_recording(&self, queue: &mut Queue, event: &Event) -> bool {
         if matches!(event, Event::Press(Action::Cancel, _)) {
-            if let Some(run) = queue.primary() {
+            let prompt =
+                choice::visible().and_then(|id| queue.active.iter().find(|run| run.id == id));
+            if let Some(run) = prompt.or_else(|| queue.primary()) {
                 self.log.event(
                     "shortcut_pressed",
                     json!({
@@ -1265,7 +1269,7 @@ impl State {
             let event = tokio::select! {
                 biased;
                 _ = changes.changed() => continue,
-                // Poll releases before the next press so only one capture owns the mic.
+                // Poll completed work first to make space for the next press.
                 Some((id, mut done)) = queue.jobs.next(), if !queue.jobs.is_empty() => {
                     let action = queue.remove(id);
                     if queue.mode() == Mode::Idle {
@@ -1363,7 +1367,7 @@ impl Queue {
         })
     }
 
-    /// Escape cancels one run at a time. Live speech takes precedence, then
+    /// Without a visible formatting prompt, live speech takes precedence, then
     /// ordered work, then the newest independent selection.
     fn primary(&self) -> Option<&Active> {
         let mut pending = self
