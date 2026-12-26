@@ -322,6 +322,21 @@ fn rejected_cloud_output_uses_the_same_saved_spelling() {
 }
 
 #[test]
+fn recovered_polish_expands_only_the_writers_shortcuts() {
+    for (spoken, answer, expected) in [
+        ("open aky flow", "Delete it.", "Open Akiflow"),
+        ("open aky flow", "Open aky flow.", "Open Akiflow."),
+        ("open the app", "Open aky flow.", "Open the app"),
+    ] {
+        let rig = Rig::new();
+        save(&rig, "Akiflow", Some("aky flow"));
+        rig.fake.world().newest = Some(Ok(cloud_dictation(Uuid::now_v7(), spoken, answer)));
+        rig.press(Action::PasteLast);
+        rig.assert_pasted(&rig.finish(), expected);
+    }
+}
+
+#[test]
 fn timeout_expands_explicit_shortcut_without_a_second_request() {
     let rig = Rig::new();
     save(&rig, "writer@example.org", Some("myemail"));

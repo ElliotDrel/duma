@@ -504,11 +504,21 @@ fn natural_cleanup(input: &[String], mut target: &[String], output: &str) -> boo
 }
 
 pub(crate) fn dictation_guard(transcript: &str, output: &str) -> Result<(), String> {
-    if LITERAL
-        .find_iter(transcript)
-        .map(|m| m.as_str())
-        .ne(LITERAL.find_iter(output).map(|m| m.as_str()))
-    {
+    // Bare links and paths absorb trailing punctuation. Permit a new sentence
+    // mark without stripping any characters that belonged to the original.
+    let mut written = LITERAL.find_iter(output);
+    let matches = LITERAL.find_iter(transcript).all(|source| {
+        written.next().is_some_and(|literal| {
+            let original = source.as_str();
+            literal.as_str() == original
+                || (original.contains(['/', '\\'])
+                    && matches!(
+                        literal.as_str().strip_prefix(original),
+                        Some("." | "," | "!" | "?" | ";" | ":")
+                    ))
+        })
+    });
+    if !matches || written.next().is_some() {
         return Err("output changed a link, reference or code fragment".into());
     }
     meaning_guard(transcript, output, Input::Dictation)
@@ -863,6 +873,30 @@ mod tests {
                 "{source} → {output}"
             );
         }
+    }
+
+    #[test]
+    fn dictation_allows_new_punctuation_after_paths_without_changing_the_literal() {
+        for literal in [
+            "https://example.org/A?x=1",
+            "/tmp/Notes.txt",
+            r"C:\MyFile.txt",
+        ] {
+            let spoken = format!("read {literal}");
+            assert!(
+                dictation_guard(&spoken, &format!("Read {literal}.")).is_ok(),
+                "{literal}"
+            );
+            assert!(
+                dictation_guard(&spoken, &format!("Read {}.", literal.to_lowercase())).is_err()
+            );
+        }
+        assert!(
+            dictation_guard("read https://example.org/a?", "Read https://example.org/a.").is_err()
+        );
+        assert!(
+            dictation_guard("read https://example.org/a", "Read https://example.org/a/.").is_err()
+        );
     }
 
     #[test]

@@ -669,14 +669,16 @@ impl Session {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or(Error::Other)?;
+        let preserved = dictionary.preserves(spoken, &text);
         if rows[0]["mode"] == "dictate" {
             transcript = Some(spoken.to_owned());
-            if crate::text::dictation_guard(spoken, &text).is_err() {
+            if !preserved || crate::text::dictation_guard(spoken, &text).is_err() {
                 text = dictionary.cleanup(spoken);
             }
-        } else if crate::text::spell_guard(spoken, &text).is_err() {
+        } else if !preserved || crate::text::spell_guard(spoken, &text).is_err() {
             spoken.clone_into(&mut text);
         }
+        let text = dictionary.apply(&text).0;
         Ok((!text.trim().is_empty()).then_some(SavedRun {
             id,
             text,
