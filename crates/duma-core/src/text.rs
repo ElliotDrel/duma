@@ -45,7 +45,7 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn spoken_number(word: &str) -> Option<usize> {
+pub(crate) fn spoken_number(word: &str) -> Option<usize> {
     const SMALL: &str = "zero one two three four five six seven eight nine ten eleven twelve \
                          thirteen fourteen fifteen sixteen seventeen eighteen nineteen";
     const TENS: [&str; 8] = [
@@ -158,6 +158,19 @@ fn normalize(text: &str) -> Vec<String> {
         let pair = match w {
             "can't" | "cannot" => Some(("can", "not")),
             "won't" => Some(("will", "not")),
+            "multiplied" if tail.first().is_some_and(|next| next == "by") => {
+                normalized.push("times".into());
+                rest = &tail[1..];
+                continue;
+            }
+            "negative"
+                if tail.first().is_some_and(|next| {
+                    next.starts_with(char::is_numeric) || spoken_number(next).is_some()
+                }) =>
+            {
+                normalized.push("minus".into());
+                continue;
+            }
             "equal" => {
                 normalized.push("equals".into());
                 continue;
@@ -248,15 +261,12 @@ enum Input {
 fn meaning_guard(source: &str, output: &str, mode: Input) -> Result<(), String> {
     let dictation = matches!(mode, Input::Dictation);
     let equation = arithmetic(source) || arithmetic(output);
-    if !dictation && equation {
-        let operator = |c: &char| "+-*/%=()×÷−".contains(*c);
-        if source
-            .chars()
-            .filter(operator)
-            .ne(output.chars().filter(operator))
-        {
-            return Err("output changed a typed operator".into());
-        }
+    // Speech may turn into notation, but never rewrite a supplied equation.
+    if equation
+        && (!dictation || source.contains('='))
+        && !crate::math::same_written_equations(source, output)
+    {
+        return Err("output changed a written equation".into());
     }
     let mut input = normalize(source);
     let result = normalize(output);
@@ -354,6 +364,10 @@ fn overlap_guard(source: &[String], result: &[String]) -> Result<(), String> {
 
 /// Minimal rule cleanup, used when the cleanup model fails or its output is rejected: trim and capitalize.
 pub(crate) fn rules_cleanup(transcript: &str) -> String {
+    // Capitalization can rename a variable in a supplied equation.
+    if transcript.contains('=') {
+        return transcript.to_owned();
+    }
     let text = transcript.trim();
     let mut chars = text.chars();
     match chars.next() {
