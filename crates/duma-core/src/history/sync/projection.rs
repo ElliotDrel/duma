@@ -24,7 +24,7 @@ fn project_transcript(outcome: &Value, transcript: &Value) -> Option<Value> {
         outcome["status"].as_str(),
         Some("cancelled" | "interrupted")
     ) && !text.trim().is_empty()
-        && crate::history::complete_transcript(outcome, transcript, false)
+        && crate::history::complete_transcript(outcome, transcript, crate::history::Origin::Local)
     {
         data["complete"] = json!(true);
     }

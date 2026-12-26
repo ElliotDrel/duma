@@ -300,7 +300,13 @@ fn recording_info(paths: &Paths, row: &Value, id: Uuid) -> (Uuid, bool) {
     (recording_id, has_audio)
 }
 
-fn complete_transcript(result: &Value, transcript: &Value, synced: bool) -> bool {
+#[derive(Clone, Copy)]
+enum Origin {
+    Local,
+    Synced,
+}
+
+fn complete_transcript(result: &Value, transcript: &Value, origin: Origin) -> bool {
     if result["stage"] == "transcription" || !transcript["error"].is_null() {
         return false;
     }
@@ -311,7 +317,7 @@ fn complete_transcript(result: &Value, transcript: &Value, synced: bool) -> bool
     }
     match result["status"].as_str() {
         Some("interrupted") => false,
-        Some("cancelled") => !synced,
+        Some("cancelled") => matches!(origin, Origin::Local),
         _ => true,
     }
 }
@@ -323,14 +329,14 @@ fn text_retry(
     input: Option<&str>,
     result: &Value,
     evidence: &Value,
-    synced: bool,
+    origin: Origin,
 ) -> Option<RetryMode> {
     if input.is_some_and(|s| s.trim().is_empty() || s.chars().count() > 20_000) {
         return None;
     }
     match action {
         "dictate"
-            if input.is_some() && complete_transcript(result, &evidence["transcript"], synced) =>
+            if input.is_some() && complete_transcript(result, &evidence["transcript"], origin) =>
         {
             Some(RetryMode::Polish)
         }
@@ -386,7 +392,7 @@ fn output<'a>(
     })
 }
 
-fn history_item(paths: &Paths, line: &[u8], synced: bool) -> Option<HistoryItem> {
+fn history_item(paths: &Paths, line: &[u8], origin: Origin) -> Option<HistoryItem> {
     // A partial final line while the logger is writing must not hide older runs.
     let row: Value = serde_json::from_slice(line).ok()?;
     if row["event"] != "run_completed" {
@@ -414,11 +420,10 @@ fn history_item(paths: &Paths, line: &[u8], synced: bool) -> Option<HistoryItem>
     let (stages, variants) = versions::variants(original, text, evidence);
     Some(HistoryItem {
         can_choose_retry: evidence["can_choose_retry"] == true,
-        text_retry: text_retry(action, original, result, evidence, synced),
-        paste_source: if synced {
-            PasteSource::Synced
-        } else {
-            paste_source(outcome, &result["stage"], evidence)
+        text_retry: text_retry(action, original, result, evidence, origin),
+        paste_source: match origin {
+            Origin::Synced => PasteSource::Synced,
+            Origin::Local => paste_source(outcome, &result["stage"], evidence),
         },
         source_run_id,
         root,
@@ -536,7 +541,7 @@ fn read_local(
             {
                 continue;
             }
-            if let Some(item) = history_item(paths, line, false)
+            if let Some(item) = history_item(paths, line, Origin::Local)
                 && wanted.is_none_or(|id| id == item.id)
                 && include(&item)
             {
@@ -563,7 +568,7 @@ fn read(
     }
     let mut remote = 0;
     sync::remote(paths, wanted, |line| {
-        if let Some(mut item) = history_item(paths, line, true)
+        if let Some(mut item) = history_item(paths, line, Origin::Synced)
             && wanted.is_none_or(|id| id == item.id)
             && !history.iter().any(|local| local.id == item.id)
             && !crate::engine::unresolved(paths, item.id)
@@ -830,7 +835,8 @@ mod tests {
         let mut row = run(Uuid::now_v7(), "Final.");
         row["evidence"] = Value::Null;
         row["run"]["audio"] = json!("skipped");
-        let parse = |value: &Value| history_item(&paths, value.to_string().as_bytes(), false);
+        let parse =
+            |value: &Value| history_item(&paths, value.to_string().as_bytes(), Origin::Local);
         assert_eq!(parse(&row).unwrap().original, None);
         row["run"]["outcome"]["output_text"] = Value::Null;
         assert!(parse(&row).is_none());
@@ -851,7 +857,8 @@ mod tests {
         spell["run"]["action"] = json!("spell_check");
         spell["run"]["outcome"]["delivery"]["paste_outcome"] = json!("Unverified");
         spell["evidence"]["field_context"] = json!("private");
-        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes(), false).unwrap();
+        let parse =
+            |row: &Value| history_item(&paths, row.to_string().as_bytes(), Origin::Local).unwrap();
         let old = parse(&spell);
         assert_eq!(old.action, "spell_check");
         assert_eq!(old.original, None);
@@ -883,7 +890,7 @@ mod tests {
         let mut row = run(Uuid::now_v7(), "unused");
         row["run"] = json!({"action": "spell_check", "outcome":
             {"status": "failed", "stage": "spell_check", "error": "Spell check timed out."}});
-        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes(), false);
+        let parse = |row: &Value| history_item(&paths, row.to_string().as_bytes(), Origin::Local);
         for input in [Value::Null, json!(""), json!(" \n")] {
             row["evidence"] = json!({"spell_input": input});
             assert!(parse(&row).is_none());
