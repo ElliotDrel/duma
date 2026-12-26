@@ -2,7 +2,7 @@
 use super::{Feedback, versions};
 use crate::dictionary::Dictionary;
 use crate::{
-    backend::{Backend, Session},
+    backend::{Backend, Error, Session},
     paths::{Channel, Paths},
     settings::Settings,
 };
@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs,
     sync::{
         Arc,
@@ -280,7 +281,23 @@ pub(super) fn ratings(paths: &Paths, items: &mut [super::HistoryItem]) -> Result
     Ok(())
 }
 
-fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
+// Only skip the exact failed revision during this account's current exchange.
+// It stays dirty across restarts and can be repaired or superseded at any time.
+type Deferred = HashSet<(String, String, String)>;
+
+// PostgreSQL jsonb cannot represent NUL, even as an escaped JSON string.
+fn contains_nul(data: &Value) -> bool {
+    match data {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(contains_nul),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(k, v)| k.contains('\0') || contains_nul(v)),
+        _ => false,
+    }
+}
+
+fn pending(paths: &Paths, mut deferred: Deferred) -> Result<(i64, Vec<Row>, Deferred)> {
     let mut db = open(paths)?;
     projection::scan(paths, &mut db)?;
     let changes = Dictionary::sync_changes(&paths.root)?;
@@ -314,27 +331,42 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
     let mut size = 0;
     for record in q.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            (
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ),
+            r.get::<_, Option<String>>(3)?,
         ))
     })? {
-        let (kind, id, revision, data) = record?;
-        let data = serde_json::from_str(&data)?;
-        let key = Uuid::parse_str(&id);
-        let stamp = Uuid::parse_str(&revision);
-        if kind == "choice"
-            && (!key.as_ref().is_ok_and(|v| v.to_string() == id)
-                || !stamp.as_ref().is_ok_and(|v| v.to_string() == revision)
-                || !choice(&data).is_some_and(|(run, _)| data["run"] == run.to_string()))
+        let (key, raw) = record?;
+        if deferred.contains(&key) {
+            continue;
+        }
+        let (kind, id, revision) = &key;
+        let canonical = |s: &str| Uuid::parse_str(s).ok().filter(|v| v.to_string() == s);
+        let (Some(id), Some(revision), Some(data)) = (
+            canonical(id),
+            canonical(revision),
+            raw.and_then(|s| serde_json::from_str(&s).ok()),
+        ) else {
+            if kind != "choice" {
+                deferred.insert(key);
+            }
+            continue;
+        };
+        if kind == "choice" && !choice(&data).is_some_and(|(run, _)| data["run"] == run.to_string())
         {
             continue;
         }
+        if contains_nul(&data) {
+            deferred.insert(key);
+            continue;
+        }
         let mut change = Row {
-            kind,
-            id: key?,
-            revision: stamp?,
+            kind: kind.clone(),
+            id,
+            revision,
             data,
             seq: 0,
         };
@@ -342,7 +374,10 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
             if !batch.is_empty() {
                 break;
             }
-            files::pack(paths, &mut change)?;
+            if files::pack(paths, &mut change).is_err() {
+                deferred.insert(key);
+                continue;
+            }
         }
         size += change.data.to_string().len();
         batch.push(change);
@@ -350,7 +385,7 @@ fn pending(paths: &Paths) -> Result<(i64, Vec<Row>)> {
             break;
         }
     }
-    Ok((cursor, batch))
+    Ok((cursor, batch, deferred))
 }
 
 fn choice(data: &Value) -> Option<(Uuid, u8)> {
@@ -547,7 +582,7 @@ fn page_rows(response: &Value, mut since: i64) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-const RPC: &str = "/rest/v1/rpc/sync_writing";
+pub(crate) const RPC: &str = "/rest/v1/rpc/sync_writing";
 
 async fn exchange(
     paths: &Paths,
@@ -562,6 +597,7 @@ async fn exchange(
                 == Some(std::ffi::OsStr::new("accounts")),
         "unverified profile"
     );
+    let mut deferred = Deferred::new();
     let mut fetch = true;
     let mut demand = session.sync.demand.load(Ordering::Relaxed).max(101);
     let mut page = None;
@@ -582,15 +618,33 @@ async fn exchange(
     loop {
         drop(session.lease(Some(owner))?);
         let root = paths.clone();
-        let (cursor, batch) = tokio::task::spawn_blocking(move || pending(&root)).await??;
+        let (cursor, mut batch, skipped) =
+            tokio::task::spawn_blocking(move || pending(&root, deferred)).await??;
+        deferred = skipped;
         if !fetch && batch.is_empty() {
+            ensure!(deferred.is_empty(), "some changes could not sync");
             return Ok(());
         }
-        let body = json!({"account":owner,"scope":Channel::current(),"changes":batch,"since_seq":page.unwrap_or(cursor),"history_limit":demand});
-        let response = session
-            .request(backend, RPC, Some(body), || {})
-            .await
-            .map_err(|_| anyhow::anyhow!("sync unavailable"))?;
+        // The RPC rejects a batch atomically. Retry smaller prefixes, leaving
+        // the tail queued. After a rejected singleton, request a read-only page.
+        let response = loop {
+            let body = json!({"account":owner,"scope":Channel::current(),"changes":batch,"since_seq":page.unwrap_or(cursor),"history_limit":demand});
+            match session.request(backend, RPC, Some(body), || {}).await {
+                Ok(response) => break response,
+                Err(Error::Rejected(400 | 413 | 422)) if !batch.is_empty() => {
+                    if batch.len() == 1 {
+                        let row = &batch[0];
+                        deferred.insert((
+                            row.kind.clone(),
+                            row.id.to_string(),
+                            row.revision.to_string(),
+                        ));
+                    }
+                    batch.truncate(batch.len() / 2);
+                }
+                Err(_) => anyhow::bail!("sync unavailable"),
+            }
+        };
         ensure!(response["owner"] == owner.to_string(), "wrong owner");
         let rows = page_rows(&response, page.unwrap_or(cursor))?;
         fetch = response["more"].as_bool().unwrap_or(!rows.is_empty());
