@@ -1,5 +1,5 @@
 //! Account-scoped text replication. No provider requests, clipboard or audio access.
-use super::{Feedback, versions};
+use super::{Feedback, open};
 use crate::dictionary::Dictionary;
 use crate::{
     backend::{Backend, Error, Session},
@@ -43,19 +43,6 @@ struct Row {
     data: Value,
     #[serde(default)]
     seq: i64,
-}
-
-fn open(paths: &Paths) -> Result<Connection> {
-    let db = versions::preferences(paths)?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS writing (
-        kind TEXT, id TEXT, revision TEXT NOT NULL, data TEXT, dirty INTEGER NOT NULL,
-        PRIMARY KEY(kind,id));
-        CREATE INDEX IF NOT EXISTS waiting ON writing(dirty,kind);
-        CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,data TEXT NOT NULL,submitted INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS offsets(file TEXT PRIMARY KEY, pos INTEGER NOT NULL);",
-    )?;
-    Ok(db)
 }
 
 fn stage(db: &Connection, kind: &str, id: Uuid, revision: Uuid, data: &Value) -> Result<()> {
