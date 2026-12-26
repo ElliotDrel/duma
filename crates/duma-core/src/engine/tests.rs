@@ -9,6 +9,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod replay;
+
 #[derive(Default)]
 struct Listener {
     errors: Vec<(String, String)>,
@@ -48,12 +50,14 @@ struct World {
     reads: usize,
     observed: usize,
     clipboard: String,
+    inserted_override: Option<String>,
+    read_error: Option<String>,
+    polish_gate: Option<replay::Gate>,
     unverified: bool,
     before: String,
     selection: String,
     /// Native reads that report a placeholder instead of the actual selection.
     opaque_reads: usize,
-    read_failure: Option<String>,
     copies: usize,
     change: TargetChange,
     /// Holds Copy on its own thread until the test releases it.
@@ -106,9 +110,7 @@ impl Backend for Fake {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
-        if path == "/functions/v1/polish" {
-            self.wait_for_model().await?;
-        }
+        let reply = self.wait_for_model(path).await?;
         if path == "/auth/v1/token?grant_type=refresh_token" {
             let wait = self.world().refresh_wait.take();
             if let Some((started, resume)) = wait {
@@ -167,7 +169,8 @@ impl Backend for Fake {
                 if let Some(error) = w.model_error {
                     return Err(error);
                 }
-                let mut response = json!({"text":w.answer, "model":"server-model"});
+                let mut response =
+                    json!({"text":reply.as_ref().unwrap_or(&w.answer), "model":"server-model"});
                 // Exercise new and old server responses.
                 if w.requests.last().unwrap()["mode"] == "spellcheck" {
                     response["server_timings"] = json!({"provider_ms": 17});
@@ -310,7 +313,7 @@ impl Ports for Fake {
             focus.read_error = Some("unavailable".into());
             return;
         }
-        if let Some(error) = &w.read_failure {
+        if let Some(error) = &w.read_error {
             focus.read_error = Some(error.clone());
             return;
         }
@@ -379,12 +382,17 @@ impl Ports for Fake {
             w.observed += 1;
             assert_eq!(target.app.app_name.as_ref(), Some(&app));
         }
-        if after == duma_platform::ClipboardAfter::Keep {
-            w.clipboard = text.into();
-        }
+        let saved = std::mem::replace(&mut w.clipboard, text.into());
         w.pastes.push((app, text.into()));
-        w.before.push_str(text);
+        let inserted = w
+            .inserted_override
+            .take()
+            .unwrap_or_else(|| w.clipboard.clone());
+        w.before.push_str(&inserted);
         w.selection.clear();
+        if after == duma_platform::ClipboardAfter::Restore {
+            w.clipboard = saved;
+        }
         Ok(InsertReport {
             observation: if w.unverified {
                 "other_change"
@@ -1963,7 +1971,10 @@ enum Block {
     Model,
 }
 impl Fake {
-    async fn wait_for_model(&self) -> Result<(), Error> {
+    async fn wait_for_model(&self, path: &str) -> Result<Option<String>, Error> {
+        if path != "/functions/v1/polish" {
+            return Ok(None);
+        }
         self.pause(Block::Model).await;
         let release = self.world().release_polish.take();
         if let Some((entered, resume)) = release {
@@ -1975,7 +1986,11 @@ impl Fake {
             entered.send(()).unwrap();
             return Err(fail.await.unwrap());
         }
-        Ok(())
+        let gate = self.world().polish_gate.take();
+        match gate {
+            Some(gate) => Ok(Some(gate.respond().await)),
+            None => Ok(None),
+        }
     }
 
     async fn pause(&self, stage: Block) {
@@ -2668,7 +2683,7 @@ fn selection_failures_are_distinct_and_private() {
         let rig = Rig::new();
         rig.fake.world().before = "unrelated-secret".into();
         if !error.is_empty() {
-            rig.fake.world().read_failure = Some(error.into());
+            rig.fake.world().read_error = Some(error.into());
         }
         rig.press(Action::SolveMath);
         rig.finish();
