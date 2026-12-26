@@ -2408,7 +2408,7 @@ async fn meaning_guard_keeps_the_transcript_on_delivery_and_retry() {
             let retry = history_of(&rig).remove(0);
             assert_eq!(retry.original.as_deref(), Some(source));
             assert!(retry.failure.unwrap().contains("changed too much"));
-            assert!(retry.text.is_empty());
+            assert_eq!(retry.text, "");
             assert_eq!(retry.text_retry, Some(RetryMode::Polish));
             assert_eq!(rig.fake.world().pastes.len(), 1);
         }
@@ -3497,7 +3497,7 @@ async fn audio_retry_polish_timeout_keeps_the_transcript_without_resending_audio
     assert!(w.requests.iter().all(|r| r["text"] == "recovered speech"));
     assert_eq!(w.keywords.len(), 2); // One microphone stream and one audio retry.
     assert_eq!(w.recordings, 1);
-    assert!(w.pastes.is_empty());
+    assert_eq!(w.pastes.len(), 0);
 }
 
 #[tokio::test]
