@@ -46,15 +46,16 @@ pub fn attachment(paths: &Paths, run: Uuid, id: Uuid) -> io::Result<PathBuf> {
     Ok(file.path())
 }
 
+fn desktop_index(name: &std::ffi::OsStr) -> bool {
+    name == ".DS_Store" || name == "Thumbs.db"
+}
+
 fn attachment_files(
     dir: &std::path::Path,
 ) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
     // Finder and Explorer can add thumbnails after a file has been saved.
-    Ok(fs::read_dir(dir)?.filter(|entry| {
-        !entry
-            .as_ref()
-            .is_ok_and(|e| e.file_name() == ".DS_Store" || e.file_name() == "Thumbs.db")
-    }))
+    Ok(fs::read_dir(dir)?
+        .filter(|entry| !entry.as_ref().is_ok_and(|e| desktop_index(&e.file_name()))))
 }
 
 fn named_attachment(paths: &Paths, run: Uuid, file: &Attachment) -> io::Result<PathBuf> {
@@ -68,10 +69,11 @@ fn named_attachment(paths: &Paths, run: Uuid, file: &Attachment) -> io::Result<P
 /// Isolate files by run and attachment. The original name is never a path.
 pub fn attach(paths: &Paths, run: Uuid, name: &str, bytes: &[u8]) -> io::Result<Uuid> {
     require_run(paths, run)?;
-    if std::path::Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        != Some(name)
+    if desktop_index(name.as_ref())
+        || std::path::Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            != Some(name)
         || name.contains(['/', '\\', ':', '\0'])
     {
         return Err(io::Error::other("Invalid attachment name"));
@@ -703,7 +705,16 @@ mod tests {
         let run = id;
         let rating: Feedback = serde_json::from_str(r#"{"helpful":false,"note":"typo"}"#).unwrap();
         assert_eq!(rating.attachments, Vec::new());
-        for name in ["../bad", "/", "a/b", ".", "..", ""] {
+        for name in [
+            "../bad",
+            "/",
+            "a/b",
+            ".",
+            "..",
+            "",
+            ".DS_Store",
+            "Thumbs.db",
+        ] {
             assert!(attach(&paths, run, name, b"").is_err());
         }
         for bytes in [b"first", b"other"] {
