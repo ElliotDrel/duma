@@ -208,6 +208,7 @@ export function Feedback({ id, version, initial, backupNote, compact = false, on
     orphans.delete(orphanKey);
     guard(id, false);
     setPrompt(false);
+    setReplacement(undefined);
     setOpening(undefined);
     setEditing(false);
     onEditing?.(false);

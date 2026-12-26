@@ -10,6 +10,10 @@ use crate::{FieldState, Focus};
 pub struct FieldHandle;
 
 impl FieldHandle {
+    pub fn same_field(&self, _other: &Self) -> Result<bool> {
+        bail!("unsupported platform")
+    }
+
     /// Reads the field text and selection.
     pub fn read(&self) -> Result<FieldState> {
         bail!("unsupported platform")

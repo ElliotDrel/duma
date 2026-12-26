@@ -112,6 +112,30 @@ fn local(paths: &Paths) -> Result<Uuid> {
     Ok(id)
 }
 
+#[test]
+fn paste_lookup_never_moves_the_sync_cursor_or_rewrites_a_cache_hit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = profile(&dir, Uuid::now_v7());
+    let id = Uuid::now_v7();
+    let row = json!({"kind":"run","id":id,"revision":id,"seq":999,
+        "data":{"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+        "run":{"action":"dictate","outcome":{"status":"completed","output_text":"New."}},"evidence":{"transcript":{"text":"new"}}}});
+    super::cache_latest(&paths, vec![row.clone()])?;
+    let db = super::open(&paths)?;
+    let cursor: i64 = db.query_row(
+        "SELECT count(*) FROM offsets WHERE file='cursor'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cursor, 0);
+    let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    let before = version()?;
+    super::cache_latest(&paths, vec![row])?;
+    assert_eq!(version()?, before);
+    assert_eq!(history::require_run(&paths, id)?.text, "New.");
+    Ok(())
+}
+
 fn png() -> Result<Vec<u8>> {
     let mut bytes = vec![];
     let mut writer = png::Encoder::new(&mut bytes, 1, 1).write_header()?;
@@ -419,6 +443,30 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
             assert!(history::latest(&reopened, latest)?.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn legacy_synced_cancellation_keeps_text_without_authorizing_polish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let id = Uuid::now_v7();
+    // A previous sync client sent neither the failed stage nor the error.
+    let row = super::Row {
+        kind: "run".into(),
+        id,
+        revision: id,
+        data: json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}},
+            "evidence":{"transcript":{"text":"partial"}}}),
+        seq: 1,
+    };
+    receive(&paths, &[], &[row], Page::Complete)?;
+    let item = history::require_run(&profile(&dir, owner), id)?;
+    assert_eq!(item.original.as_deref(), Some("partial"));
+    assert_eq!(item.text_retry, None);
+    assert!(!item.eligible());
     Ok(())
 }
 
