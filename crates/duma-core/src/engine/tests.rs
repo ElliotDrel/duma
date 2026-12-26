@@ -2099,6 +2099,17 @@ fn r12_invalid_settings_are_backed_up_and_warn_until_explicit_repair() {
 #[test]
 fn damaged_device_settings_stop_capture_until_repaired() {
     let dir = tempfile::tempdir().unwrap();
+    let device = Paths {
+        root: dir.path().to_owned(),
+    };
+    let account = device.scoped(Some(A));
+    account.ensure().unwrap();
+    let mut saved = Settings {
+        math_spell_check: true,
+        ..Settings::default()
+    };
+    saved.hotkeys.dictate = "Ctrl+T".into();
+    saved.save(&account.settings()).unwrap();
     std::fs::write(dir.path().join("device.json"), b"{broken").unwrap();
     let rig = Rig::start(dir);
     let settings = rig.engine.settings().unwrap();
@@ -2114,8 +2125,15 @@ fn damaged_device_settings_stop_capture_until_repaired() {
             .count(),
         0
     );
+    assert_eq!(settings.hotkeys.dictate, "Ctrl+T");
+    assert!(settings.math_spell_check);
     rig.engine.set_settings(settings).unwrap();
     assert!(rig.engine.status().unwrap().settings_warning.is_none());
+    let (reloaded, warning) = Settings::profile(&device, &account);
+    assert!(warning.is_none());
+    assert_eq!(reloaded.hotkeys.dictate, "Ctrl+T");
+    assert!(reloaded.math_spell_check);
+    assert!(!reloaded.capture.save_audio);
 }
 
 #[test]

@@ -89,7 +89,7 @@ impl Settings {
     pub(crate) fn profile(
         device: &crate::paths::Paths,
         paths: &crate::paths::Paths,
-    ) -> Result<(Self, Option<String>)> {
+    ) -> (Self, Option<String>) {
         // A damaged account file must never erase the device's capture safeguards.
         let account = paths
             .ensure()
@@ -99,6 +99,19 @@ impl Settings {
             Ok(settings) => (settings, None),
             Err(error) => (Self::default(), Some(error.to_string())),
         };
+        if let Err(error) = settings.apply_device(device) {
+            // Pause capture without replacing the valid account preferences on repair.
+            settings.capture.save_audio = false;
+            let message = match warning {
+                Some(account) => format!("{account} {error}"),
+                None => error.to_string(),
+            };
+            return (settings, Some(message));
+        }
+        (settings, warning)
+    }
+
+    fn apply_device(&mut self, device: &crate::paths::Paths) -> Result<()> {
         let overrides = device.root.join("device.json");
         let path = if overrides.try_exists()? {
             overrides
@@ -115,18 +128,18 @@ impl Settings {
                 );
             };
             if let Some(capture) = prefs.capture {
-                settings.capture = capture;
+                self.capture = capture;
             }
-            settings.microphone = prefs.microphone;
-            settings.show_menu_bar_icon = prefs.show_menu_bar_icon;
+            self.microphone = prefs.microphone;
+            self.show_menu_bar_icon = prefs.show_menu_bar_icon;
             if let Some(mut keys) = prefs.hotkeys {
                 if keys.solve_math.is_empty() {
                     keys.solve_math = Hotkeys::default().solve_math;
                 }
-                settings.hotkeys = keys;
+                self.hotkeys = keys;
             }
         }
-        Ok((settings, warning))
+        Ok(())
     }
 
     pub(crate) fn save_profile(
@@ -245,7 +258,7 @@ mod tests {
         before.capture.save_audio = false;
         before.capture.excluded_apps.push("Private".into());
         before.save(&device.settings()).unwrap();
-        let mut current = Settings::profile(&device, &profile).unwrap().0;
+        let mut current = Settings::profile(&device, &profile).0;
         assert_eq!(current.capture, before.capture);
         current.save_profile(&device, &profile).unwrap();
         let saved = std::fs::read(device.root.join("device.json")).unwrap();
@@ -261,10 +274,7 @@ mod tests {
         assert_eq!(std::fs::read(profile.settings()).unwrap(), original);
         let other = device.scoped(Some(uuid::Uuid::now_v7()));
         other.ensure().unwrap();
-        assert_eq!(
-            Settings::profile(&device, &other).unwrap().0.capture,
-            before.capture
-        );
+        assert_eq!(Settings::profile(&device, &other).0.capture, before.capture);
     }
 
     #[test]
