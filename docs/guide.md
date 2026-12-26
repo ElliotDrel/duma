@@ -69,7 +69,7 @@ After a crash, open **History** and filter by **Interrupted** to find partial re
 
 **Not checked** shows a failed spell check with its saved selection. **Dictation failed** keeps unsuccessful dictations visible. Failed attempts show available retries immediately. On other results choose **Retry…**.
 
-- **Retry polish** uses a complete transcript, including after failed polish. Older interrupted attempts may contain only part of what you said. You can still copy that text or retry the recording on the original computer.
+- **Retry polish** uses a complete transcript, including after failed polish. Older interrupted attempts and cancelled attempts synced from another computer may contain only part of what you said. You can still copy that text or retry the recording on the original computer.
 - **Retry spell check** checks the saved selection again. Duma leaves the current field alone.
 - **Retry from audio** transcribes and polishes the original recording on this device. Only this option sends the recording.
 

@@ -405,6 +405,30 @@ fn restart_never_promotes_a_replicated_failure_or_cancellation() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn legacy_synced_cancellation_keeps_text_without_authorizing_polish() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Uuid::now_v7();
+    let paths = profile(&dir, owner);
+    let id = Uuid::now_v7();
+    // A previous sync client sent neither the failed stage nor the error.
+    let row = super::Row {
+        kind: "run".into(),
+        id,
+        revision: id,
+        data: json!({"event":"run_completed","run_id":id,"started_at":"2026-01-01T00:00:00Z",
+            "run":{"action":"dictate","outcome":{"status":"cancelled"}},
+            "evidence":{"transcript":{"text":"partial"}}}),
+        seq: 1,
+    };
+    receive(&paths, &[], &[row], Page::Complete)?;
+    let item = history::require_run(&profile(&dir, owner), id)?;
+    assert_eq!(item.original.as_deref(), Some("partial"));
+    assert_eq!(item.text_retry, None);
+    assert!(!item.eligible());
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelled_dictation_keeps_partial_text_copy_only_on_both_devices() -> Result<()> {
     check_polish_after_sync(
