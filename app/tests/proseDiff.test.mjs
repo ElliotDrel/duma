@@ -9,19 +9,38 @@ function compare(before, after) {
   return parts;
 }
 
-test("a phrase reads as one replacement", () => {
+// Duma checks performance.now() between sentences and jsdiff checks Date.now() internally.
+function controlClocks(t, elapsedMs = 0) {
+  t.mock.method(Date, "now", () => 0);
+  const now = t.mock.method(performance, "now", () => elapsedMs);
+  now.mock.mockImplementationOnce(() => 0);
+}
+
+test("a phrase reads as one replacement", t => {
+  controlClocks(t);
   const parts = compare("We need to discuss the plan tomorrow.", "We should review the strategy tomorrow.");
   assert.deepEqual(parts.map(p => p.value), ["We ", "need to discuss the plan", "should review the strategy", " tomorrow."]);
 });
 
-test("only changed words are marked inside Markdown", () => {
+test("only changed words are marked inside Markdown", t => {
+  controlClocks(t);
   const parts = compare("## Launch\n- **50** customers in June. Check every Friday.",
     "## Launch\n- **100** customers in July. Check every day.");
   assert.deepEqual(parts.filter(p => p.removed).map(p => p.value), ["50", "June", "Friday"]);
   assert.deepEqual(parts.filter(p => p.added).map(p => p.value), ["100", "July", "day"]);
 });
 
-test("a rewritten sentence stays separate from unchanged neighbors", () => {
+test("an expired word diff replaces only the changed sentence losslessly", t => {
+  controlClocks(t, 100);
+  const parts = compare("Keep this. Check every Friday.", "Keep this. Check every day.");
+  assert.deepEqual(parts.slice(1), [
+    { value: "Check every Friday.", removed: true, rewrite: true },
+    { value: "Check every day.", added: true, rewrite: true },
+  ]);
+});
+
+test("a rewritten sentence stays separate from unchanged neighbors", t => {
+  controlClocks(t);
   const parts = compare("Keep this. The event starts at noon. Keep this.",
     "Keep this. Please call me after dinner. Keep this.");
   assert.deepEqual(parts.filter(p => p.rewrite).map(p => p.value),
@@ -36,7 +55,8 @@ test("whitespace, punctuation, Unicode, new lines and large rewrites remain loss
   compare("Gone.", "");
 });
 
-test("Math Mode answers are marked inside larger additions", () => {
+test("Math Mode answers are marked inside larger additions", t => {
+  controlClocks(t);
   const before = "Total is two plus two and teh rest.";
   const after = "Total is 2 + 2 = 4 and the rest.";
   const start = after.indexOf("4");
@@ -47,7 +67,8 @@ test("Math Mode answers are marked inside larger additions", () => {
   assert.ok(parts.every(p => !p.math || p.added));
 });
 
-test("Math ranges use UTF-16 offsets and ignore unchanged text", () => {
+test("Math ranges use UTF-16 offsets and ignore unchanged text", t => {
+  controlClocks(t);
   const before = "😀 x² is";
   const after = "😀 x² is 4";
   const start = after.indexOf("4");
