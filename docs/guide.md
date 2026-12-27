@@ -57,7 +57,7 @@ Start another dictation as soon as you release. Dictations paste in order. You c
 
 If a replacement is blocked, follow the message Duma shows. For signed-out math, reselect the calculation and run **Solve math selection** again. When signed in, check the destination before using **Paste last** or copy the result from **History** if that shortcut is unbound. Duma keeps no prepared result for a password field.
 
-Both paste shortcuts leave the text on your clipboard. Automatic pastes restore your previous clipboard unless you copied something newer.
+Both paste shortcuts leave the text on your clipboard. Automatic pastes restore your previous clipboard unless you copied something newer. If Duma can’t back up your clipboard, it leaves it untouched.
 
 On Mac, Duma tries to keep the styles of selected text during spell check and math. When it cannot verify the formatting, choose **Replace as plain text** to discard styles or **Cancel** to leave the selection alone. Duma shows one choice at a time. You have 20 seconds to decide once each prompt appears. Keep the same text selected. Duma checks the destination again before pasting. An editor can still ignore rich text, so check links and list numbering before sending. Paste last always inserts plain text.
 
