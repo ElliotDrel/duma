@@ -688,45 +688,52 @@ impl ClipboardSnapshot {
     /// Saves the data for each pasteboard item.
     pub(crate) fn capture() -> Result<Self> {
         autoreleasepool(|_| {
-            let started = std::time::Instant::now();
-            let mut total = 0usize;
-            let mut items = Vec::new();
+            let started = Instant::now();
             let board = pasteboard();
             let sequence = clipboard_sequence();
-            if let Some(pasteboard_items) = board.pasteboardItems() {
-                for item in &*pasteboard_items {
-                    let mut entries = Vec::new();
-                    for kind in &*item.types() {
-                        let name = kind.to_string();
-                        if name.contains("promise") {
-                            bail!("clipboard contains a file promise");
-                        }
-                        if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
-                            bail!("clipboard too large to back up ({total} bytes)");
-                        }
-                        let Some(data) = item.dataForType(&kind) else {
-                            bail!("clipboard format unavailable");
-                        };
-                        if started.elapsed().as_millis() > 250
-                            || data.len() > 64 * 1024 * 1024 - total
-                        {
-                            bail!("clipboard too large or slow to back up ({total} bytes saved)");
-                        }
-                        let bytes = data.to_vec();
-                        total += bytes.len();
-                        entries.push((name, bytes));
-                    }
-                    if entries.is_empty() {
-                        bail!("empty clipboard item");
-                    }
-                    items.push(entries);
-                }
-            }
+            let backup = Self::from_items(board.pasteboardItems().as_deref(), sequence, started)?;
             if clipboard_sequence() != sequence {
                 bail!("clipboard changed during backup");
             }
-            Ok(Self { items, sequence })
+            Ok(backup)
         })
+    }
+
+    fn from_items(
+        pasteboard_items: Option<&NSArray<NSPasteboardItem>>,
+        sequence: u64,
+        started: Instant,
+    ) -> Result<Self> {
+        // AppKit returns nil on read failure and an empty array for an empty clipboard.
+        let pasteboard_items = pasteboard_items.context("clipboard items unavailable")?;
+        let mut total = 0usize;
+        let mut items = Vec::new();
+        for item in pasteboard_items {
+            let mut entries = Vec::new();
+            for kind in &*item.types() {
+                let name = kind.to_string();
+                if name.contains("promise") {
+                    bail!("clipboard contains a file promise");
+                }
+                if started.elapsed().as_millis() > 250 || total > 64 * 1024 * 1024 {
+                    bail!("clipboard too large to back up ({total} bytes)");
+                }
+                let Some(data) = item.dataForType(&kind) else {
+                    bail!("clipboard format unavailable");
+                };
+                if started.elapsed().as_millis() > 250 || data.len() > 64 * 1024 * 1024 - total {
+                    bail!("clipboard too large or slow to back up ({total} bytes saved)");
+                }
+                let bytes = data.to_vec();
+                total += bytes.len();
+                entries.push((name, bytes));
+            }
+            if entries.is_empty() {
+                bail!("empty clipboard item");
+            }
+            items.push(entries);
+        }
+        Ok(Self { items, sequence })
     }
 
     /// Number of saved clipboard formats.
@@ -798,6 +805,24 @@ fn format_type(name: &str) -> &'static str {
         "public.url" => "url",
         _ => "other",
     }
+}
+
+#[test]
+fn clipboard_read_failure_is_not_an_empty_backup() {
+    autoreleasepool(|_| {
+        let capture = |items| {
+            crate::capture_clipboard(|| ClipboardSnapshot::from_items(items, 42, Instant::now()))
+        };
+        let error = capture(None).unwrap_err();
+        assert_eq!(
+            error.root_cause().to_string(),
+            "clipboard items unavailable"
+        );
+        let empty = NSArray::new();
+        let backup = capture(Some(&empty)).unwrap();
+        assert_eq!(backup.sequence, 42);
+        assert_eq!(backup.format_count(), 0);
+    });
 }
 
 #[test]
