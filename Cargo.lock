@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "duma"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "duma-core",
  "log",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "duma-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "duma-openai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "duma-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "accessibility-sys",
  "anyhow",
