@@ -23,9 +23,6 @@ const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const LOGOUT: &str = "/auth/v1/logout?scope=local";
 const TOKEN: &str = "/functions/v1/token";
 const POLISH: &str = "/functions/v1/polish";
-#[cfg(test)]
-const NEWEST: &str =
-    "/rest/v1/runs?select=id,mode,input,output&output=not.is.null&order=id.desc&limit=1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Latest {
@@ -926,11 +923,25 @@ mod tests {
         let token: Token =
             serde_json::from_value(http.send(TOKEN, access, None).await.unwrap()).unwrap();
         assert!(token.expires_at > now() && !token.value.is_empty());
-        let body = json!({"run_id":uuid::Uuid::now_v7(),"mode":"dictate","text":"hello world","context":{}});
+        let id = uuid::Uuid::now_v7();
+        let body = json!({"run_id":id,"mode":"dictate","text":"hello world","context":{}});
         let result: Polished =
             serde_json::from_value(http.send(POLISH, access, Some(body)).await.unwrap()).unwrap();
         assert!(!result.text.is_empty() && !result.model.is_empty());
-        let rows = http.send(NEWEST, access, None).await.unwrap();
-        assert_eq!(rows[0]["output"], result.text);
+        // Polish returns before the final write. Only retry the read for this run.
+        let path = format!("/rest/v1/runs?select=id,output&id=eq.{id}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let rows = http.send(&path, access, None).await.unwrap();
+                if !rows[0]["output"].is_null() {
+                    assert_eq!(rows[0]["id"], json!(id));
+                    assert_eq!(rows[0]["output"], result.text);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("polish result was not saved for this run within 10 seconds");
     }
 }

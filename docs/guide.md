@@ -170,7 +170,7 @@ For desktop tests, agree on a hands-off window first. Open test pages in a dedic
 
 Dev uses `Duma.Dev` and separate shortcuts. Dev and production use separate OS credential entries for their rotating refresh tokens. Access tokens and realtime secrets stay in memory. The public Supabase project URL and publishable key are in [config.rs](../crates/duma-core/src/config.rs).
 
-The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_TEST_SUPABASE_URL`, `DUMA_TEST_SUPABASE_KEY` and `DUMA_TEST_REFRESH_TOKEN`. Use a disposable test session. It rotates that token, requests a realtime secret, submits a sample dictation and checks the newest run.
+The workspace tests run offline. The ignored `hosted_backend` test needs `DUMA_TEST_SUPABASE_URL`, `DUMA_TEST_SUPABASE_KEY` and `DUMA_TEST_REFRESH_TOKEN`. Use a disposable test session. It rotates that token, requests a realtime secret, submits a sample dictation and waits up to 10 seconds for that exact run to store the returned text. Only the database read repeats.
 
 ## Release
 
